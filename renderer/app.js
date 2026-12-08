@@ -178,6 +178,7 @@ const automationEventInFlight = new Set();
 let automationEventDrainPromise = null;
 let automationEvidenceSnapshotCache = null;
 let automationEvidenceSnapshotGeneration = 0;
+const sessionAutomationCompletions = new Map();
 let managedOnlineBackups = [];
 let managedOnlineBackupsAuthoritative = false;
 let managedOnlineBackupMutationGeneration = 0;
@@ -691,6 +692,42 @@ function invalidateAutomationEvidenceSnapshot() {
   automationEvidenceSnapshotCache = null;
 }
 
+function hasFiniteAutomationMetadata(value) {
+  return value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value));
+}
+
+function recordSessionAutomationCompletion(job) {
+  if (!job || !window.AutomationControl) return false;
+  const size = job.sourceSize ?? job.automationSize ?? job.bytesTotal;
+  const mtimeMs = job.sourceMtimeMs ?? job.automationMtimeMs;
+  if (!hasFiniteAutomationMetadata(size) || !hasFiniteAutomationMetadata(mtimeMs)) {
+    automationEvidenceSnapshotCache = null;
+    return false;
+  }
+  const row = window.AutomationControl.normalizeAutomationCompletion({
+    path: job.file,
+    hoster: job.hoster,
+    size: Number(size),
+    mtimeMs: Number(mtimeMs),
+    ...(typeof job.sourceFileIdentity === 'string' && job.sourceFileIdentity ? { fileIdentity: job.sourceFileIdentity } : {}),
+    completedAt: Date.now()
+  });
+  const key = window.AutomationControl.automationCompletionKey(row);
+  if (!key) {
+    automationEvidenceSnapshotCache = null;
+    return false;
+  }
+  sessionAutomationCompletions.delete(key);
+  sessionAutomationCompletions.set(key, row);
+  return true;
+}
+
+function mergeSessionAutomationCompletions(rows) {
+  const base = Array.isArray(rows) ? rows : [];
+  if (sessionAutomationCompletions.size === 0 || !window.AutomationControl) return base;
+  return window.AutomationControl.mergeAutomationCompletions(base, [...sessionAutomationCompletions.values()]);
+}
+
 async function dismissRemovedAutomationJobs(jobs) {
   const entries = window.AutomationControl.automationDismissalsForRemovedJobs(jobs);
   if (entries.length === 0 || typeof window.api.dismissAutomationFiles !== 'function') return;
@@ -748,11 +785,22 @@ async function evaluateAutomationCandidates(files, options = {}) {
   const selectedHosters = Array.from(new Set((Array.isArray(options.selectedHosters) ? options.selectedHosters : folderSettings.hosters || [])
     .map(value => String(value || '').trim())
     .filter(Boolean)));
-  const { history, uploadLog, automationCompletions, automationDismissals } = options.evidenceSnapshot || await loadAutomationEvidenceSnapshot();
+  const hasEvidenceGeneration = typeof automationEvidenceSnapshotGeneration === 'number';
+  let evidenceGeneration = hasEvidenceGeneration ? automationEvidenceSnapshotGeneration : null;
+  let evidence = options.evidenceSnapshot || await loadAutomationEvidenceSnapshot();
+  if (!options.evidenceSnapshot && hasEvidenceGeneration) evidenceGeneration = automationEvidenceSnapshotGeneration;
   const inspection = await window.api.inspectImportFiles(
     matched,
     _pendingFiles.filter(file => !ownedPendingPaths.has(normalizeAutomationPath(file.path))).map(file => file.path)
   );
+  if (options.dryRun !== true && hasEvidenceGeneration && automationEvidenceSnapshotGeneration !== evidenceGeneration && typeof loadReusableAutomationEvidenceSnapshot === 'function') {
+    evidence = await loadReusableAutomationEvidenceSnapshot();
+    evidenceGeneration = automationEvidenceSnapshotGeneration;
+  }
+  const { history, uploadLog, automationDismissals } = evidence;
+  const automationCompletions = typeof mergeSessionAutomationCompletions === 'function'
+    ? mergeSessionAutomationCompletions(evidence.automationCompletions)
+    : (Array.isArray(evidence.automationCompletions) ? evidence.automationCompletions : []);
   const inspectedCandidates = Array.isArray(inspection?.accepted) ? inspection.accepted : [];
   const blockingPaths = automationBlockingPaths(inspectedCandidates);
   const currentPaths = new Set(blockingPaths.map(normalizeAutomationPath));
@@ -871,6 +919,7 @@ async function evaluateAutomationCandidates(files, options = {}) {
   return freezeAutomationValue({
     dryRun: options.dryRun === true,
     trigger: String(options.trigger || 'watcher'),
+    evidenceGeneration,
     queueJobCount: currentJobCount,
     queueLimitJobs: normalizedSettings.queueLimitJobs,
     selectedHosters,
@@ -942,12 +991,19 @@ async function applyAutomationEvaluation(evaluation) {
   if (paused && !manualPreview) {
     return freezeAutomationValue({ admittedFiles: [], deferredFiles: evaluation.candidates || [], paused: true, dryRun: false });
   }
+  let refreshedEvidence = null;
+  if (typeof automationEvidenceSnapshotGeneration === 'number'
+    && Number.isFinite(evaluation.evidenceGeneration)
+    && automationEvidenceSnapshotGeneration !== evaluation.evidenceGeneration
+    && typeof loadReusableAutomationEvidenceSnapshot === 'function') {
+    refreshedEvidence = await loadReusableAutomationEvidenceSnapshot();
+  }
   const selectedHosters = Array.from(new Set((manualPreview
     ? evaluation.selectedHosters
     : config.globalSettings?.folderMonitor?.hosters || [])
     .map(value => String(value || '').trim())
     .filter(Boolean)));
-  const replannedCandidates = evaluation.candidates.map(file => {
+  const liveCandidates = evaluation.candidates.map(file => {
     const completedHosters = new Set((Array.isArray(file.completedHosters) ? file.completedHosters : []).map(hoster => String(hoster || '').toLowerCase()));
     const eligibleHosters = window.ImportPreflight.getEligibleImportHosters(file, selectedHosters, hosterSettings)
       .filter(hoster => !completedHosters.has(String(hoster).toLowerCase()));
@@ -962,12 +1018,49 @@ async function applyAutomationEvaluation(evaluation) {
       completedHosters: [...completedHosters]
     };
   });
+  const liveDismissedPaths = refreshedEvidence
+    ? new Set(window.AutomationControl.classifyAutomationDismissals({
+        candidates: liveCandidates,
+        dismissals: refreshedEvidence.automationDismissals
+      }).dismissedPaths.map(normalizeAutomationPath))
+    : new Set();
+  const sessionCompletions = typeof sessionAutomationCompletions !== 'undefined' && sessionAutomationCompletions instanceof Map
+    ? [...sessionAutomationCompletions.values()]
+    : [];
+  const liveCompletionRows = refreshedEvidence
+    ? (typeof mergeSessionAutomationCompletions === 'function'
+        ? mergeSessionAutomationCompletions(refreshedEvidence.automationCompletions)
+        : (Array.isArray(refreshedEvidence.automationCompletions) ? refreshedEvidence.automationCompletions : []))
+    : sessionCompletions;
+  const liveCompletionState = liveCompletionRows.length > 0
+    ? window.AutomationControl.classifyAutomationCompletionLedger({
+        candidates: liveCandidates,
+        completionRows: liveCompletionRows
+      })
+    : null;
+  const liveCompletedPaths = new Set((liveCompletionState?.processedPaths || []).map(normalizeAutomationPath));
+  const liveCompletedHostersByPath = new Map((liveCompletionState?.completedByPath || []).map(entry => [normalizeAutomationPath(entry.path), new Set(entry.hosters)]));
+  const replannedCandidates = liveCandidates.map(file => {
+    const key = normalizeAutomationPath(file.path);
+    const newlyCompleted = liveCompletedHostersByPath.get(key) || new Set();
+    const completedHosters = new Set([...file.completedHosters, ...newlyCompleted]);
+    const eligibleHosters = file.eligibleHosters.filter(hoster => !completedHosters.has(String(hoster).toLowerCase()));
+    return {
+      ...file,
+      eligibleHosters,
+      eligibleJobCount: eligibleHosters.length,
+      completedHosters: [...completedHosters]
+    };
+  });
   const ownedPendingPaths = new Set(Array.isArray(evaluation.ownedPendingPaths) ? evaluation.ownedPendingPaths : []);
   const currentPaths = new Set([
     ...automationBlockingPaths(replannedCandidates),
     ..._pendingFiles.filter(file => !ownedPendingPaths.has(normalizeAutomationPath(file.path))).map(file => file.path)
   ].map(normalizeAutomationPath));
-  const candidates = replannedCandidates.filter(candidate => !currentPaths.has(normalizeAutomationPath(candidate.path)));
+  const candidates = replannedCandidates.filter(candidate => {
+    const key = normalizeAutomationPath(candidate.path);
+    return !currentPaths.has(key) && !liveDismissedPaths.has(key) && !liveCompletedPaths.has(key);
+  });
   if (selectedHosters.length === 0) {
     if (candidates.length > 0) {
       _pendingFiles.push(...candidates.map(file => ({ path: file.path, name: file.name, size: file.size, mtimeMs: file.mtimeMs, fileIdentity: file.fileIdentity })));
@@ -999,6 +1092,8 @@ async function applyAutomationEvaluation(evaluation) {
   for (const candidate of replannedCandidates) {
     const key = normalizeAutomationPath(candidate.path);
     if (currentPaths.has(key)) dynamicReasons.set(key, 'inspection-duplicate');
+    else if (liveDismissedPaths.has(key)) dynamicReasons.set(key, 'dismissed');
+    else if (liveCompletedPaths.has(key)) dynamicReasons.set(key, 'completion');
     else if (candidate.eligibleJobCount === 0) dynamicReasons.set(key, 'size-limited');
     else if (admittedPaths.has(key)) dynamicReasons.set(key, 'admitted');
     else dynamicReasons.set(key, 'deferred');
@@ -5214,6 +5309,7 @@ function _handleProgressImpl(data) {
   if (job.status === 'done') {
     if (window.SourceCleanupPolicy) window.SourceCleanupPolicy.markCompleted(queueJobs, job, 'win32');
     _completedUploadKeys.add(`${job.file}|${job.hoster}`);
+    recordSessionAutomationCompletion(job);
   }
 
   // Remove finished jobs from queue if setting is enabled. Coalesce the
@@ -5245,6 +5341,7 @@ function _handleProgressImpl(data) {
 }
 
 function handleBatchDone(summary) {
+  sessionAutomationCompletions.clear();
   invalidateAutomationEvidenceSnapshot();
   uploading = false;
   applySummaryResults(summary);
@@ -5342,6 +5439,7 @@ function _cancelAutoRetry(resetRound) {
 function _collectAutoRetryableJobs() {
   if (!window.Stats) return [];
   return queueJobs.filter(j => j.status === 'error'
+    && !isMissingSourceError(j.error)
     && window.Stats.isRetryableCategory(window.Stats.classifyErrorCategory(j.error)));
 }
 function _scheduleAutoRetryIfNeeded() {
@@ -8828,6 +8926,7 @@ async function confirmHistoryClear() {
   cancelButton.disabled = true;
   try {
     await runConfigWrite(() => window.api.clearHistory());
+    sessionAutomationCompletions.clear();
     invalidateAutomationEvidenceSnapshot();
     await loadHistory();
     closeHistoryClearModal();
