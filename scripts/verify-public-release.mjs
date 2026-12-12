@@ -23,6 +23,7 @@ const sourceFiles = [
   'lib/backup-crypto.js',
   'lib/byse-account-storage.js',
   'lib/byse-remote-upload.js',
+  'lib/clouddrop-bridge.js',
   'lib/clouddrop-upload.js',
   'lib/clouddrop-lease.js',
   'lib/clouddrop-lease-crypto.js',
@@ -139,6 +140,7 @@ const sourceFiles = [
   'services/backup-api/src/cli.mjs',
   'services/backup-api/src/server.mjs',
   'tests/build-dependency-compatibility.test.js',
+  'tests/clouddrop-bridge.test.js',
 ];
 const screenshotFiles = [
   'assets/product-overview.png',

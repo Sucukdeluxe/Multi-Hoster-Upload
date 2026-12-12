@@ -62,6 +62,12 @@ const { SystemMetrics } = require('./lib/system-metrics');
 const { parseMegaUrls, resolveMegaMetadata, redactMegaUrl } = require('./lib/mega-metadata');
 const { fetchByseAccountStorage, isByseStorageFull } = require('./lib/byse-account-storage');
 const { MegaStageCoordinator } = require('./lib/mega-stage-coordinator');
+const {
+  CloudDropBridgeClient,
+  DEFAULT_CLOUDDROP_BRIDGE_SETTINGS,
+  normalizeCloudDropBridgeSettings,
+  redactBridgeSecrets
+} = require('./lib/clouddrop-bridge');
 const systemMetrics = new SystemMetrics({ shouldCollect: () => mcpService?.active === true });
 runtimePerformance.observeSyncFileOperations(fs);
 const { McpUpdate } = require('./lib/mcp-update');
@@ -231,6 +237,315 @@ const cloudLogSync = new CloudLogSync({
   }
 });
 cloudLogSync.on('status', status => safeSend('cloud-log:status', status));
+const CLOUDDROP_BRIDGE_HOSTER_ORDER = ['voe.sx', 'byse.sx', 'vidmoly.me', 'doodstream.com'];
+const pendingCloudDropBridgeEnqueues = new Map();
+
+function redactBridgeMessage(value) {
+  const text = String(value || '');
+  if (!text) return '';
+  const redacted = typeof redactBridgeSecrets === 'function' ? redactBridgeSecrets(text) : text;
+  return redacted.replace(/(https?:\/\/mega\.nz\/[^\s#]+)#[^\s"'`<>]+/gi, '$1#[redacted]');
+}
+
+function getCloudDropBridgeAvailableHosters(cfg) {
+  const pools = buildAccountPools(cfg || configStore.load());
+  const poolKeys = Object.keys(pools).filter(h => h !== 'clouddrop.cc');
+  const ordered = CLOUDDROP_BRIDGE_HOSTER_ORDER.filter(h => poolKeys.includes(h));
+  for (const h of poolKeys) {
+    if (!ordered.includes(h)) ordered.push(h);
+  }
+  return ordered;
+}
+
+function getCloudDropBridgeSettings() {
+  const mega = configStore.load().globalSettings?.mega;
+  const raw = mega && typeof mega === 'object' ? mega.cloudDropBridge : null;
+  const normalized = normalizeCloudDropBridgeSettings(raw || {});
+  const fallbackName = String(os.hostname() || '').trim().slice(0, 64) || 'MHU-Client';
+  return {
+    ...DEFAULT_CLOUDDROP_BRIDGE_SETTINGS,
+    ...(normalized && typeof normalized === 'object' ? normalized : {}),
+    clientName: (normalized && typeof normalized.clientName === 'string' && normalized.clientName.trim())
+      ? normalized.clientName.trim().slice(0, 64)
+      : fallbackName
+  };
+}
+
+function prepareIncomingMegaBridgeSettings(incomingMega, existingMega) {
+  if (!incomingMega || typeof incomingMega !== 'object') return incomingMega;
+  const existingBridge = normalizeCloudDropBridgeSettings((existingMega && existingMega.cloudDropBridge) || {});
+  const incomingBridge = incomingMega.cloudDropBridge && typeof incomingMega.cloudDropBridge === 'object'
+    ? incomingMega.cloudDropBridge
+    : null;
+  if (!incomingBridge && incomingMega.clearCloudDropBridgeToken !== true) {
+    return { ...incomingMega, cloudDropBridge: existingBridge };
+  }
+  const clearToken = incomingMega.clearCloudDropBridgeToken === true || incomingBridge?.clearToken === true;
+  const rawToken = typeof incomingBridge?.token === 'string' ? incomingBridge.token.trim() : '';
+  const mergedBridge = normalizeCloudDropBridgeSettings({
+    ...(incomingBridge || {}),
+    clearToken,
+    token: clearToken ? '' : (rawToken || existingBridge.token || '')
+  }, existingBridge);
+  return {
+    ...incomingMega,
+    clearCloudDropBridgeToken: clearToken,
+    cloudDropBridge: {
+      ...mergedBridge,
+      clearToken
+    }
+  };
+}
+
+async function waitForCloudDropBridgeRendererReady(timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed() && closeHandshakeReady) {
+      return true;
+    }
+    await new Promise(resolve => setTimeout(resolve, 150));
+  }
+  return Boolean(mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed() && closeHandshakeReady);
+}
+
+async function dispatchCloudDropBridgeEnqueue(payload, timeoutMs = 30000) {
+  const ready = await waitForCloudDropBridgeRendererReady(15000);
+  if (!ready) throw new Error('App-Oberfläche ist noch nicht bereit');
+  const requestId = require('node:crypto').randomUUID();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingCloudDropBridgeEnqueues.delete(requestId);
+      reject(new Error('Zeitüberschreitung beim Übernehmen in die Warteschlange'));
+    }, timeoutMs);
+    pendingCloudDropBridgeEnqueues.set(requestId, {
+      resolve(reply) {
+        clearTimeout(timer);
+        pendingCloudDropBridgeEnqueues.delete(requestId);
+        resolve(reply);
+      },
+      reject(err) {
+        clearTimeout(timer);
+        pendingCloudDropBridgeEnqueues.delete(requestId);
+        reject(err);
+      }
+    });
+    if (!safeSend('clouddrop-bridge:enqueue', { requestId, ...payload })) {
+      clearTimeout(timer);
+      pendingCloudDropBridgeEnqueues.delete(requestId);
+      reject(new Error('App-Fenster ist nicht verfügbar'));
+    }
+  });
+}
+
+function sanitizeBridgeDetails(entries) {
+  if (!Array.isArray(entries)) return [];
+  return entries.map(entry => ({
+    filename: typeof entry?.filename === 'string' ? entry.filename : '',
+    outcome: typeof entry?.outcome === 'string' ? entry.outcome : 'unknown',
+    hosters: Array.isArray(entry?.hosters)
+      ? entry.hosters.filter(h => typeof h === 'string' && h !== 'clouddrop.cc')
+      : []
+  }));
+}
+
+async function handleCloudDropBridgeJob(job) {
+  const rawFiles = Array.isArray(job?.files) ? job.files : [];
+  try {
+    const rawText = rawFiles
+      .map(f => (f && typeof f.megaUrl === 'string' ? f.megaUrl.trim() : ''))
+      .filter(Boolean)
+      .join('\n');
+    if (!rawText) {
+      return {
+        status: 'failed',
+        resolvedCount: 0,
+        queuedCount: 0,
+        duplicateCount: 0,
+        skippedCount: rawFiles.length,
+        started: false,
+        error: 'Keine gültigen Mega-Links im Auftrag enthalten.',
+        details: []
+      };
+    }
+
+    const resolvedResult = await resolveMegaLinksForImport(rawText);
+    const resolvedFiles = Array.isArray(resolvedResult?.files) ? resolvedResult.files : [];
+    const resolvedCount = resolvedFiles.length;
+    if (resolvedCount === 0) {
+      return {
+        status: 'failed',
+        resolvedCount: 0,
+        queuedCount: 0,
+        duplicateCount: 0,
+        skippedCount: rawFiles.length,
+        started: false,
+        error: 'Mega-Links konnten nicht aufgelöst werden.',
+        details: []
+      };
+    }
+
+    const bridgeSettings = getCloudDropBridgeSettings();
+    const effectiveSkipDuplicates = typeof job?.skipDuplicates === 'boolean'
+      ? job.skipDuplicates
+      : (bridgeSettings.skipDuplicates !== false);
+
+    const acceptedFiles = [];
+    const details = [];
+    let duplicateCount = 0;
+    let skippedCount = 0;
+
+    for (const file of resolvedFiles) {
+      if (!file.isVideo || file.isSample) {
+        skippedCount += 1;
+        details.push({
+          filename: file.fileName || '',
+          outcome: file.isSample ? 'skipped-sample' : 'skipped-non-video',
+          hosters: []
+        });
+        continue;
+      }
+      if (effectiveSkipDuplicates && file.isDuplicate) {
+        duplicateCount += 1;
+        skippedCount += 1;
+        details.push({
+          filename: file.fileName || '',
+          outcome: 'duplicate',
+          hosters: Array.isArray(file.duplicateHosters) ? file.duplicateHosters.filter(h => h !== 'clouddrop.cc') : []
+        });
+        continue;
+      }
+      acceptedFiles.push(file);
+    }
+
+    if (acceptedFiles.length === 0) {
+      return {
+        status: 'completed',
+        resolvedCount,
+        queuedCount: 0,
+        duplicateCount,
+        skippedCount,
+        started: false,
+        error: null,
+        details: sanitizeBridgeDetails(details)
+      };
+    }
+
+    const availableHosters = getCloudDropBridgeAvailableHosters(configStore.load());
+    if (availableHosters.length === 0) {
+      return {
+        status: 'failed',
+        resolvedCount,
+        queuedCount: 0,
+        duplicateCount,
+        skippedCount: skippedCount + acceptedFiles.length,
+        started: false,
+        error: 'Keine Ziel-Hoster mit aktivem Account konfiguriert.',
+        details: sanitizeBridgeDetails(details)
+      };
+    }
+
+    let targetHosters = [];
+    if (Array.isArray(job?.hosters) && job.hosters.length > 0) {
+      targetHosters = job.hosters.filter(h => typeof h === 'string' && h !== 'clouddrop.cc' && availableHosters.includes(h));
+      if (targetHosters.length === 0) {
+        return {
+          status: 'failed',
+          resolvedCount,
+          queuedCount: 0,
+          duplicateCount,
+          skippedCount: skippedCount + acceptedFiles.length,
+          started: false,
+          error: 'Keiner der angeforderten Ziel-Hoster ist konfiguriert.',
+          details: sanitizeBridgeDetails(details)
+        };
+      }
+    } else if (Array.isArray(bridgeSettings.hosters) && bridgeSettings.hosters.length > 0) {
+      targetHosters = bridgeSettings.hosters.filter(h => typeof h === 'string' && h !== 'clouddrop.cc' && availableHosters.includes(h));
+    }
+
+    const effectiveAutoStart = typeof job?.autoStart === 'boolean'
+      ? job.autoStart
+      : (bridgeSettings.autoStart !== false);
+
+    const reply = await dispatchCloudDropBridgeEnqueue({
+      jobId: job?.jobId || '',
+      sourceLabel: String(job?.sourceLabel || '').trim(),
+      files: acceptedFiles,
+      hosters: targetHosters,
+      autoStart: effectiveAutoStart
+    });
+
+    if (!reply || reply.ok !== true) {
+      return {
+        status: 'failed',
+        resolvedCount,
+        queuedCount: 0,
+        duplicateCount,
+        skippedCount: skippedCount + acceptedFiles.length,
+        started: false,
+        error: redactBridgeMessage(reply?.error || 'Übernahme in die Warteschlange fehlgeschlagen.'),
+        details: sanitizeBridgeDetails(details)
+      };
+    }
+
+    const queuedCount = Number(reply.queuedCount) || 0;
+    const totalDuplicateCount = duplicateCount + (Number(reply.duplicateCount) || 0);
+    const totalSkippedCount = skippedCount + (Number(reply.skippedCount) || 0);
+    const started = reply.started === true;
+    const finalError = reply.error ? redactBridgeMessage(reply.error) : null;
+    const combinedDetails = sanitizeBridgeDetails([...details, ...(Array.isArray(reply.details) ? reply.details : [])]);
+
+    let status = 'completed';
+    if (finalError && queuedCount === 0) status = 'failed';
+    else if (finalError || (resolvedCount < rawFiles.length && queuedCount > 0)) status = 'partial';
+
+    return {
+      status,
+      resolvedCount,
+      queuedCount,
+      duplicateCount: totalDuplicateCount,
+      skippedCount: totalSkippedCount,
+      started,
+      error: finalError,
+      details: combinedDetails
+    };
+  } catch (error) {
+    return {
+      status: 'failed',
+      resolvedCount: 0,
+      queuedCount: 0,
+      duplicateCount: 0,
+      skippedCount: rawFiles.length,
+      started: false,
+      error: redactBridgeMessage(error?.message || String(error || 'Unbekannter Fehler')),
+      details: []
+    };
+  }
+}
+
+const cloudDropBridge = new CloudDropBridgeClient({
+  getSettings: getCloudDropBridgeSettings,
+  getRuntimeInfo: () => {
+    const availableHosters = getCloudDropBridgeAvailableHosters(configStore.load());
+    const bridge = getCloudDropBridgeSettings();
+    const configuredDefaults = Array.isArray(bridge.hosters)
+      ? bridge.hosters.filter(h => h !== 'clouddrop.cc' && availableHosters.includes(h))
+      : [];
+    return {
+      appVersion: app.getVersion(),
+      availableHosters,
+      defaultHosters: configuredDefaults.length > 0 ? configuredDefaults : availableHosters
+    };
+  },
+  onJob: handleCloudDropBridgeJob,
+  logger: {
+    info: msg => logInfo(`clouddrop-bridge: ${redactBridgeMessage(msg)}`),
+    warn: msg => logInfo(`clouddrop-bridge [warn]: ${redactBridgeMessage(msg)}`),
+    error: (msg, err) => logError(`clouddrop-bridge: ${redactBridgeMessage(msg)}`, err ? redactBridgeMessage(err.message || err) : undefined),
+    debug: msg => logDebug(`clouddrop-bridge: ${redactBridgeMessage(msg)}`)
+  }
+});
+cloudDropBridge.on('status', status => safeSend('clouddrop-bridge:status', status));
 configStore.setPerfLog((m) => { try { logInfo(m); } catch {} });
 const onlineBackupKeyring = createOnlineBackupKeyring({
   filePath: path.join(app.getPath('userData'), 'online-backup-keys.json')
@@ -1455,6 +1770,8 @@ function sanitizeMegaSettingsForRenderer(mega) {
     if (!Number.isFinite(n)) return fallback;
     return Math.max(min, Math.min(max, Math.round(n)));
   };
+  const bridge = normalizeCloudDropBridgeSettings(src.cloudDropBridge || {});
+  const hasBridgeToken = typeof bridge.token === 'string' && bridge.token.trim().length > 0;
   return {
     maxConcurrentFiles: clampInt(src.maxConcurrentFiles, 6, 1, 25),
     maxDiskGb: clampInt(src.maxDiskGb, 40, 5, 250),
@@ -1468,7 +1785,17 @@ function sanitizeMegaSettingsForRenderer(mega) {
     smartProxyEnabled: src.smartProxyEnabled !== false,
     smartProxyConfig: typeof src.smartProxyConfig === 'string' ? src.smartProxyConfig : '',
     recheck509Minutes: clampInt(src.recheck509Minutes, 60, 1, 1440),
-    tempDir: typeof src.tempDir === 'string' ? src.tempDir : ''
+    tempDir: typeof src.tempDir === 'string' ? src.tempDir : '',
+    cloudDropBridge: {
+      enabled: bridge.enabled === true,
+      baseUrl: bridge.baseUrl || DEFAULT_CLOUDDROP_BRIDGE_SETTINGS.baseUrl,
+      clientName: bridge.clientName || String(os.hostname() || '').trim().slice(0, 64),
+      token: '',
+      hasToken: hasBridgeToken,
+      autoStart: bridge.autoStart !== false,
+      skipDuplicates: bridge.skipDuplicates !== false,
+      hosters: Array.isArray(bridge.hosters) ? bridge.hosters.filter(h => h !== 'clouddrop.cc') : []
+    }
   };
 }
 
@@ -2151,6 +2478,7 @@ app.whenReady().then(async () => {
   systemMetrics.start();
   startupDiagnostics.write('window-load-dispatched');
   void cloudLogSync.start();
+  void cloudDropBridge.start();
   void startMcpService();
 
   // Minimize to tray instead of taskbar
@@ -2190,6 +2518,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', (event) => {
+  try { cloudDropBridge.stop(); } catch {}
   if (!closeFlushApproved && mainWindow && !mainWindow.isDestroyed() && closeHandshakeReady) {
     event.preventDefault();
     requestClosePreparation();
@@ -2199,6 +2528,11 @@ app.on('before-quit', (event) => {
 app.on('will-quit', () => {
   if (quitTeardownStarted) return;
   quitTeardownStarted = true;
+  try { cloudDropBridge.stop(); } catch {}
+  for (const pending of pendingCloudDropBridgeEnqueues.values()) {
+    try { pending.reject(new Error('Anwendung wird beendet')); } catch {}
+  }
+  pendingCloudDropBridgeEnqueues.clear();
   systemMetrics.stop();
   clearInterval(statisticsTimer);
   void mcpService?.stop();
@@ -2291,14 +2625,61 @@ ipcMain.handle('cloud-log:backfill', async event => {
   }
 });
 
+ipcMain.handle('clouddrop-bridge:status', event => {
+  if (!isTrustedOnlineBackupIpcEvent(event)) return null;
+  return cloudDropBridge.getStatus();
+});
+
+ipcMain.handle('clouddrop-bridge:test', async (event, override = {}) => {
+  if (!isTrustedOnlineBackupIpcEvent(event)) {
+    return { ok: false, statusCode: 0, error: 'Zugriff verweigert', status: cloudDropBridge.getStatus() };
+  }
+  const current = getCloudDropBridgeSettings();
+  const src = override && typeof override === 'object' ? override : {};
+  const clearToken = src.clearToken === true || src.clearCloudDropBridgeToken === true;
+  const providedToken = typeof src.token === 'string' ? src.token.trim() : '';
+  const effectiveToken = clearToken ? '' : (providedToken || current.token || '');
+  const effectiveOverride = {
+    ...src,
+    token: effectiveToken,
+    clearToken,
+    clientName: (typeof src.clientName === 'string' && src.clientName.trim())
+      ? src.clientName.trim().slice(0, 64)
+      : current.clientName
+  };
+  try {
+    const result = await cloudDropBridge.testConnection(effectiveOverride);
+    return { ...result, status: cloudDropBridge.getStatus() };
+  } catch (error) {
+    return {
+      ok: false,
+      statusCode: 0,
+      error: redactBridgeMessage(error?.message || String(error || 'Verbindungstest fehlgeschlagen')),
+      status: cloudDropBridge.getStatus()
+    };
+  }
+});
+
+ipcMain.on('clouddrop-bridge:enqueue-reply', (event, payload) => {
+  if (!isTrustedOnlineBackupIpcEvent(event) || !payload || typeof payload.requestId !== 'string') return;
+  const pending = pendingCloudDropBridgeEnqueues.get(payload.requestId);
+  if (!pending) return;
+  const data = payload.result && typeof payload.result === 'object' ? payload.result : payload;
+  pending.resolve(data);
+});
+
 ipcMain.handle('save-config', async (_event, config) => {
   assertConfigWriteAllowed();
   if (config?.globalSettings) {
     const existingGlobal = configStore.load().globalSettings || {};
     config.globalSettings.cloudLogSync = existingGlobal.cloudLogSync;
-    config.globalSettings.mega = configStore._normalizeMegaSettings(config.globalSettings.mega, existingGlobal.mega);
+    config.globalSettings.mega = configStore._normalizeMegaSettings(
+      prepareIncomingMegaBridgeSettings(config.globalSettings.mega, existingGlobal.mega),
+      existingGlobal.mega
+    );
   }
   await configStore.save(config);
+  try { cloudDropBridge.reconfigure(); } catch {}
   if (config && config.globalSettings) _invalidateLogSettings(config.globalSettings);
   try {
     if (config && config.globalSettings && Object.prototype.hasOwnProperty.call(config.globalSettings, 'logVerbose')) {
@@ -3485,6 +3866,11 @@ async function syncImportedRuntime(config) {
     debugLog(`backup drop target sync failed: ${error.message}`);
     warnings.push('Drop-Target');
   }
+  try {
+    cloudDropBridge.reconfigure();
+  } catch (error) {
+    debugLog(`backup clouddrop-bridge sync failed: ${error.message}`);
+  }
   return warnings;
 }
 
@@ -3943,11 +4329,13 @@ ipcMain.handle('get-mega-settings', () => {
 
 ipcMain.handle('save-mega-settings', async (_event, megaSettings) => {
   assertConfigWriteAllowed();
-  await configStore.saveMegaSettings(megaSettings);
+  const existingMega = configStore.load().globalSettings?.mega;
+  await configStore.saveMegaSettings(prepareIncomingMegaBridgeSettings(megaSettings, existingMega));
   const nextGlobal = configStore.load().globalSettings;
   if (uploadManager) {
     try { uploadManager.updateSettings(null, nextGlobal); } catch (error) { debugLog(`mega settings runtime update failed: ${error.message}`); }
   }
+  try { cloudDropBridge.reconfigure(); } catch {}
   return sanitizeMegaSettingsForRenderer(nextGlobal?.mega);
 });
 
@@ -3966,9 +4354,8 @@ ipcMain.handle('mega-select-link-file', async () => {
   return { canceled: false, content, fileName: path.basename(filePath) };
 });
 
-ipcMain.handle('mega-resolve-links', async (_event, payload) => {
-  const rawText = typeof payload === 'string' ? payload : String(payload?.rawText || '');
-  const parsed = parseMegaUrls(rawText);
+async function resolveMegaLinksForImport(rawText) {
+  const parsed = parseMegaUrls(String(rawText || ''));
   if (parsed.length === 0) {
     return { ok: true, files: [], linkCount: 0 };
   }
@@ -4032,6 +4419,11 @@ ipcMain.handle('mega-resolve-links', async (_event, payload) => {
     };
   });
   return { ok: true, files, linkCount: parsed.length };
+}
+
+ipcMain.handle('mega-resolve-links', async (_event, payload) => {
+  const rawText = typeof payload === 'string' ? payload : String(payload?.rawText || '');
+  return resolveMegaLinksForImport(rawText);
 });
 
 ipcMain.handle('save-pending-queue', async (_event, pendingQueue) => {
@@ -4085,15 +4477,23 @@ async function validateUploadLogPath(filePath) {
 
 ipcMain.handle('save-global-settings', async (_event, globalSettings) => {
   assertConfigWriteAllowed();
-  if (String(globalSettings?.logFilePath || '').trim() !== String(configStore.load().globalSettings?.logFilePath || '').trim()) {
+  const existingGlobal = configStore.load().globalSettings || {};
+  if (String(globalSettings?.logFilePath || '').trim() !== String(existingGlobal.logFilePath || '').trim()) {
     await validateUploadLogPath(globalSettings?.logFilePath);
   }
-  await configStore.saveRendererGlobalSettings(globalSettings);
+  const preparedGlobal = globalSettings && typeof globalSettings === 'object'
+    ? {
+        ...globalSettings,
+        mega: prepareIncomingMegaBridgeSettings(globalSettings.mega, existingGlobal.mega)
+      }
+    : globalSettings;
+  await configStore.saveRendererGlobalSettings(preparedGlobal);
   globalSettings = configStore.load().globalSettings;
   _invalidateLogSettings(globalSettings);
   if (uploadManager) {
     try { uploadManager.updateSettings(null, globalSettings); } catch (error) { debugLog(`global settings runtime update failed: ${error.message}`); }
   }
+  try { cloudDropBridge.reconfigure(); } catch {}
   refreshTrayLanguage();
   return true;
 });
