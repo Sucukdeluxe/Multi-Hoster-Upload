@@ -1,0 +1,890 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const Module = require('node:module');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+
+const {
+  CloudDropBridgeClient,
+  DEFAULT_CLOUDDROP_BRIDGE_SETTINGS,
+  normalizeCloudDropBridgeSettings,
+  validateCloudDropBridgeToken,
+  validateCloudDropBridgeBaseUrl,
+  redactBridgeSecrets
+} = require('../lib/clouddrop-bridge');
+const { createPortableSettingsSnapshot, prepareImportedSettings } = require('../lib/settings-backup');
+
+const VALID_TOKEN = `cdmhu_${'a1b2c3d4'.repeat(8)}`;
+const OTHER_TOKEN = `cdmhu_${'98765432'.repeat(8)}`;
+
+function waitForCondition(predicate, timeoutMs = 4000, intervalMs = 15) {
+  return new Promise((resolve, reject) => {
+    const start = Date.now();
+    const check = () => {
+      if (predicate()) {
+        resolve();
+        return;
+      }
+      if (Date.now() - start >= timeoutMs) {
+        reject(new Error('Condition timed out'));
+        return;
+      }
+      setTimeout(check, intervalMs);
+    };
+    check();
+  });
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on('data', chunk => chunks.push(chunk));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (!raw) {
+        resolve(null);
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch (error) {
+        reject(error);
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+async function startMockServer(handler) {
+  const server = http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const body = req.method === 'POST' || req.method === 'PUT' ? await readJsonBody(req) : null;
+      await handler(req, res, url, body);
+    } catch (error) {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: error.message }));
+      }
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    close: () => new Promise(resolve => {
+      server.close(resolve);
+      if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    })
+  };
+}
+
+test('settings defaults, token/url validation and normalization', () => {
+  assert.deepEqual(DEFAULT_CLOUDDROP_BRIDGE_SETTINGS, {
+    enabled: false,
+    baseUrl: 'https://clouddrop.cc',
+    token: '',
+    clientName: '',
+    autoStart: true,
+    skipDuplicates: true,
+    hosters: []
+  });
+
+  assert.equal(validateCloudDropBridgeToken(VALID_TOKEN), true);
+  assert.equal(validateCloudDropBridgeToken(`  ${VALID_TOKEN}  `), true);
+  assert.equal(validateCloudDropBridgeToken(VALID_TOKEN.toUpperCase()), false);
+  assert.equal(validateCloudDropBridgeToken('cd_0123456789abcdef0123456789abcdef'), false);
+  assert.equal(validateCloudDropBridgeToken('cdmhu_1234'), false);
+  assert.equal(validateCloudDropBridgeToken(''), false);
+  assert.equal(validateCloudDropBridgeToken(null), false);
+
+  assert.equal(validateCloudDropBridgeBaseUrl(undefined), 'https://clouddrop.cc');
+  assert.equal(validateCloudDropBridgeBaseUrl(''), 'https://clouddrop.cc');
+  assert.equal(validateCloudDropBridgeBaseUrl('https://clouddrop.cc///'), 'https://clouddrop.cc');
+  assert.equal(validateCloudDropBridgeBaseUrl('http://127.0.0.1:4567/'), 'http://127.0.0.1:4567');
+  assert.equal(validateCloudDropBridgeBaseUrl('http://localhost:8080/sub/'), 'http://localhost:8080/sub');
+  assert.equal(validateCloudDropBridgeBaseUrl('http://clouddrop.cc'), null);
+  assert.equal(validateCloudDropBridgeBaseUrl('https://user:pass@clouddrop.cc'), null);
+  assert.equal(validateCloudDropBridgeBaseUrl('https://clouddrop.cc?a=1'), null);
+  assert.equal(validateCloudDropBridgeBaseUrl('ftp://clouddrop.cc'), null);
+  assert.equal(validateCloudDropBridgeBaseUrl('not-a-url'), null);
+
+  const existing = normalizeCloudDropBridgeSettings({
+    enabled: true,
+    baseUrl: 'https://clouddrop.cc/',
+    token: VALID_TOKEN,
+    clientName: '  VODSERVER-202  ',
+    autoStart: false,
+    skipDuplicates: true,
+    hosters: ['VOE.SX', 'clouddrop.cc', 'byse.sx', 'voe.sx']
+  });
+  assert.deepEqual(existing, {
+    enabled: true,
+    baseUrl: 'https://clouddrop.cc',
+    token: VALID_TOKEN,
+    clientName: 'VODSERVER-202',
+    autoStart: false,
+    skipDuplicates: true,
+    hosters: ['voe.sx', 'byse.sx']
+  });
+
+  const preserved = normalizeCloudDropBridgeSettings({ enabled: true, token: '' }, existing);
+  assert.equal(preserved.token, VALID_TOKEN);
+
+  const clearedByFlag = normalizeCloudDropBridgeSettings({ clearToken: true }, existing);
+  assert.equal(clearedByFlag.token, '');
+
+  const clearedByAltFlag = normalizeCloudDropBridgeSettings({ clearCloudDropBridgeToken: true }, existing);
+  assert.equal(clearedByAltFlag.token, '');
+});
+
+test('redactBridgeSecrets scrubs cdmhu tokens, Bearer headers, and MEGA key fragments', () => {
+  const megaFile = 'https://mega.nz/file/AbCdEf12#SecretFileKey0123456789ABCDEF';
+  const megaFolderFile = 'https://mega.nz/folder/Fold1234#SecretFolderKey0123456789/file/SubFile1';
+  const megaShort = 'https://mega.nz/file/xxxx#yyyy';
+  const megaLegacy = 'https://mega.nz/#!AbCdEf12!LegacySecretKey123456';
+  const raw = `Auth failed for Bearer ${VALID_TOKEN} token=${OTHER_TOKEN} urls: ${megaFile}, ${megaFolderFile}, ${megaShort}, ${megaLegacy}`;
+
+  const redacted = redactBridgeSecrets(raw);
+  assert.equal(redacted.includes(VALID_TOKEN), false);
+  assert.equal(redacted.includes(OTHER_TOKEN), false);
+  assert.equal(redacted.includes('SecretFileKey0123456789ABCDEF'), false);
+  assert.equal(redacted.includes('SecretFolderKey0123456789'), false);
+  assert.equal(redacted.includes('#yyyy'), false);
+  assert.equal(redacted.includes('LegacySecretKey123456'), false);
+  assert.equal(redacted.includes('https://mega.nz/file/AbCdEf12#<redacted>'), true);
+  assert.equal(redacted.includes('https://mega.nz/folder/Fold1234#<redacted>/file/SubFile1'), true);
+  assert.equal(redacted.includes('cdmhu_<redacted>'), true);
+
+  const fromError = redactBridgeSecrets(new Error(`Crash with ${VALID_TOKEN} on ${megaFile}`));
+  assert.equal(fromError.includes(VALID_TOKEN), false);
+  assert.equal(fromError.includes('SecretFileKey0123456789ABCDEF'), false);
+});
+
+test('testConnection sends heartbeat contract payload and handles 200, 401 and invalid inputs', async () => {
+  const receivedHeartbeats = [];
+  const server = await startMockServer(async (req, res, url, body) => {
+    if (req.method === 'POST' && url.pathname === '/api/cloud/mhu-bridge/heartbeat') {
+      receivedHeartbeats.push({ auth: req.headers.authorization, body });
+      if (req.headers.authorization !== `Bearer ${VALID_TOKEN}`) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Ungültiger oder widerrufener Bridge-Token' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        client: {
+          id: 'client-123',
+          name: body.clientName,
+          accountUsername: 'MEGA',
+          lastSeenAt: '2026-12-13T00:25:00.000Z'
+        },
+        serverTime: '2026-12-13T00:25:00.000Z'
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  try {
+    const client = new CloudDropBridgeClient({
+      getSettings: () => ({
+        enabled: true,
+        baseUrl: server.baseUrl,
+        token: VALID_TOKEN,
+        clientName: 'VODSERVER-202',
+        hosters: ['voe.sx', 'byse.sx']
+      }),
+      getRuntimeInfo: () => ({
+        appVersion: '2.1.99',
+        availableHosters: ['voe.sx', 'byse.sx', 'vidmoly.me', 'clouddrop.cc'],
+        defaultHosters: ['voe.sx', 'byse.sx', 'vidmoly.me']
+      })
+    });
+
+    const okResult = await client.testConnection();
+    assert.equal(okResult.ok, true);
+    assert.equal(okResult.statusCode, 200);
+    assert.equal(okResult.client.id, 'client-123');
+    assert.equal(okResult.client.accountUsername, 'MEGA');
+    assert.equal(okResult.serverTime, '2026-12-13T00:25:00.000Z');
+    assert.equal(okResult.error, null);
+
+    assert.equal(receivedHeartbeats.length, 1);
+    assert.equal(receivedHeartbeats[0].auth, `Bearer ${VALID_TOKEN}`);
+    assert.deepEqual(receivedHeartbeats[0].body, {
+      clientName: 'VODSERVER-202',
+      appVersion: '2.1.99',
+      availableHosters: ['voe.sx', 'byse.sx', 'vidmoly.me'],
+      defaultHosters: ['voe.sx', 'byse.sx']
+    });
+
+    const unauthResult = await client.testConnection({ token: OTHER_TOKEN });
+    assert.equal(unauthResult.ok, false);
+    assert.equal(unauthResult.statusCode, 401);
+    assert.match(unauthResult.error, /Bridge-Token/);
+
+    const badTokenResult = await client.testConnection({ token: 'invalid-token' });
+    assert.equal(badTokenResult.ok, false);
+    assert.equal(badTokenResult.statusCode, 0);
+
+    const badUrlResult = await client.testConnection({ baseUrl: 'http://evil.example.com' });
+    assert.equal(badUrlResult.ok, false);
+    assert.equal(badUrlResult.statusCode, 0);
+  } finally {
+    await server.close();
+  }
+});
+
+test('long-poll claims job, executes onJob, retries transient ack failure, and deduplicates repeat jobId', async () => {
+  let heartbeatCount = 0;
+  let pollCount = 0;
+  let ackAttempts = 0;
+  const ackedPayloads = [];
+  const sampleJob = {
+    jobId: 'job-001',
+    createdAt: '2026-12-13T00:25:01.000Z',
+    sourceLabel: 'Beispiel.S01 (2 Dateien)',
+    hosters: null,
+    autoStart: true,
+    skipDuplicates: true,
+    files: [
+      {
+        cloudFileId: 'cf-1',
+        filename: 'Episode.S01E01.mkv',
+        size: 1438000000,
+        fromFolder: 'Beispiel.S01',
+        megaUrl: 'https://mega.nz/file/AbCdEf12#SecretFileKey0123456789ABCDEF'
+      }
+    ],
+    warnings: []
+  };
+
+  const server = await startMockServer(async (req, res, url, body) => {
+    if (req.method === 'POST' && url.pathname === '/api/cloud/mhu-bridge/heartbeat') {
+      heartbeatCount += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        client: { id: 'cli-1', name: 'worker-1', accountUsername: 'UserA', lastSeenAt: '2026-12-13T00:25:00.000Z' },
+        serverTime: '2026-12-13T00:25:00.000Z'
+      }));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/cloud/mhu-bridge/poll') {
+      pollCount += 1;
+      if (pollCount === 1) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, jobs: [sampleJob] }));
+        return;
+      }
+      if (pollCount === 2) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, jobs: [sampleJob] }));
+        return;
+      }
+      await new Promise(resolve => {
+        const t = setTimeout(resolve, 400);
+        req.on('close', () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+      if (!res.writableEnded) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, jobs: [] }));
+      }
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/cloud/mhu-bridge/jobs/job-001/ack') {
+      ackAttempts += 1;
+      if (ackAttempts < 3) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Temporarily unavailable' }));
+        return;
+      }
+      ackedPayloads.push(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const handledJobs = [];
+  const emittedStates = [];
+  const client = new CloudDropBridgeClient({
+    getSettings: () => ({
+      enabled: true,
+      baseUrl: server.baseUrl,
+      token: VALID_TOKEN,
+      clientName: 'worker-1'
+    }),
+    getRuntimeInfo: () => ({
+      appVersion: '2.1.99',
+      availableHosters: ['voe.sx'],
+      defaultHosters: ['voe.sx']
+    }),
+    onJob: async job => {
+      handledJobs.push(job);
+      return {
+        status: 'completed',
+        resolvedCount: 1,
+        queuedCount: 1,
+        duplicateCount: 0,
+        skippedCount: 0,
+        started: true,
+        error: null,
+        details: [{ filename: 'Episode.S01E01.mkv', outcome: 'queued', hosters: ['voe.sx'] }]
+      };
+    },
+    pollTimeoutSeconds: 1,
+    heartbeatIntervalMs: 120,
+    ackRetryDelaysMs: [10, 10],
+    backoffDelaysMs: [20, 40],
+    jitterRatio: 0
+  });
+  client.on('status', st => emittedStates.push(st.state));
+
+  try {
+    client.start();
+    await waitForCondition(() => ackedPayloads.length === 1 && pollCount >= 3 && heartbeatCount >= 2);
+    await client.stop();
+
+    assert.equal(handledJobs.length, 1);
+    assert.equal(ackAttempts, 3);
+    assert.equal(ackedPayloads.length, 1);
+    assert.deepEqual(ackedPayloads[0], {
+      status: 'completed',
+      resolvedCount: 1,
+      queuedCount: 1,
+      duplicateCount: 0,
+      skippedCount: 0,
+      started: true,
+      error: null,
+      details: [{ filename: 'Episode.S01E01.mkv', outcome: 'queued', hosters: ['voe.sx'] }]
+    });
+    assert.equal(emittedStates.includes('connecting'), true);
+    assert.equal(emittedStates.includes('connected'), true);
+    const finalStatus = client.getStatus();
+    assert.equal(finalStatus.state, 'disabled');
+    assert.equal(finalStatus.clientId, 'cli-1');
+    assert.equal(finalStatus.accountUsername, 'UserA');
+    assert.equal(finalStatus.lastJobSummary.jobId, 'job-001');
+    assert.equal(finalStatus.lastJobSummary.queuedCount, 1);
+    assert.ok(finalStatus.lastJobAt);
+  } finally {
+    await client.stop();
+    await server.close();
+  }
+});
+
+test('HTTP 401 stops polling immediately without retry storm', async () => {
+  let heartbeatRequests = 0;
+  let pollRequests = 0;
+  const server = await startMockServer(async (req, res, url) => {
+    if (url.pathname === '/api/cloud/mhu-bridge/heartbeat') {
+      heartbeatRequests += 1;
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Token widerrufen' }));
+      return;
+    }
+    if (url.pathname === '/api/cloud/mhu-bridge/poll') {
+      pollRequests += 1;
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Token widerrufen' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const client = new CloudDropBridgeClient({
+    getSettings: () => ({ enabled: true, baseUrl: server.baseUrl, token: VALID_TOKEN }),
+    backoffDelaysMs: [10, 10],
+    jitterRatio: 0
+  });
+
+  try {
+    client.start();
+    await waitForCondition(() => client.getStatus().state === 'unauthorized');
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(heartbeatRequests, 1);
+    assert.equal(pollRequests, 0);
+    assert.equal(client.getStatus().state, 'unauthorized');
+    assert.match(client.getStatus().lastError, /widerrufen/);
+  } finally {
+    await client.stop();
+    await server.close();
+  }
+});
+
+test('HTTP 401 during poll stops polling immediately without retry storm', async () => {
+  let pollRequests = 0;
+  const server = await startMockServer(async (req, res, url) => {
+    if (url.pathname === '/api/cloud/mhu-bridge/heartbeat') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, client: { id: 'c1', name: 'n1', accountUsername: 'u1' } }));
+      return;
+    }
+    if (url.pathname === '/api/cloud/mhu-bridge/poll') {
+      pollRequests += 1;
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Revoked on poll' }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const client = new CloudDropBridgeClient({
+    getSettings: () => ({ enabled: true, baseUrl: server.baseUrl, token: VALID_TOKEN }),
+    backoffDelaysMs: [10, 10],
+    jitterRatio: 0
+  });
+
+  try {
+    client.start();
+    await waitForCondition(() => client.getStatus().state === 'unauthorized');
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(pollRequests, 1);
+    assert.equal(client.getStatus().state, 'unauthorized');
+  } finally {
+    await client.stop();
+    await server.close();
+  }
+});
+
+test('transient 503 errors back off and recover cleanly to connected', async () => {
+  let heartbeatAttempts = 0;
+  let pollAttempts = 0;
+  const server = await startMockServer(async (req, res, url) => {
+    if (url.pathname === '/api/cloud/mhu-bridge/heartbeat') {
+      heartbeatAttempts += 1;
+      if (heartbeatAttempts <= 2) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Service restarting' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        client: { id: 'cli-rec', name: 'rec', accountUsername: 'MEGA' },
+        serverTime: '2026-12-13T00:30:00.000Z'
+      }));
+      return;
+    }
+    if (url.pathname === '/api/cloud/mhu-bridge/poll') {
+      pollAttempts += 1;
+      if (pollAttempts === 1) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Poll blip' }));
+        return;
+      }
+      await new Promise(resolve => {
+        const t = setTimeout(resolve, 300);
+        req.on('close', () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+      if (!res.writableEnded) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, jobs: [] }));
+      }
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const states = [];
+  const client = new CloudDropBridgeClient({
+    getSettings: () => ({ enabled: true, baseUrl: server.baseUrl, token: VALID_TOKEN }),
+    backoffDelaysMs: [15, 25, 40],
+    jitterRatio: 0,
+    pollTimeoutSeconds: 1
+  });
+  client.on('status', st => states.push(st.state));
+
+  try {
+    client.start();
+    await waitForCondition(() => pollAttempts >= 2 && client.getStatus().state === 'connected');
+    assert.equal(states.includes('error'), true);
+    assert.equal(client.getStatus().state, 'connected');
+    assert.equal(client.getStatus().lastError, null);
+    assert.ok(heartbeatAttempts >= 4);
+  } finally {
+    await client.stop();
+    await server.close();
+  }
+});
+
+test('onJob exception posts failed ack with redacted token and MEGA key fragments', async () => {
+  const ackPayloads = [];
+  const logs = [];
+  let delivered = false;
+  const secretMegaUrl = 'https://mega.nz/file/ZyXwVu98#MegaSuperSecretKey1234567890';
+
+  const server = await startMockServer(async (req, res, url, body) => {
+    if (url.pathname === '/api/cloud/mhu-bridge/heartbeat') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, client: { id: 'cli-err', name: 'n', accountUsername: 'u' } }));
+      return;
+    }
+    if (url.pathname === '/api/cloud/mhu-bridge/poll') {
+      if (!delivered) {
+        delivered = true;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          jobs: [{
+            jobId: 'job-fail-1',
+            sourceLabel: 'Kaputt',
+            files: [{ cloudFileId: '1', filename: 'bad.mkv', size: 100, megaUrl: secretMegaUrl }]
+          }]
+        }));
+        return;
+      }
+      await new Promise(resolve => {
+        const t = setTimeout(resolve, 400);
+        req.on('close', () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+      if (!res.writableEnded) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, jobs: [] }));
+      }
+      return;
+    }
+    if (url.pathname === '/api/cloud/mhu-bridge/jobs/job-fail-1/ack') {
+      ackPayloads.push(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const client = new CloudDropBridgeClient({
+    getSettings: () => ({ enabled: true, baseUrl: server.baseUrl, token: VALID_TOKEN }),
+    onJob: async () => {
+      throw new Error(`Resolve error for ${secretMegaUrl} using Bearer ${VALID_TOKEN}`);
+    },
+    logger: {
+      info: msg => logs.push(msg),
+      warn: msg => logs.push(msg),
+      error: msg => logs.push(msg)
+    },
+    pollTimeoutSeconds: 1,
+    ackRetryDelaysMs: [10],
+    jitterRatio: 0
+  });
+
+  try {
+    client.start();
+    await waitForCondition(() => ackPayloads.length === 1);
+    const ack = ackPayloads[0];
+    assert.equal(ack.status, 'failed');
+    assert.equal(ack.queuedCount, 0);
+    assert.equal(ack.skippedCount, 1);
+    assert.equal(ack.started, false);
+    assert.equal(ack.error.includes(VALID_TOKEN), false);
+    assert.equal(ack.error.includes('MegaSuperSecretKey1234567890'), false);
+    assert.equal(ack.error.includes('#<redacted>'), true);
+    assert.equal(ack.error.includes('cdmhu_<redacted>'), true);
+
+    const status = client.getStatus();
+    assert.equal(status.lastJobSummary.status, 'failed');
+    assert.equal(status.lastJobSummary.error.includes(VALID_TOKEN), false);
+    assert.equal(status.lastJobSummary.error.includes('MegaSuperSecretKey1234567890'), false);
+
+    const combinedLogs = logs.join('\n');
+    assert.equal(combinedLogs.includes(VALID_TOKEN), false);
+    assert.equal(combinedLogs.includes('MegaSuperSecretKey1234567890'), false);
+  } finally {
+    await client.stop();
+    await server.close();
+  }
+});
+
+test('reconfigure aborts in-flight poll and switches cleanly to new settings', async () => {
+  const seenTokens = [];
+  let currentSettings = { enabled: true, baseUrl: '', token: VALID_TOKEN, clientName: 'node-a' };
+
+  const server = await startMockServer(async (req, res, url) => {
+    if (url.pathname === '/api/cloud/mhu-bridge/heartbeat') {
+      seenTokens.push(req.headers.authorization);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, client: { id: 'c', name: currentSettings.clientName, accountUsername: 'u' } }));
+      return;
+    }
+    if (url.pathname === '/api/cloud/mhu-bridge/poll') {
+      await new Promise(resolve => {
+        const t = setTimeout(resolve, 1500);
+        req.on('close', () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+      if (!res.writableEnded) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, jobs: [] }));
+      }
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  currentSettings.baseUrl = server.baseUrl;
+  const client = new CloudDropBridgeClient({
+    getSettings: () => currentSettings,
+    pollTimeoutSeconds: 2
+  });
+
+  try {
+    client.start();
+    await waitForCondition(() => seenTokens.includes(`Bearer ${VALID_TOKEN}`));
+
+    currentSettings = { enabled: true, baseUrl: server.baseUrl, token: OTHER_TOKEN, clientName: 'node-b' };
+    client.reconfigure();
+    await waitForCondition(() => seenTokens.includes(`Bearer ${OTHER_TOKEN}`));
+
+    currentSettings = { enabled: false, baseUrl: server.baseUrl, token: OTHER_TOKEN, clientName: 'node-b' };
+    client.reconfigure();
+    assert.equal(client.getStatus().state, 'disabled');
+    assert.equal(client.getStatus().enabled, false);
+  } finally {
+    await client.stop();
+    await server.close();
+  }
+});
+
+test('secret-store, config-store, and settings-backup roundtrip protects bridge token', async () => {
+  const originalLoad = Module._load;
+  const secretStorePath = require.resolve('../lib/secret-store');
+  const configStorePath = require.resolve('../lib/config-store');
+
+  const fakeSafeStorage = {
+    isAsyncEncryptionAvailable: async () => true,
+    encryptStringAsync: async value => Buffer.from(`dpapi:${value}`, 'utf8'),
+    decryptStringAsync: async buf => {
+      const raw = Buffer.from(buf).toString('utf8');
+      if (!raw.startsWith('dpapi:')) throw new Error('bad ciphertext');
+      return { result: raw.slice('dpapi:'.length), shouldReEncrypt: false };
+    }
+  };
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mhu-bridge-test-'));
+
+  try {
+    delete require.cache[secretStorePath];
+    delete require.cache[configStorePath];
+    Module._load = function mockedLoad(request, parent, isMain) {
+      if (request === 'electron') {
+        return { safeStorage: fakeSafeStorage };
+      }
+      return originalLoad.apply(this, arguments);
+    };
+
+    const secretStore = require('../lib/secret-store');
+    const ConfigStore = require('../lib/config-store');
+
+    const cfgObj = {
+      hosters: {},
+      globalSettings: {
+        mega: {
+          realDebridApiKey: 'rd-secret',
+          cloudDropBridge: {
+            enabled: true,
+            baseUrl: 'https://clouddrop.cc',
+            token: VALID_TOKEN,
+            clientName: 'PC-1',
+            autoStart: true,
+            skipDuplicates: true,
+            hosters: ['voe.sx']
+          }
+        }
+      }
+    };
+    await secretStore.encryptCredentials(cfgObj);
+    assert.equal(secretStore.isEncrypted(cfgObj.globalSettings.mega.cloudDropBridge.token), true);
+    assert.equal(cfgObj.globalSettings.mega.cloudDropBridge.token.includes(VALID_TOKEN), false);
+    assert.equal(secretStore.hasEncryptedCredentials(cfgObj), true);
+
+    const decrypted = await secretStore.decryptCredentials(cfgObj);
+    assert.equal(decrypted.config.globalSettings.mega.cloudDropBridge.token, VALID_TOKEN);
+
+    const mockApp = {
+      isPackaged: true,
+      getPath: () => tmpDir,
+      commandLine: { hasSwitch: () => false }
+    };
+    const store = new ConfigStore(mockApp);
+    await store.init();
+
+    await store.saveMegaSettings({
+      cloudDropBridge: {
+        enabled: true,
+        baseUrl: 'https://clouddrop.cc/',
+        token: VALID_TOKEN,
+        clientName: 'VODSERVER-202',
+        autoStart: true,
+        skipDuplicates: false,
+        hosters: ['voe.sx', 'byse.sx', 'clouddrop.cc']
+      }
+    });
+
+    const rawOnDisk = fs.readFileSync(store.filePath, 'utf8');
+    assert.equal(rawOnDisk.includes(VALID_TOKEN), false);
+    const parsedOnDisk = JSON.parse(rawOnDisk);
+    assert.equal(secretStore.isEncrypted(parsedOnDisk.globalSettings.mega.cloudDropBridge.token), true);
+
+    const reloadedStore = new ConfigStore(mockApp);
+    await reloadedStore.init();
+    const loaded = reloadedStore.load();
+    assert.deepEqual(loaded.globalSettings.mega.cloudDropBridge, {
+      enabled: true,
+      baseUrl: 'https://clouddrop.cc',
+      token: VALID_TOKEN,
+      clientName: 'VODSERVER-202',
+      autoStart: true,
+      skipDuplicates: false,
+      hosters: ['voe.sx', 'byse.sx']
+    });
+
+    await reloadedStore.saveRendererGlobalSettings({
+      ...loaded.globalSettings,
+      mega: {
+        ...loaded.globalSettings.mega,
+        cloudDropBridge: {
+          ...loaded.globalSettings.mega.cloudDropBridge,
+          token: '',
+          clientName: 'RENAMED-HOST'
+        }
+      }
+    });
+    const afterRendererSave = reloadedStore.load();
+    assert.equal(afterRendererSave.globalSettings.mega.cloudDropBridge.token, VALID_TOKEN);
+    assert.equal(afterRendererSave.globalSettings.mega.cloudDropBridge.clientName, 'RENAMED-HOST');
+
+    const portable = createPortableSettingsSnapshot(afterRendererSave);
+    assert.equal(portable.globalSettings.mega.cloudDropBridge.token, '');
+    assert.equal(JSON.stringify(portable).includes(VALID_TOKEN), false);
+    assert.equal(portable.globalSettings.mega.cloudDropBridge.clientName, 'RENAMED-HOST');
+
+    const imported = prepareImportedSettings(portable, { pathExists: () => true });
+    assert.equal(imported.globalSettings.mega.cloudDropBridge.token, '');
+
+    await reloadedStore.saveRendererGlobalSettings({
+      ...afterRendererSave.globalSettings,
+      mega: {
+        ...afterRendererSave.globalSettings.mega,
+        cloudDropBridge: {
+          ...afterRendererSave.globalSettings.mega.cloudDropBridge,
+          token: '',
+          clearToken: true
+        }
+      }
+    });
+    assert.equal(reloadedStore.load().globalSettings.mega.cloudDropBridge.token, '');
+
+    await reloadedStore.saveMegaSettings({
+      cloudDropBridge: { token: OTHER_TOKEN }
+    });
+    assert.equal(reloadedStore.load().globalSettings.mega.cloudDropBridge.token, OTHER_TOKEN);
+
+    await reloadedStore.saveMegaSettings({
+      clearCloudDropBridgeToken: true
+    });
+    assert.equal(reloadedStore.load().globalSettings.mega.cloudDropBridge.token, '');
+  } finally {
+    Module._load = originalLoad;
+    delete require.cache[secretStorePath];
+    delete require.cache[configStorePath];
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('processedJobIds stays bounded at 500 entries', () => {
+  const client = new CloudDropBridgeClient();
+  for (let i = 0; i < 550; i += 1) {
+    client._rememberProcessedJob(`job-${i}`, { status: 'completed' }, true);
+  }
+  assert.equal(client._processedJobIds.size, 500);
+  assert.equal(client._processedJobIds.has('job-0'), false);
+  assert.equal(client._processedJobIds.has('job-49'), false);
+  assert.equal(client._processedJobIds.has('job-50'), true);
+  assert.equal(client._processedJobIds.has('job-549'), true);
+});
+
+test('reconfigure clears stale client identity on token rotation and preserves server-assigned client.name', async () => {
+  let currentSettings = { enabled: true, baseUrl: '', token: VALID_TOKEN, clientName: 'Local-PC' };
+  const server = await startMockServer(async (req, res, url) => {
+    if (url.pathname === '/api/cloud/mhu-bridge/heartbeat') {
+      if (req.headers.authorization === `Bearer ${VALID_TOKEN}`) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          client: { id: 'client-a', name: 'CloudDrop-Server-A', accountUsername: 'AccountA', lastSeenAt: '2026-12-13T01:00:00.000Z' },
+          serverTime: '2026-12-13T01:00:00.000Z'
+        }));
+        return;
+      }
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Token B ungültig' }));
+      return;
+    }
+    if (url.pathname === '/api/cloud/mhu-bridge/poll') {
+      await new Promise(resolve => {
+        const t = setTimeout(resolve, 1000);
+        req.on('close', () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+      if (!res.writableEnded) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, jobs: [] }));
+      }
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  currentSettings.baseUrl = server.baseUrl;
+  const client = new CloudDropBridgeClient({
+    getSettings: () => currentSettings,
+    pollTimeoutSeconds: 1
+  });
+
+  try {
+    client.start();
+    await waitForCondition(() => client.getStatus().state === 'connected');
+    assert.equal(client.getStatus().clientId, 'client-a');
+    assert.equal(client.getStatus().clientName, 'CloudDrop-Server-A');
+    assert.equal(client.getStatus().accountUsername, 'AccountA');
+
+    currentSettings = { enabled: true, baseUrl: server.baseUrl, token: OTHER_TOKEN, clientName: 'Local-PC' };
+    client.reconfigure();
+    await waitForCondition(() => client.getStatus().state === 'unauthorized');
+    assert.equal(client.getStatus().clientId, null);
+    assert.equal(client.getStatus().accountUsername, null);
+    assert.equal(client.getStatus().lastSeenAt, null);
+  } finally {
+    await client.stop();
+    await server.close();
+  }
+});
