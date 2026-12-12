@@ -6013,3 +6013,248 @@ input[type="checkbox"] {
 .mega-secret-row .key-input {
   flex: 1 1 auto;
 }
+
+.clouddrop-bridge-card {
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-secondary);
+  margin-bottom: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.clouddrop-bridge-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.clouddrop-bridge-status-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.clouddrop-bridge-heading-label {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.clouddrop-bridge-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 36px;
+  padding: 7px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-muted);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  transition: color 180ms ease-out, background-color 180ms ease-out, border-color 180ms ease-out;
+}
+
+.clouddrop-bridge-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: currentColor;
+}
+
+.clouddrop-bridge-state-text {
+  display: inline-block;
+  text-box: trim-both cap alphabetic;
+  padding-block: 1px;
+}
+
+@supports not (text-box: trim-both cap alphabetic) {
+  .clouddrop-bridge-state-text {
+    transform: translateY(-0.5px);
+  }
+}
+
+.clouddrop-bridge-state[data-state="connected"] {
+  color: #a6e8c2;
+  background: #23382e;
+  border-color: #3e6650;
+}
+
+.clouddrop-bridge-state[data-state="connecting"] {
+  color: #c6d8ff;
+  background: #29354a;
+  border-color: #51668a;
+}
+
+.clouddrop-bridge-state[data-state="unauthorized"],
+.clouddrop-bridge-state[data-state="error"] {
+  color: #ffb1b1;
+  background: #432b2b;
+  border-color: #754747;
+}
+
+.clouddrop-bridge-token-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--text-muted);
+}
+
+.clouddrop-bridge-token-state[data-saved="true"] {
+  color: #a6e8c2;
+  border-color: #3e6650;
+}
+
+.clouddrop-bridge-hint {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.clouddrop-bridge-field-row {
+  display: grid;
+  grid-template-columns: 150px minmax(0, 1fr);
+  gap: 10px;
+  align-items: center;
+}
+
+.clouddrop-bridge-field-row label {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.clouddrop-bridge-field-row .key-input {
+  width: 100%;
+  min-width: 0;
+}
+
+.clouddrop-bridge-token-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.clouddrop-bridge-token-controls .key-input {
+  flex: 1 1 240px;
+}
+
+.clouddrop-bridge-hosters {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.clouddrop-bridge-hosters-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.clouddrop-bridge-hosters-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+}
+
+.clouddrop-bridge-hoster-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.clouddrop-bridge-hoster-option input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.clouddrop-bridge-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 20px;
+  margin: 4px 0 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.clouddrop-bridge-meta > div {
+  min-width: 0;
+}
+
+.clouddrop-bridge-meta dt {
+  color: var(--text-muted);
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+
+.clouddrop-bridge-meta dd {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.clouddrop-bridge-feedback,
+.clouddrop-bridge-error {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-input);
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text);
+}
+
+.clouddrop-bridge-feedback[data-tone="success"] {
+  color: #a6e8c2;
+  background: #23382e;
+  border-color: #3e6650;
+}
+
+.clouddrop-bridge-feedback[data-tone="error"],
+.clouddrop-bridge-error {
+  color: #ffb1b1;
+  background: #432b2b;
+  border-color: #754747;
+}
+
+@media (max-width: 900px) {
+  .clouddrop-bridge-field-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .clouddrop-bridge-meta {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .clouddrop-bridge-state {
+    transition: none;
+  }
+}

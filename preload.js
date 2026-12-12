@@ -117,6 +117,19 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.on('cloud-log:status', listener);
     return () => ipcRenderer.removeListener('cloud-log:status', listener);
   },
+  getCloudDropBridgeStatus: () => ipcRenderer.invoke('clouddrop-bridge:status'),
+  testCloudDropBridge: (override) => ipcRenderer.invoke('clouddrop-bridge:test', override),
+  onCloudDropBridgeStatus: (callback) => {
+    const listener = (_event, status) => callback(status);
+    ipcRenderer.on('clouddrop-bridge:status', listener);
+    return () => ipcRenderer.removeListener('clouddrop-bridge:status', listener);
+  },
+  onCloudDropBridgeEnqueue: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('clouddrop-bridge:enqueue', listener);
+    return () => ipcRenderer.removeListener('clouddrop-bridge:enqueue', listener);
+  },
+  replyCloudDropBridgeEnqueue: (requestId, result) => ipcRenderer.send('clouddrop-bridge:enqueue-reply', { requestId, ...(result && typeof result === 'object' ? result : {}) }),
 
   // Clipboard
   copyToClipboard: (text) => ipcRenderer.invoke('copy-to-clipboard', text),
@@ -247,5 +260,7 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.removeAllListeners('drop-target:files');
     ipcRenderer.removeAllListeners('account-switched');
     ipcRenderer.removeAllListeners('session-failed-accounts-changed');
+    ipcRenderer.removeAllListeners('clouddrop-bridge:status');
+    ipcRenderer.removeAllListeners('clouddrop-bridge:enqueue');
   }
 });
