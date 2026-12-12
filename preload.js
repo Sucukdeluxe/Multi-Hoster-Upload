@@ -59,6 +59,10 @@ contextBridge.exposeInMainWorld('api', {
   // Global settings
   getGlobalSettings: () => ipcRenderer.invoke('get-global-settings'),
   saveGlobalSettings: (settings) => ipcRenderer.invoke('save-global-settings', settings),
+  getMegaSettings: () => ipcRenderer.invoke('get-mega-settings'),
+  saveMegaSettings: (settings) => ipcRenderer.invoke('save-mega-settings', settings),
+  megaResolveLinks: (payload) => ipcRenderer.invoke('mega-resolve-links', payload),
+  megaSelectLinkFile: () => ipcRenderer.invoke('mega-select-link-file'),
   savePendingQueue: (pendingQueue) => ipcRenderer.invoke('save-pending-queue', pendingQueue),
   finishClosePreparation: (payload = true) => ipcRenderer.invoke('app:finish-close', payload),
   onPrepareClose: (callback) => {
