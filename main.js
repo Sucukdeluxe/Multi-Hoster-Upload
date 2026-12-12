@@ -8,6 +8,7 @@ if (relaunchWithThreadpoolSize(app)) {
 const { createStartupWindow, createStartupQuery, createStartupDiagnostics, summarizeStartupPixels, createNativeStartupLog } = require('./lib/startup-renderer');
 nativeTheme.themeSource = 'dark';
 const path = require('path');
+const os = require('os');
 const { pathToFileURL } = require('node:url');
 const fs = require('fs');
 const startupDiagnostics = createStartupDiagnostics({
@@ -58,6 +59,9 @@ const { runtimePerformance } = require('./lib/performance-monitor');
 const { RuntimeProfile } = require('./lib/runtime-profile');
 const runtimeProfile = new RuntimeProfile();
 const { SystemMetrics } = require('./lib/system-metrics');
+const { parseMegaUrls, resolveMegaMetadata, redactMegaUrl } = require('./lib/mega-metadata');
+const { fetchByseAccountStorage, isByseStorageFull } = require('./lib/byse-account-storage');
+const { MegaStageCoordinator } = require('./lib/mega-stage-coordinator');
 const systemMetrics = new SystemMetrics({ shouldCollect: () => mcpService?.active === true });
 runtimePerformance.observeSyncFileOperations(fs);
 const { McpUpdate } = require('./lib/mcp-update');
@@ -1427,13 +1431,59 @@ function buildUploadTasksFromJobs(config, jobs, pick) {
     if (!job || !job.file || !job.hoster) continue;
     const account = pick(job.hoster);
     if (!account) { debugLog(`  skip ${job.hoster}: no enabled account`); continue; }
+    const isMega = job.sourceType === 'mega' && job.megaMeta && typeof job.megaMeta === 'object';
     tasks.push(buildTaskFromAccount(job.hoster, account, {
       file: job.file,
       jobId: job.id || job.jobId || null,
-      sourceCleanupToken: job.sourceCleanupToken || null
+      sourceCleanupToken: isMega ? null : (job.sourceCleanupToken || null),
+      ...(isMega ? {
+        sourceType: 'mega',
+        megaMeta: job.megaMeta,
+        displayName: job.megaMeta.fileName || job.fileName || '',
+        remoteResume: job.remoteResume && typeof job.remoteResume === 'object' ? job.remoteResume : null
+      } : {})
     }));
   }
   return tasks;
+}
+
+function sanitizeMegaSettingsForRenderer(mega) {
+  const src = mega && typeof mega === 'object' ? mega : {};
+  return {
+    maxConcurrentFiles: Math.max(1, Math.min(5, Number(src.maxConcurrentFiles) || 2)),
+    maxDiskGb: Math.max(5, Math.min(100, Number(src.maxDiskGb) || 15)),
+    preferVoeNative: src.preferVoeNative !== false,
+    byseViaVoeChain: src.byseViaVoeChain === true,
+    realDebridApiKey: '',
+    hasRealDebridApiKey: typeof src.realDebridApiKey === 'string' && src.realDebridApiKey.trim().length > 0,
+    smartProxyEnabled: src.smartProxyEnabled !== false,
+    smartProxyConfig: typeof src.smartProxyConfig === 'string' ? src.smartProxyConfig : '',
+    recheck509Minutes: Math.max(1, Math.min(1440, Number(src.recheck509Minutes) || 60)),
+    tempDir: typeof src.tempDir === 'string' ? src.tempDir : ''
+  };
+}
+
+function sanitizeGlobalSettingsForRenderer(globalSettings) {
+  if (!globalSettings || typeof globalSettings !== 'object') return {};
+  return {
+    ...globalSettings,
+    mega: sanitizeMegaSettingsForRenderer(globalSettings.mega)
+  };
+}
+
+function filterLocalSourceCleanupGroups(groups, jobs) {
+  if (!Array.isArray(groups) || groups.length === 0) return [];
+  const megaJobIds = new Set(
+    (Array.isArray(jobs) ? jobs : [])
+      .filter(j => j && j.sourceType === 'mega' && j.id)
+      .map(j => j.id)
+  );
+  return groups.filter(group => {
+    if (!group || typeof group !== 'object') return false;
+    if (typeof group.file === 'string' && group.file.startsWith('mega://')) return false;
+    if (Array.isArray(group.jobs) && group.jobs.some(j => j && megaJobIds.has(j.jobId))) return false;
+    return true;
+  });
 }
 
 async function registerAutomationCompletionJobs(manager, jobs) {
@@ -1441,6 +1491,7 @@ async function registerAutomationCompletionJobs(manager, jobs) {
   if (!manager._automationCompletionMetadata) manager._automationCompletionMetadata = new Map();
   const folderSettings = configStore.load().globalSettings?.folderMonitor || {};
   const candidates = jobs.filter(job => {
+    if (job?.sourceType === 'mega') return false;
     const monitoredManualJob = folderSettings.enabled === true && isPathWithinAutomationFolder(job?.file, folderSettings.folderPath, folderSettings.recursive === true);
     return (job?.automationAdmission === true || monitoredManualJob) && job.id && job.file && job.hoster;
   });
@@ -1628,24 +1679,38 @@ async function checkByseHealth(hosterConfig) {
     return { status: 'error', message: 'API lieferte kein gültiges JSON' };
   }
 
+  let storage = null;
+  try {
+    storage = await fetchByseAccountStorage(hosterConfig, { forceRefresh: true });
+  } catch {}
+
   const serverResult = serverPayload.result;
-  if (typeof serverResult === 'string' && /^https?:\/\//i.test(serverResult.trim())) {
-    return { status: 'ok', message: 'API Key gültig, Upload-Server verfügbar' };
-  }
-
   const msg = String(serverPayload.msg || serverPayload.message || '').trim();
+  const hasServerUrl = typeof serverResult === 'string' && /^https?:\/\//i.test(serverResult.trim());
+  const isServerOk = hasServerUrl || /^ok$/i.test(msg);
 
-  // Byse API returns { msg: "OK", result: <server-url> } on success.
-  // If msg is "OK" but result wasn't a valid URL, treat as success with warning.
-  if (/^ok$/i.test(msg)) {
-    return { status: 'ok', message: 'API Key gültig' };
+  if (isServerOk) {
+    if (storage && isByseStorageFull(storage)) {
+      if (hosterConfig.id) {
+        _accountCooldowns.markFailure({ hoster: 'byse.sx', accountId: hosterConfig.id, mode: 'storage-exhausted' });
+      }
+      return { status: 'warn', message: 'Speicher voll - Account pausiert', storage };
+    }
+    if (storage && hosterConfig.id) {
+      await _accountCooldowns.reenableIfFreeSpace('byse.sx', hosterConfig.id, () => true);
+    }
+    return {
+      status: 'ok',
+      message: hasServerUrl ? 'API Key gültig, Upload-Server verfügbar' : 'API Key gültig',
+      storage
+    };
   }
 
   if (msg) {
-    return { status: 'error', message: msg };
+    return { status: 'error', message: msg, storage };
   }
 
-  return { status: 'error', message: 'API Key ungültig oder Server nicht erreichbar' };
+  return { status: 'error', message: 'API Key ungültig oder Server nicht erreichbar', storage };
 }
 
 async function checkClouddropHealth(hosterConfig) {
@@ -2045,6 +2110,13 @@ app.whenReady().then(async () => {
     pid: process.pid
   });
   _sweepOrphanConfigTmps();
+  try {
+    const stageTempRoot = configStore.load()?.globalSettings?.mega?.tempDir || os.tmpdir();
+    const cleaned = await MegaStageCoordinator.cleanupOrphanedStages(stageTempRoot);
+    if (cleaned.removedCount > 0) debugLog(`mega-stage: removed ${cleaned.removedCount} orphaned stage directories`);
+  } catch (error) {
+    debugLog(`mega-stage orphan cleanup failed: ${error.message}`);
+  }
   sourceDeleteJournal = new SourceDeleteJournal(
     path.join(app.getPath('userData'), 'source-delete-journal.jsonl')
   );
@@ -2169,7 +2241,12 @@ ipcMain.handle('debug-log', (_event, msg) => {
 });
 
 ipcMain.handle('get-config', () => {
-  return { ...configStore.load(), mcpUpdatePending: mcpUpdate.blocksTransfers() };
+  const loaded = configStore.load();
+  return {
+    ...loaded,
+    globalSettings: sanitizeGlobalSettingsForRenderer(loaded.globalSettings),
+    mcpUpdatePending: mcpUpdate.blocksTransfers()
+  };
 });
 
 ipcMain.handle('cloud-log:status', event => {
@@ -2207,7 +2284,11 @@ ipcMain.handle('cloud-log:backfill', async event => {
 
 ipcMain.handle('save-config', async (_event, config) => {
   assertConfigWriteAllowed();
-  if (config?.globalSettings) config.globalSettings.cloudLogSync = configStore.load().globalSettings.cloudLogSync;
+  if (config?.globalSettings) {
+    const existingGlobal = configStore.load().globalSettings || {};
+    config.globalSettings.cloudLogSync = existingGlobal.cloudLogSync;
+    config.globalSettings.mega = configStore._normalizeMegaSettings(config.globalSettings.mega, existingGlobal.mega);
+  }
   await configStore.save(config);
   if (config && config.globalSettings) _invalidateLogSettings(config.globalSettings);
   try {
@@ -2648,7 +2729,10 @@ ipcMain.handle('start-upload', async (_event, payload) => {
   const hosters = payload && Array.isArray(payload.hosters) ? payload.hosters : [];
   const jobs = payload && Array.isArray(payload.jobs) ? payload.jobs : [];
   const isAutoRetry = !!(payload && payload.isAutoRetry);
-  const sourceCleanupGroups = payload && Array.isArray(payload.sourceCleanupGroups) ? payload.sourceCleanupGroups : [];
+  const sourceCleanupGroups = filterLocalSourceCleanupGroups(
+    payload && Array.isArray(payload.sourceCleanupGroups) ? payload.sourceCleanupGroups : [],
+    jobs
+  );
   const batchPlan = summarizeBatchPlan({ files, hosters, jobs });
 
   // At 500+ jobs JSON.stringify blew up the debug log with MB-sized lines
@@ -2700,7 +2784,11 @@ ipcMain.handle('start-upload', async (_event, payload) => {
   }
 
   uploadManager = new UploadManager(config.hosterSettings || {}, config.globalSettings || {}, buildAccountPools(config), {
-    acquireDoodstreamSession: (task) => doodstreamHealthCoordinator.acquire({ username: task.username, password: task.password })
+    acquireDoodstreamSession: (task) => doodstreamHealthCoordinator.acquire({ username: task.username, password: task.password }),
+    checkByseStorage: async (account, fileSize, signal) => {
+      const storage = await fetchByseAccountStorage(account, { signal });
+      return { isFull: isByseStorageFull(storage, fileSize), storage };
+    }
   });
   globalThis._mhuUploadManagerRef = uploadManager;
   const _thisManager = uploadManager;
@@ -2904,6 +2992,7 @@ ipcMain.handle('start-upload', async (_event, payload) => {
   });
 
   uploadManager.on('job-settled', (event) => {
+    if (!event || !event.sourceCleanupToken || String(event.file || '').startsWith('mega://')) return;
     sourceCleanup.settle(event);
   });
 
@@ -3099,7 +3188,10 @@ ipcMain.handle('add-jobs-to-batch', async (_event, payload) => {
   }
   const config = configStore.load();
   const jobs = payload && Array.isArray(payload.jobs) ? payload.jobs : [];
-  const sourceCleanupGroups = payload && Array.isArray(payload.sourceCleanupGroups) ? payload.sourceCleanupGroups : [];
+  const sourceCleanupGroups = filterLocalSourceCleanupGroups(
+    payload && Array.isArray(payload.sourceCleanupGroups) ? payload.sourceCleanupGroups : [],
+    jobs
+  );
   const pick = makeAccountPicker(config);
   const tasks = buildUploadTasksFromJobs(config, jobs, pick);
   persistRotation(pick);
@@ -3832,7 +3924,105 @@ ipcMain.handle('save-hoster-settings', async (_event, hosterSettings) => {
 // --- Global settings ---
 ipcMain.handle('get-global-settings', () => {
   const config = configStore.load();
-  return config.globalSettings || {};
+  return sanitizeGlobalSettingsForRenderer(config.globalSettings || {});
+});
+
+ipcMain.handle('get-mega-settings', () => {
+  const config = configStore.load();
+  return sanitizeMegaSettingsForRenderer(config.globalSettings?.mega);
+});
+
+ipcMain.handle('save-mega-settings', async (_event, megaSettings) => {
+  assertConfigWriteAllowed();
+  await configStore.saveMegaSettings(megaSettings);
+  const nextGlobal = configStore.load().globalSettings;
+  if (uploadManager) {
+    try { uploadManager.updateSettings(null, nextGlobal); } catch (error) { debugLog(`mega settings runtime update failed: ${error.message}`); }
+  }
+  return sanitizeMegaSettingsForRenderer(nextGlobal?.mega);
+});
+
+ipcMain.handle('mega-select-link-file', async () => {
+  const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+    title: shellText('Mega-Link-Datei auswählen', 'Select Mega link file'),
+    filters: [
+      { name: shellText('Textdateien', 'Text files'), extensions: ['txt', 'list'] },
+      { name: shellText('Alle Dateien', 'All files'), extensions: ['*'] }
+    ],
+    properties: ['openFile']
+  });
+  if (canceled || !filePaths || !filePaths.length) return { canceled: true };
+  const filePath = filePaths[0];
+  const content = await fs.promises.readFile(filePath, 'utf-8');
+  return { canceled: false, content, fileName: path.basename(filePath) };
+});
+
+ipcMain.handle('mega-resolve-links', async (_event, payload) => {
+  const rawText = typeof payload === 'string' ? payload : String(payload?.rawText || '');
+  const parsed = parseMegaUrls(rawText);
+  if (parsed.length === 0) {
+    return { ok: true, files: [], linkCount: 0 };
+  }
+  debugLog(`mega-resolve-links: resolving ${parsed.length} link(s): ${parsed.slice(0, 5).map(p => redactMegaUrl(p.redactedUrl || p.rawUrl)).join(', ')}`);
+  const resolved = await resolveMegaMetadata(parsed);
+  const dupMap = new Map();
+  try {
+    const logEntries = await _scanOwnUploadLog();
+    for (const entry of logEntries) {
+      if (!entry || !entry.fileName) continue;
+      const key = String(entry.fileName).trim().toLowerCase();
+      if (!dupMap.has(key)) dupMap.set(key, new Set());
+      if (entry.hoster) dupMap.get(key).add(entry.hoster);
+    }
+  } catch {}
+  try {
+    const history = await configStore.loadHistory();
+    for (const batch of Array.isArray(history) ? history : []) {
+      for (const file of Array.isArray(batch?.files) ? batch.files : []) {
+        const name = String(file?.name || '').trim().toLowerCase();
+        if (!name) continue;
+        for (const res of Array.isArray(file?.results) ? file.results : []) {
+          if (res?.status !== 'done' || !res.hoster) continue;
+          if (!dupMap.has(name)) dupMap.set(name, new Set());
+          dupMap.get(name).add(res.hoster);
+        }
+      }
+    }
+  } catch {}
+
+  const files = resolved.map(item => {
+    const lowerName = String(item.fileName || '').trim().toLowerCase();
+    const duplicateHosters = dupMap.has(lowerName) ? [...dupMap.get(lowerName)] : [];
+    const redacted = redactMegaUrl(item.redactedUrl || item.rawUrl || '');
+    return {
+      nodeId: item.nodeId,
+      folderId: item.folderId || null,
+      folderPath: item.folderPath || '',
+      fileName: item.fileName,
+      fileSize: Number(item.fileSize) || 0,
+      ts: item.ts || null,
+      sourceKind: item.sourceKind,
+      canonicalFileKey: item.canonicalFileKey,
+      redactedUrl: redacted,
+      isVideo: item.isVideo === true,
+      isSample: item.isSample === true,
+      isDuplicate: duplicateHosters.length > 0,
+      duplicateHosters,
+      megaMeta: {
+        nodeId: item.nodeId,
+        folderId: item.folderId || null,
+        fileName: item.fileName,
+        fileSize: Number(item.fileSize) || 0,
+        sourceKind: item.sourceKind,
+        canonicalFileKey: item.canonicalFileKey,
+        rawUrl: item.rawUrl,
+        redactedUrl: redacted,
+        fileKeyHex: item.fileKeyHex,
+        nonceHex: item.nonceHex
+      }
+    };
+  });
+  return { ok: true, files, linkCount: parsed.length };
 });
 
 ipcMain.handle('save-pending-queue', async (_event, pendingQueue) => {

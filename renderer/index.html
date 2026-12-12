@@ -84,6 +84,7 @@
           <div class="menu-dropdown" data-menu-dropdown="datei" style="display:none">
             <button class="menu-dropdown-item" data-menu-action="add-files"><span>Dateien hinzufügen</span></button>
             <button class="menu-dropdown-item" data-menu-action="add-folder"><span>Ordner hinzufügen</span></button>
+            <button class="menu-dropdown-item" data-menu-action="add-mega-links"><span>Mega-Links hinzufügen</span></button>
             <div class="menu-separator"></div>
             <div class="menu-submenu" data-submenu="sicherung">
               <button class="menu-submenu-trigger" aria-haspopup="menu" aria-expanded="false">Sicherung</button>
@@ -262,6 +263,7 @@
       <div class="toolbar-right">
         <button class="btn btn-xs btn-primary" id="addFilesBtn">+ Dateien</button>
         <button class="btn btn-xs btn-secondary" id="addFolderBtn">+ Ordner</button>
+        <button class="btn btn-xs btn-secondary" id="addMegaLinksBtn">+ Mega-Links</button>
       </div>
       </div>
 
@@ -722,6 +724,61 @@
       <div class="modal-footer">
         <button class="btn btn-secondary" id="cancelHosterModalBtn">Abbrechen</button>
         <button class="btn btn-primary" id="confirmHosterModalBtn">Übernehmen</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="megaImportModal" style="display:none" aria-hidden="true">
+    <div class="modal-card mega-import-modal-card" role="dialog" aria-modal="true" aria-labelledby="megaImportModalTitle" aria-describedby="megaImportModalSubtitle">
+      <div class="modal-header">
+        <div>
+          <h3 id="megaImportModalTitle">Mega-Links importieren</h3>
+          <p id="megaImportModalSubtitle">Mega-Datei- und Ordner-Links einfügen oder als .txt-Datei laden und vorab prüfen.</p>
+        </div>
+        <button class="icon-btn" id="closeMegaImportModalBtn" aria-label="Schließen">&times;</button>
+      </div>
+      <div class="modal-body mega-import-body">
+        <div class="mega-input-section" id="megaDropZone">
+          <label class="mega-field-label" for="megaLinksTextarea">Mega-Links (eine URL pro Zeile oder .txt hierher ziehen)</label>
+          <textarea class="mega-links-textarea" id="megaLinksTextarea" rows="4" spellcheck="false" placeholder="https://mega.nz/file/...&#10;https://mega.nz/folder/..."></textarea>
+          <div class="mega-input-actions">
+            <button type="button" class="btn btn-xs btn-secondary" id="megaLoadTxtBtn">.txt-Datei laden</button>
+            <button type="button" class="btn btn-xs btn-primary" id="megaResolveLinksBtn">Links prüfen</button>
+            <span class="mega-resolve-status" id="megaResolveStatus" role="status" aria-live="polite"></span>
+          </div>
+        </div>
+        <div class="mega-preview-section" id="megaPreviewSection" hidden>
+          <div class="mega-preview-toolbar">
+            <div class="mega-preview-buttons">
+              <button type="button" class="btn btn-xs btn-secondary" id="megaSelectAllBtn">Alle</button>
+              <button type="button" class="btn btn-xs btn-secondary" id="megaSelectVideosBtn">Nur Videos</button>
+              <button type="button" class="btn btn-xs btn-secondary" id="megaSelectNoneBtn">Keine</button>
+            </div>
+            <span class="mega-selection-summary" id="megaSelectionSummary"></span>
+          </div>
+          <div class="mega-preview-table-wrap">
+            <table class="mega-preview-table">
+              <thead>
+                <tr>
+                  <th class="mega-col-check"><input type="checkbox" id="megaCheckAllHeader" aria-label="Alle Dateien auswählen"></th>
+                  <th class="mega-col-name">Dateiname</th>
+                  <th class="mega-col-folder">Ordner</th>
+                  <th class="mega-col-size">Größe</th>
+                  <th class="mega-col-status">Status</th>
+                </tr>
+              </thead>
+              <tbody id="megaPreviewBody"></tbody>
+            </table>
+          </div>
+          <div class="mega-hosters-section">
+            <span class="mega-field-label">Ziel-Hoster</span>
+            <div class="mega-hosters-grid" id="megaHosterChecklist"></div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" id="cancelMegaImportModalBtn">Abbrechen</button>
+        <button type="button" class="btn btn-primary" id="confirmMegaImportBtn" disabled>Zur Queue hinzufügen</button>
       </div>
     </div>
   </div>

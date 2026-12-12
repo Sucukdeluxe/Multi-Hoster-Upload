@@ -31,6 +31,7 @@
   }
 
   function getAccountPausePresentation(record, now = Date.now()) {
+    if (record?.mode === 'storage-exhausted') return { mode: 'storage-exhausted', remainingSeconds: null, expired: false };
     if (record?.mode === 'manual') return { mode: 'manual', remainingSeconds: null, expired: false };
     const pausedUntil = Number(record?.pausedUntil);
     const remainingSeconds = Number.isFinite(pausedUntil) ? Math.max(0, Math.ceil((pausedUntil - now) / 1000)) : 0;
@@ -52,7 +53,40 @@
     if (typeof api?.getSessionFailedAccounts === 'function') apply(await api.getSessionFailedAccounts());
   }
 
+  function formatBinaryBytesAmount(bytes, locale) {
+    const value = Math.max(0, Number(bytes) || 0);
+    const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
+    let scaled = value;
+    let idx = 0;
+    while (scaled >= 1024 && idx < units.length - 1) {
+      scaled /= 1024;
+      idx += 1;
+    }
+    const formatted = new Intl.NumberFormat(locale, {
+      minimumFractionDigits: idx === 0 ? 0 : 2,
+      maximumFractionDigits: idx === 0 ? 0 : 2
+    }).format(scaled);
+    return `${formatted} ${units[idx]}`;
+  }
+
   function formatAccountStorage(storage, locale = 'en-US') {
+    if (storage && typeof storage.usedBytes === 'number' && Number.isFinite(storage.usedBytes)) {
+      const isDe = String(locale).startsWith('de');
+      const usedText = formatBinaryBytesAmount(storage.usedBytes, locale);
+      if (storage.unlimited === true && (storage.totalBytes === null || storage.totalBytes === undefined)) {
+        return `${usedText} (${isDe ? 'Unbegrenzt' : 'Unlimited'})`;
+      }
+      if (typeof storage.totalBytes === 'number' && Number.isFinite(storage.totalBytes) && storage.totalBytes > 0) {
+        const totalText = formatBinaryBytesAmount(storage.totalBytes, locale);
+        const percent = (storage.usedBytes / storage.totalBytes) * 100;
+        const percentageText = Number.isFinite(percent)
+          ? ` (${new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(percent)}%)`
+          : '';
+        const fullSuffix = storage.isFull ? (isDe ? ' - Voll' : ' - Full') : '';
+        return `${usedText} ${isDe ? 'von' : 'of'} ${totalText}${percentageText}${fullSuffix}`;
+      }
+      return usedText;
+    }
     const formatAmount = amount => {
       if (!amount || typeof amount.value !== 'number' || !Number.isFinite(amount.value) || amount.value < 0
           || !/^(B|[KMGTPE]I?B)$/.test(amount.unit || '')) return null;

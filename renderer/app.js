@@ -697,7 +697,7 @@ function hasFiniteAutomationMetadata(value) {
 }
 
 function recordSessionAutomationCompletion(job) {
-  if (!job || !window.AutomationControl) return false;
+  if (!job || job.sourceType === 'mega' || !window.AutomationControl) return false;
   const size = job.sourceSize ?? job.automationSize ?? job.bytesTotal;
   const mtimeMs = job.sourceMtimeMs ?? job.automationMtimeMs;
   if (!hasFiniteAutomationMetadata(size) || !hasFiniteAutomationMetadata(mtimeMs)) {
@@ -2005,6 +2005,7 @@ async function _handleMenuAction(action) {
   switch (action) {
     case 'add-files': document.getElementById('addFilesBtn')?.click(); break;
     case 'add-folder': document.getElementById('addFolderBtn')?.click(); break;
+    case 'add-mega-links': openMegaImportModal(); break;
     case 'backup-export': doBackupExport(); break;
     case 'backup-import': doBackupImport(); break;
     case 'online-backup-create': openOnlineBackupCreate(); break;
@@ -2545,6 +2546,11 @@ function restoreQueueStateFromConfig() {
         file: job.file || '',
         fileName: job.fileName,
         hoster: job.hoster,
+        ...(job.sourceType === 'mega' ? {
+          sourceType: 'mega',
+          megaMeta: job.megaMeta || null,
+          remoteResume: job.remoteResume || null
+        } : {}),
         status: normalizeRestoredJobStatus(job.status),
         bytesUploaded: job.status === 'done' ? (job.bytesTotal || 0) : 0,
         bytesTotal: job.bytesTotal || 0,
@@ -2593,7 +2599,7 @@ function buildPersistedQueueState() {
   const selectedFileMap = new Map(selectedFiles.map(file => [file.path, file]));
 
   for (const job of persistableJobs) {
-    if (job.file && job.automationAdmission !== true && job.mcpAdmission !== true && !selectedFileMap.has(job.file)) {
+    if (job.file && job.sourceType !== 'mega' && job.automationAdmission !== true && job.mcpAdmission !== true && !selectedFileMap.has(job.file)) {
       selectedFileMap.set(job.file, {
         path: job.file,
         name: job.fileName,
@@ -2638,6 +2644,11 @@ function buildPersistedQueueState() {
         file: job.file,
         fileName: job.fileName,
         hoster: job.hoster,
+        ...(job.sourceType === 'mega' ? {
+          sourceType: 'mega',
+          megaMeta: job.megaMeta || null,
+          remoteResume: isTerminal ? null : (job.remoteResume || null)
+        } : {}),
         status: automationPaused ? 'queued' : (isTerminal ? job.status : 'preview'),
         bytesTotal: job.bytesTotal || 0,
         error: isTerminal ? (job.error || null) : null,
@@ -3048,7 +3059,7 @@ function suppressPreviewKeysStillSelected(keys) {
 // Build preview jobs from selected files x selected hosters (before upload starts)
 function buildQueuePreview() {
   const hosters = getSelectedHosters();
-  queueJobs = queueJobs.filter(j => j.status !== 'preview' || j.automationAdmission === true || j.mcpAdmission === true);
+  queueJobs = queueJobs.filter(j => j.status !== 'preview' || j.automationAdmission === true || j.mcpAdmission === true || j.sourceType === 'mega');
 
   if (hosters.length > 0) {
     const existingKeys = new Set();
@@ -3252,7 +3263,7 @@ function _hydrateMissingJobSizes(jobsLike) {
   const seen = new Set();
   const source = Array.isArray(jobsLike) ? jobsLike : queueJobs;
   for (const j of source) {
-    if (!j || !j.file) continue;
+    if (!j || !j.file || j.sourceType === 'mega') continue;
     if (j.bytesTotal && j.bytesTotal > 0) continue;
     if (seen.has(j.file)) continue;
     seen.add(j.file);
@@ -3659,7 +3670,7 @@ function getStatusText(job) {
   switch (job.status) {
     case 'preview': text = job.interrupted ? 'Unterbrochen · bereit zum Fortsetzen' : 'Bereit'; break;
     case 'queued': text = 'Wartet'; break;
-    case 'getting-server': text = `Server…${accSuffix}`; break;
+    case 'getting-server': text = job.statusDetail ? `${localizeUiText(job.statusDetail)}${accSuffix}` : `Server…${accSuffix}`; break;
     case 'uploading': text = job.statusDetail ? `${localizeUiText(job.statusDetail)}${accSuffix}` : `Upload${accSuffix}`; break;
     case 'retrying': {
       const base = `Retry ${job.attempt}/${job.maxAttempts}${accSuffix}`;
@@ -4768,10 +4779,15 @@ function serializeUploadJob(job) {
     file: job.file,
     fileName: job.fileName,
     hoster: job.hoster,
-    sourceCleanupToken: job.sourceCleanupToken || null,
-    sourceCleanupRequiredHosters: job.sourceCleanupRequiredHosters || [],
-    sourceCleanupCompletedHosters: job.sourceCleanupCompletedHosters || [],
-    sourceCleanupFingerprint: job.sourceCleanupFingerprint || null,
+    ...(job.sourceType === 'mega' ? {
+      sourceType: 'mega',
+      megaMeta: job.megaMeta || null,
+      remoteResume: job.remoteResume || null
+    } : {}),
+    sourceCleanupToken: job.sourceType === 'mega' ? null : (job.sourceCleanupToken || null),
+    sourceCleanupRequiredHosters: job.sourceType === 'mega' ? [] : (job.sourceCleanupRequiredHosters || []),
+    sourceCleanupCompletedHosters: job.sourceType === 'mega' ? [] : (job.sourceCleanupCompletedHosters || []),
+    sourceCleanupFingerprint: job.sourceType === 'mega' ? null : (job.sourceCleanupFingerprint || null),
     automationAdmission: job.automationAdmission === true,
     automationMtimeMs: job.automationMtimeMs,
     automationSize: job.automationSize,
@@ -5284,6 +5300,10 @@ function _handleProgressImpl(data) {
   job.maxAttempts = data.maxAttempts || 0;
   job.progress = data.progress || 0;
   job.statusDetail = data.statusDetail || null;
+  if (Object.prototype.hasOwnProperty.call(data, 'remoteJobMeta')) {
+    job.remoteResume = data.remoteJobMeta || null;
+    persistQueueStateSoon();
+  }
   // Track which account the backend is currently using so the status cell
   // can display "Primär" vs "Fallback #N" during rotation.
   if (data.accountId) job.accountId = data.accountId;
@@ -5490,12 +5510,15 @@ function _applySessionFailedSnapshot(snapshot) {
     }
     if (!value || typeof value !== 'object' || !value.hoster || !value.accountId) continue;
     const key = `${value.hoster}:${value.accountId}`;
+    const normalizedMode = value.mode === 'storage-exhausted'
+      ? 'storage-exhausted'
+      : (value.mode === 'manual' ? 'manual' : 'cooldown');
     next.set(key, {
       key,
       hoster: value.hoster,
       accountId: value.accountId,
-      mode: value.mode === 'manual' ? 'manual' : 'cooldown',
-      pausedUntil: value.mode === 'manual' ? null : Number(value.pausedUntil),
+      mode: normalizedMode,
+      pausedUntil: normalizedMode === 'cooldown' ? Number(value.pausedUntil) : null,
       failures: Number(value.failures) || 1
     });
   }
@@ -5513,8 +5536,9 @@ function _applySessionFailedSnapshot(snapshot) {
 
 function _accountPauseText(record, now = Date.now()) {
   const presentation = window.AccountStatus.getAccountPausePresentation(record, now);
-  if (presentation.mode === 'manual') return localizeUiText('Pausiert – Aktion nötig');
-  return `${localizeUiText('Pausiert – noch')} ${window.AccountStatus.formatAccountPauseRemaining(presentation.remainingSeconds)}`;
+  if (presentation.mode === 'storage-exhausted') return localizeUiText('Speicher voll - pausiert');
+  if (presentation.mode === 'manual') return localizeUiText('Pausiert - Aktion nötig');
+  return `${localizeUiText('Pausiert - noch')} ${window.AccountStatus.formatAccountPauseRemaining(presentation.remainingSeconds)}`;
 }
 
 function _updateAccountPauseCountdowns() {
@@ -6723,6 +6747,7 @@ function renderSettings() {
   const pageDefinitions = [
     { id: 'allgemein', label: 'Allgemein', group: 'base', icon: 'sliders', description: 'Fenster, Sprache und Updates', search: 'fenster window vordergrund foreground always on top drop target oberfläche interface updates update aktualisierung version language sprache' },
     { id: 'uploads', label: 'Uploads', group: 'base', icon: 'upload', description: 'Leistung und Warteschlange', search: 'upload queue warteschlange waiting fertig completed completion abschluss entfernen remove parallel geschwindigkeit speed limit fortsetzen resume wiederherstellen restore hoster' },
+    { id: 'mega', label: 'Mega-Import', group: 'base', icon: 'cloud', description: 'Remote-Upload, Temp-Cache und SmartProxy', search: 'mega import remote upload voe byse kette chain real-debrid debrid proxy smartproxy 509 temp cache speicher' },
     { id: 'automatik', label: 'Automatik', group: 'base', icon: 'clock', description: 'Ordner und Wiederholungen', search: 'automatisch automation automatic retry wiederholen ordner folder monitor überwachen watch dateierweiterungen extensions unterordner subfolders duplikate duplicates' },
     { id: 'benachrichtigungen', label: 'Benachrichtigungen', group: 'connections', icon: 'bell', description: 'Meldungen und Webhooks', search: 'benachrichtigungen notifications webhook discord meldung message ping erwähnung mention batch fertig completed' },
     { id: 'logs', label: 'Logs & Support', group: 'management', icon: 'files', description: 'Protokolle und Supportpakete', search: 'log logs protokoll logging debug verbose diagnose diagnostics support paket package datei file ordner folder' },
@@ -6876,6 +6901,80 @@ function renderSettings() {
       </div>
       <div class="settings-hoster-pointer"><strong>Einstellungen einzelner Hoster</strong> wie Wiederholungen, Geschwindigkeit, Parallelität, Dateigröße und Logging findest du im <strong>Accounts</strong>-Tab direkt beim jeweiligen Hoster.</div>
   `;
+
+  const megaCfg = globalSettings.mega || {};
+  const hasRdKey = megaCfg.hasRealDebridApiKey === true;
+  pages.mega.innerHTML = `
+      ${pageHeader('Mega-Import', 'Steuerung für Mega-Links, VOE Remote-Upload, lokalen Temp-Cache und SmartProxy.')}
+      <div class="settings-section-label">Temp-Cache und Parallelität</div>
+      <div class="settings-row">
+        <label for="megaMaxConcurrentFilesInput">Max. gleichzeitige Temp-Dateien</label>
+        <input type="number" class="hs-input settings-autosave" id="megaMaxConcurrentFilesInput" value="${megaCfg.maxConcurrentFiles ?? 2}" min="1" max="5">
+        <span class="hint">1 bis 5 Dateien gleichzeitig im Temp-Cache (Standard: 2)</span>
+      </div>
+      <div class="settings-row">
+        <label for="megaMaxDiskGbInput">Temp-Limit (GB)</label>
+        <input type="number" class="hs-input settings-autosave" id="megaMaxDiskGbInput" value="${megaCfg.maxDiskGb ?? 15}" min="5" max="100">
+        <span class="hint">5 bis 100 GB maximaler Temp-Speicher (Standard: 15 GB)</span>
+      </div>
+      <div class="settings-section-label">Routing und Qualität</div>
+      <div class="settings-option">
+        <div class="settings-option-copy">
+          <label for="megaPreferVoeNativeInput">VOE direkt per Mega Remote-Upload (0 Server-Traffic)</label>
+          <span class="settings-option-description">Sendet Mega-Datei-Links direkt an VOE und fällt bei Mega-509 oder Fehlern automatisch auf den Temp-Cache zurück.</span>
+        </div>
+        <input type="checkbox" class="settings-autosave" id="megaPreferVoeNativeInput" ${megaCfg.preferVoeNative === false ? '' : 'checked'}>
+      </div>
+      <div class="settings-option">
+        <div class="settings-option-copy">
+          <label for="megaByseViaVoeChainInput">BYSE über VOE-Kette (0 Traffic, doppeltes Encoding)</label>
+          <span class="settings-option-description">Standard ist Aus für Originalqualität aus dem Temp-Cache. Aktiviert wartet BYSE auf den VOE-Abschluss und übernimmt die Datei per Remote-Upload.</span>
+        </div>
+        <input type="checkbox" class="settings-autosave" id="megaByseViaVoeChainInput" ${megaCfg.byseViaVoeChain === true ? 'checked' : ''}>
+      </div>
+      <div class="settings-section-label">Beschleunigung und Mega-509-Schutz</div>
+      <div class="settings-row">
+        <label for="megaRealDebridApiKeyInput">Real-Debrid API-Key (lokaler Boost auf Server-IP)</label>
+        <div class="mega-secret-row">
+          <input type="password" class="key-input settings-autosave" id="megaRealDebridApiKeyInput" autocomplete="off" spellcheck="false" value="" placeholder="${hasRdKey ? 'Gespeichert (leer lassen zum Behalten)' : 'Optionalen Real-Debrid API-Key eingeben'}">
+          <input type="hidden" class="settings-autosave" id="megaClearRealDebridFlag" value="0">
+          ${hasRdKey ? '<button type="button" class="btn btn-xs btn-secondary" id="megaClearRealDebridBtn">Entfernen</button>' : ''}
+        </div>
+      </div>
+      <div class="settings-option">
+        <div class="settings-option-copy">
+          <label for="megaSmartProxyEnabledInput">SmartProxy-Rotation bei Mega 509</label>
+          <span class="settings-option-description">Wechselt bei Mega-Bandbreitenlimit automatisch auf Proxy-Rotation für die verbleibenden Chunks.</span>
+        </div>
+        <input type="checkbox" class="settings-autosave" id="megaSmartProxyEnabledInput" ${megaCfg.smartProxyEnabled === false ? '' : 'checked'}>
+      </div>
+      <div class="settings-row">
+        <label for="megaSmartProxyConfigInput">Eigene Proxys / #https://-Listen-URLs</label>
+        <textarea class="mega-proxy-textarea settings-autosave" id="megaSmartProxyConfigInput" rows="4" spellcheck="false" placeholder="http://user:pass@host:port&#10;socks5://host:port&#10;#https://beispiel.de/proxies.txt">${escapeHtml(megaCfg.smartProxyConfig || '')}</textarea>
+      </div>
+  `;
+
+  const clearRdBtn = pages.mega.querySelector('#megaClearRealDebridBtn');
+  if (clearRdBtn) {
+    clearRdBtn.addEventListener('click', () => {
+      const flag = document.getElementById('megaClearRealDebridFlag');
+      const input = document.getElementById('megaRealDebridApiKeyInput');
+      if (flag) flag.value = '1';
+      if (input) {
+        input.value = '';
+        input.placeholder = 'Wird beim Speichern entfernt';
+      }
+      clearRdBtn.disabled = true;
+      markSettingsDirty();
+    });
+  }
+  const rdInput = pages.mega.querySelector('#megaRealDebridApiKeyInput');
+  if (rdInput) {
+    rdInput.addEventListener('input', () => {
+      const flag = document.getElementById('megaClearRealDebridFlag');
+      if (flag && rdInput.value.trim()) flag.value = '0';
+    });
+  }
 
   pages.automatik.innerHTML = `
       ${pageHeader('Automatik', 'Überwachte Ordner und Wiederholungen für unbeaufsichtigte Uploads.')}
@@ -7694,6 +7793,17 @@ async function performSaveSettings(options = {}) {
       hosters: document.querySelector('.fm-hoster-checkbox')
         ? Array.from(document.querySelectorAll('.fm-hoster-checkbox:checked')).map(el => el.dataset.fmHoster)
         : (curFm.hosters || [])
+    },
+    mega: {
+      ...(cur.mega || {}),
+      maxConcurrentFiles: elInt('megaMaxConcurrentFilesInput', cur.mega?.maxConcurrentFiles ?? 2, 2, 1, 5),
+      maxDiskGb: elInt('megaMaxDiskGbInput', cur.mega?.maxDiskGb ?? 15, 15, 5, 100),
+      preferVoeNative: elChk('megaPreferVoeNativeInput', cur.mega?.preferVoeNative !== false),
+      byseViaVoeChain: elChk('megaByseViaVoeChainInput', cur.mega?.byseViaVoeChain === true),
+      realDebridApiKey: elTxt('megaRealDebridApiKeyInput', '').trim(),
+      clearRealDebridApiKey: elTxt('megaClearRealDebridFlag', '0') === '1',
+      smartProxyEnabled: elChk('megaSmartProxyEnabledInput', cur.mega?.smartProxyEnabled !== false),
+      smartProxyConfig: elTxt('megaSmartProxyConfigInput', cur.mega?.smartProxyConfig || '')
     }
   };
 
@@ -7734,6 +7844,51 @@ async function performSaveSettings(options = {}) {
   await Promise.all(saves);
   config.hosterSettings = newHosterSettings;
   config.globalSettings = globalSettings;
+  if (window.api && typeof window.api.getMegaSettings === 'function') {
+    try {
+      const refreshedMega = await window.api.getMegaSettings();
+      if (refreshedMega) {
+        config.globalSettings.mega = refreshedMega;
+        const rdInput = document.getElementById('megaRealDebridApiKeyInput');
+        const clearFlag = document.getElementById('megaClearRealDebridFlag');
+        const secretRow = rdInput?.closest('.mega-secret-row');
+        if (rdInput) {
+          rdInput.value = '';
+          rdInput.placeholder = refreshedMega.hasRealDebridApiKey
+            ? 'Gespeichert (leer lassen zum Behalten)'
+            : 'Optionalen Real-Debrid API-Key eingeben';
+        }
+        if (clearFlag) clearFlag.value = '0';
+        let clearBtn = document.getElementById('megaClearRealDebridBtn');
+        if (refreshedMega.hasRealDebridApiKey) {
+          if (!clearBtn && secretRow) {
+            clearBtn = document.createElement('button');
+            clearBtn.type = 'button';
+            clearBtn.className = 'btn btn-xs btn-secondary';
+            clearBtn.id = 'megaClearRealDebridBtn';
+            clearBtn.textContent = 'Entfernen';
+            clearBtn.addEventListener('click', () => {
+              const flag = document.getElementById('megaClearRealDebridFlag');
+              const input = document.getElementById('megaRealDebridApiKeyInput');
+              if (flag) flag.value = '1';
+              if (input) {
+                input.value = '';
+                input.placeholder = 'Wird beim Speichern entfernt';
+              }
+              clearBtn.disabled = true;
+              markSettingsDirty();
+            });
+            secretRow.appendChild(clearBtn);
+          } else if (clearBtn) {
+            clearBtn.disabled = false;
+            clearBtn.hidden = false;
+          }
+        } else if (clearBtn) {
+          clearBtn.remove();
+        }
+      }
+    } catch {}
+  }
   hosterSettings = newHosterSettings;
   const startupUrl = new URL(window.location.href);
   startupUrl.searchParams.set('language', globalSettings.language);
@@ -7799,7 +7954,7 @@ function _buildAccountCardHtml(name, account, idx) {
   const toggleLabel = isDisabled ? 'Aktivieren' : 'Deaktivieren';
   const priorityLabel = idx === 0 ? 'Primär' : `Fallback #${idx}`;
   const checkLabel = statusPresentation.requiresOtp ? 'Neuen Code anfordern' : 'Prüfen';
-  const storageText = name === 'voe.sx' ? window.AccountStatus.formatAccountStorage(st.storage, getUiLocale()) : null;
+  const storageText = (name === 'voe.sx' || name === 'byse.sx') ? window.AccountStatus.formatAccountStorage(st.storage, getUiLocale()) : null;
   const storageHtml = storageText
     ? `<div class="account-card-storage"><svg class="account-storage-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5 4h14l3 11v4a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-4L5 4Z"/><path d="M2 15h20M6 18h.01M10 18h.01"/></svg><span>${escapeHtml(localizeUiText('Speicher'))}: ${escapeHtml(storageText)}</span></div>`
     : '';
@@ -9494,6 +9649,8 @@ function setupListeners() {
   });
   document.getElementById('addFilesBtn').addEventListener('click', pickFiles);
   document.getElementById('addFolderBtn').addEventListener('click', pickFolder);
+  document.getElementById('addMegaLinksBtn')?.addEventListener('click', openMegaImportModal);
+  initMegaImportModal();
   document.getElementById('startUploadBtn').addEventListener('click', startUpload);
   document.getElementById('startSelectedBtn').addEventListener('click', startSelectedUpload);
 
@@ -10338,7 +10495,8 @@ async function importUploadLog() {
     const key = `${job.fileName.toLowerCase()}|${job.hoster.toLowerCase()}`;
     return logKeys.has(key) && job.status !== 'done';
   });
-  const missingMetadata = matchingJobs.filter(job => {
+  const localMatchingJobs = matchingJobs.filter(job => job.sourceType !== 'mega');
+  const missingMetadata = localMatchingJobs.filter(job => {
     const size = job.sourceSize ?? job.automationSize ?? job.bytesTotal;
     const mtimeMs = job.sourceMtimeMs ?? job.automationMtimeMs;
     return !hasFiniteMetadata(size) || !hasFiniteMetadata(mtimeMs);
@@ -10350,7 +10508,7 @@ async function importUploadLog() {
       inspectedMetadata.set(normalizeAutomationPath(file.path), file);
     }
   }
-  const completionRows = matchingJobs.map(job => {
+  const completionRows = localMatchingJobs.map(job => {
     const inspected = inspectedMetadata.get(normalizeAutomationPath(job.file));
     return {
       path: job.file,
@@ -10360,7 +10518,7 @@ async function importUploadLog() {
       completedAt: Date.now()
     };
   }).filter(row => hasFiniteMetadata(row.size) && hasFiniteMetadata(row.mtimeMs));
-  if (completionRows.length !== matchingJobs.length) {
+  if (completionRows.length !== localMatchingJobs.length) {
     showCopyToast('Abschlussnachweise konnten nicht vollständig ermittelt werden.', 7000, 'warning');
     return;
   }
@@ -10758,6 +10916,354 @@ function updateStatsPanel() {
     }
   }
   if (el('statSessionBytes')) el('statSessionBytes').textContent = formatBytes(lastUploadStats.totalBytes || 0);
+}
+
+const MEGA_TARGET_HOSTER_ORDER = ['voe.sx', 'byse.sx', 'vidmoly.me', 'doodstream.com', 'clouddrop.cc'];
+let _megaModalResolvedFiles = [];
+let _megaModalSelectedIndices = new Set();
+let _megaModalSelectedHosters = new Set();
+let _megaModalBound = false;
+let _megaModalResolving = false;
+
+function initMegaImportModal() {
+  if (_megaModalBound) return;
+  const modal = document.getElementById('megaImportModal');
+  if (!modal) return;
+  _megaModalBound = true;
+
+  const closeBtn = document.getElementById('closeMegaImportModalBtn');
+  const cancelBtn = document.getElementById('cancelMegaImportModalBtn');
+  const loadTxtBtn = document.getElementById('megaLoadTxtBtn');
+  const resolveBtn = document.getElementById('megaResolveLinksBtn');
+  const confirmBtn = document.getElementById('confirmMegaImportBtn');
+  const selectAllBtn = document.getElementById('megaSelectAllBtn');
+  const selectVideosBtn = document.getElementById('megaSelectVideosBtn');
+  const selectNoneBtn = document.getElementById('megaSelectNoneBtn');
+  const checkAllHeader = document.getElementById('megaCheckAllHeader');
+  const dropZone = document.getElementById('megaDropZone');
+  const textarea = document.getElementById('megaLinksTextarea');
+
+  closeBtn?.addEventListener('click', closeMegaImportModal);
+  cancelBtn?.addEventListener('click', closeMegaImportModal);
+  modal.addEventListener('mousedown', (e) => {
+    if (e.target === modal) closeMegaImportModal();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && modal.style.display !== 'none') closeMegaImportModal();
+  });
+
+  loadTxtBtn?.addEventListener('click', async () => {
+    if (!window.api || typeof window.api.megaSelectLinkFile !== 'function') return;
+    try {
+      const res = await window.api.megaSelectLinkFile();
+      if (!res || res.canceled || !res.content) return;
+      if (textarea) {
+        const existing = textarea.value.trim();
+        textarea.value = existing ? `${existing}\n${res.content}` : res.content;
+      }
+      setMegaResolveStatus(`Datei geladen: ${res.fileName || 'links.txt'}`, false);
+    } catch (err) {
+      setMegaResolveStatus(err?.message || 'Datei konnte nicht gelesen werden', true);
+    }
+  });
+
+  if (dropZone && textarea) {
+    const allowDrop = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dropZone.classList.add('drag-over');
+    };
+    dropZone.addEventListener('dragenter', allowDrop);
+    dropZone.addEventListener('dragover', allowDrop);
+    dropZone.addEventListener('dragleave', (e) => {
+      if (!dropZone.contains(e.relatedTarget)) dropZone.classList.remove('drag-over');
+    });
+    dropZone.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dropZone.classList.remove('drag-over');
+      const droppedFiles = Array.from(e.dataTransfer?.files || []).filter(f => /\.(txt|list)$/i.test(f.name || ''));
+      if (droppedFiles.length > 0) {
+        const parts = [];
+        for (const file of droppedFiles) {
+          try { parts.push(await file.text()); } catch {}
+        }
+        const merged = parts.join('\n').trim();
+        if (merged) {
+          const existing = textarea.value.trim();
+          textarea.value = existing ? `${existing}\n${merged}` : merged;
+          setMegaResolveStatus(`${droppedFiles.length} Textdatei(en) geladen`, false);
+        }
+        return;
+      }
+      const droppedText = e.dataTransfer?.getData('text/plain');
+      if (droppedText && droppedText.trim()) {
+        const existing = textarea.value.trim();
+        textarea.value = existing ? `${existing}\n${droppedText.trim()}` : droppedText.trim();
+      }
+    });
+  }
+
+  resolveBtn?.addEventListener('click', resolveMegaLinksFromModal);
+  confirmBtn?.addEventListener('click', confirmMegaImport);
+
+  selectAllBtn?.addEventListener('click', () => {
+    _megaModalSelectedIndices = new Set(_megaModalResolvedFiles.map((_, idx) => idx));
+    renderMegaPreviewTable();
+  });
+  selectVideosBtn?.addEventListener('click', () => {
+    _megaModalSelectedIndices = new Set();
+    _megaModalResolvedFiles.forEach((file, idx) => {
+      if (file.isVideo && !file.isSample && !file.isDuplicate) _megaModalSelectedIndices.add(idx);
+    });
+    renderMegaPreviewTable();
+  });
+  selectNoneBtn?.addEventListener('click', () => {
+    _megaModalSelectedIndices.clear();
+    renderMegaPreviewTable();
+  });
+  checkAllHeader?.addEventListener('change', () => {
+    if (checkAllHeader.checked) {
+      _megaModalSelectedIndices = new Set(_megaModalResolvedFiles.map((_, idx) => idx));
+    } else {
+      _megaModalSelectedIndices.clear();
+    }
+    renderMegaPreviewTable();
+  });
+}
+
+function setMegaResolveStatus(text, isError) {
+  const statusEl = document.getElementById('megaResolveStatus');
+  if (!statusEl) return;
+  statusEl.textContent = text || '';
+  statusEl.classList.toggle('is-error', Boolean(isError));
+}
+
+function openMegaImportModal() {
+  const modal = document.getElementById('megaImportModal');
+  if (!modal) return;
+  _megaModalResolvedFiles = [];
+  _megaModalSelectedIndices = new Set();
+  const activeHosters = getSelectedHosters();
+  const configured = getAvailableHosters().map(h => h.name);
+  const initialHosters = activeHosters.length > 0 ? activeHosters : configured;
+  _megaModalSelectedHosters = new Set(initialHosters);
+
+  const textarea = document.getElementById('megaLinksTextarea');
+  if (textarea) textarea.value = '';
+  const preview = document.getElementById('megaPreviewSection');
+  if (preview) preview.hidden = true;
+  const tbody = document.getElementById('megaPreviewBody');
+  if (tbody) tbody.innerHTML = '';
+  setMegaResolveStatus('', false);
+  renderMegaHosterChecklist();
+  updateMegaImportConfirmState();
+
+  modal.style.display = 'flex';
+  modal.setAttribute('aria-hidden', 'false');
+  textarea?.focus();
+}
+
+function closeMegaImportModal() {
+  const modal = document.getElementById('megaImportModal');
+  if (!modal) return;
+  modal.style.display = 'none';
+  modal.setAttribute('aria-hidden', 'true');
+}
+
+function renderMegaHosterChecklist() {
+  const container = document.getElementById('megaHosterChecklist');
+  if (!container) return;
+  const configuredSet = new Set(getAvailableHosters().map(h => h.name));
+  const hostersToRender = MEGA_TARGET_HOSTER_ORDER.filter(h => h !== 'clouddrop.cc' || configuredSet.has(h));
+  container.innerHTML = hostersToRender.map(hoster => {
+    const checked = _megaModalSelectedHosters.has(hoster) ? 'checked' : '';
+    const disabled = !configuredSet.has(hoster) ? 'disabled' : '';
+    const suffix = !configuredSet.has(hoster) ? ' (kein Account)' : '';
+    return `<label class="mega-hoster-option"><input type="checkbox" data-mega-hoster="${escapeAttr(hoster)}" ${checked} ${disabled}><span>${escapeHtml(getHosterLabel(hoster))}${escapeHtml(suffix)}</span></label>`;
+  }).join('');
+
+  container.querySelectorAll('input[data-mega-hoster]').forEach(input => {
+    input.addEventListener('change', () => {
+      const hoster = input.dataset.megaHoster;
+      if (input.checked) _megaModalSelectedHosters.add(hoster);
+      else _megaModalSelectedHosters.delete(hoster);
+      updateMegaImportConfirmState();
+    });
+  });
+}
+
+function formatMegaPreviewStatus(file) {
+  if (file.isDuplicate) {
+    const list = Array.isArray(file.duplicateHosters) && file.duplicateHosters.length > 0
+      ? ` (${file.duplicateHosters.map(h => getHosterLabel(h)).join(', ')})`
+      : '';
+    return { text: `Bereits hochgeladen${list}`, cls: 'mega-status-duplicate' };
+  }
+  if (file.isSample) return { text: 'Sample', cls: 'mega-status-muted' };
+  if (!file.isVideo) return { text: 'Kein Video', cls: 'mega-status-muted' };
+  return { text: 'Video', cls: '' };
+}
+
+function syncMegaHeaderCheckbox() {
+  const checkAllHeader = document.getElementById('megaCheckAllHeader');
+  if (!checkAllHeader) return;
+  const total = _megaModalResolvedFiles.length;
+  const selected = _megaModalSelectedIndices.size;
+  checkAllHeader.checked = total > 0 && selected === total;
+  checkAllHeader.indeterminate = selected > 0 && selected < total;
+}
+
+function renderMegaPreviewTable() {
+  const tbody = document.getElementById('megaPreviewBody');
+  if (!tbody) return;
+
+  tbody.innerHTML = _megaModalResolvedFiles.map((file, idx) => {
+    const checked = _megaModalSelectedIndices.has(idx);
+    const st = formatMegaPreviewStatus(file);
+    const dimmed = !file.isVideo || file.isSample || file.isDuplicate;
+    return `<tr class="${dimmed ? 'is-dimmed' : ''}" data-mega-idx="${idx}">
+      <td class="mega-col-check"><input type="checkbox" data-mega-file-idx="${idx}" ${checked ? 'checked' : ''} aria-label="${escapeAttr(file.fileName)}"></td>
+      <td class="mega-col-name" title="${escapeAttr(file.fileName)}">${escapeHtml(file.fileName)}</td>
+      <td class="mega-col-folder" title="${escapeAttr(file.folderPath || '')}">${escapeHtml(file.folderPath || '-')}</td>
+      <td class="mega-col-size">${escapeHtml(formatBytes(file.fileSize || 0))}</td>
+      <td class="mega-col-status ${st.cls}" title="${escapeAttr(st.text)}">${escapeHtml(st.text)}</td>
+    </tr>`;
+  }).join('');
+
+  tbody.querySelectorAll('input[data-mega-file-idx]').forEach(input => {
+    input.addEventListener('change', () => {
+      const idx = Number(input.dataset.megaFileIdx);
+      if (input.checked) _megaModalSelectedIndices.add(idx);
+      else _megaModalSelectedIndices.delete(idx);
+      syncMegaHeaderCheckbox();
+      updateMegaImportConfirmState();
+    });
+  });
+
+  syncMegaHeaderCheckbox();
+  updateMegaImportConfirmState();
+}
+
+function updateMegaImportConfirmState() {
+  const confirmBtn = document.getElementById('confirmMegaImportBtn');
+  const summaryEl = document.getElementById('megaSelectionSummary');
+  const configuredSet = new Set(getAvailableHosters().map(h => h.name));
+  const selectedHosters = [..._megaModalSelectedHosters].filter(h => configuredSet.has(h));
+  const selectedFilesCount = _megaModalSelectedIndices.size;
+  let totalBytes = 0;
+  for (const idx of _megaModalSelectedIndices) {
+    totalBytes += Number(_megaModalResolvedFiles[idx]?.fileSize) || 0;
+  }
+  const jobCount = selectedFilesCount * selectedHosters.length;
+  const locale = getUiLocale();
+  if (summaryEl) {
+    const totalFiles = _megaModalResolvedFiles.length;
+    summaryEl.textContent = `${selectedFilesCount.toLocaleString(locale)} von ${totalFiles.toLocaleString(locale)} Dateien ausgewählt · ${formatBytes(totalBytes)} · ${jobCount.toLocaleString(locale)} Jobs`;
+  }
+  if (confirmBtn) {
+    confirmBtn.disabled = _megaModalResolving || selectedFilesCount === 0 || selectedHosters.length === 0;
+  }
+}
+
+async function resolveMegaLinksFromModal() {
+  if (_megaModalResolving) return;
+  const textarea = document.getElementById('megaLinksTextarea');
+  const resolveBtn = document.getElementById('megaResolveLinksBtn');
+  const preview = document.getElementById('megaPreviewSection');
+  const rawText = textarea ? textarea.value.trim() : '';
+  if (!rawText) {
+    setMegaResolveStatus('Bitte mindestens einen Mega-Link einfügen.', true);
+    return;
+  }
+  _megaModalResolving = true;
+  if (resolveBtn) resolveBtn.disabled = true;
+  setMegaResolveStatus('Mega-Metadaten werden geprüft…', false);
+  updateMegaImportConfirmState();
+  try {
+    const res = await window.api.megaResolveLinks({ rawText });
+    const files = Array.isArray(res?.files) ? res.files : [];
+    _megaModalResolvedFiles = files;
+    _megaModalSelectedIndices = new Set();
+    files.forEach((file, idx) => {
+      if (file.isVideo && !file.isSample && !file.isDuplicate) _megaModalSelectedIndices.add(idx);
+    });
+    if (files.length === 0) {
+      if (preview) preview.hidden = true;
+      setMegaResolveStatus('Keine gültigen Mega-Links erkannt.', true);
+    } else {
+      if (preview) preview.hidden = false;
+      const dupCount = files.filter(f => f.isDuplicate).length;
+      const videoCount = files.filter(f => f.isVideo && !f.isSample).length;
+      const locale = getUiLocale();
+      setMegaResolveStatus(`${files.length.toLocaleString(locale)} Dateien erkannt · ${videoCount.toLocaleString(locale)} Videos · ${dupCount.toLocaleString(locale)} Duplikate`, false);
+      renderMegaHosterChecklist();
+      renderMegaPreviewTable();
+    }
+  } catch (err) {
+    setMegaResolveStatus(err?.message || 'Mega-Links konnten nicht geprüft werden.', true);
+  } finally {
+    _megaModalResolving = false;
+    if (resolveBtn) resolveBtn.disabled = false;
+    updateMegaImportConfirmState();
+  }
+}
+
+function confirmMegaImport() {
+  const configuredSet = new Set(getAvailableHosters().map(h => h.name));
+  const targetHosters = [..._megaModalSelectedHosters].filter(h => configuredSet.has(h));
+  if (_megaModalSelectedIndices.size === 0 || targetHosters.length === 0) return;
+
+  const existingKeys = new Set(queueJobs.map(j => `${j.file}|${j.hoster}`));
+  let added = 0;
+
+  for (const idx of _megaModalSelectedIndices) {
+    const file = _megaModalResolvedFiles[idx];
+    if (!file || !file.canonicalFileKey || !file.megaMeta) continue;
+    for (const hoster of targetHosters) {
+      const pairKey = `${file.canonicalFileKey}|${hoster}`;
+      if (existingKeys.has(pairKey)) continue;
+      const job = {
+        id: `mega-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        file: file.canonicalFileKey,
+        fileName: file.fileName,
+        hoster,
+        sourceType: 'mega',
+        megaMeta: file.megaMeta,
+        remoteResume: null,
+        status: 'preview',
+        bytesUploaded: 0,
+        bytesTotal: Number(file.fileSize) || 0,
+        sourceSize: Number(file.fileSize) || 0,
+        speedKbs: 0,
+        elapsed: 0,
+        remaining: 0,
+        error: null,
+        result: null,
+        attempt: 0,
+        maxAttempts: 0,
+        link: ''
+      };
+      queueJobs.push(job);
+      existingKeys.add(pairKey);
+      added += 1;
+    }
+  }
+
+  closeMegaImportModal();
+  if (added > 0) {
+    rebuildJobIndex();
+    _queueStatsCache = null;
+    updateUploadView();
+    renderQueueTable();
+    updateQueueActionButtons();
+    updateStatusBar();
+    updateStatsPanel();
+    persistQueueStateSoon(true);
+    showCopyToast(`${added} Mega-Upload-Job${added === 1 ? '' : 's'} zur Warteschlange hinzugefügt`);
+  } else {
+    showCopyToast('Alle ausgewählten Mega-Jobs sind bereits in der Warteschlange.');
+  }
 }
 
 // --- Start ---
