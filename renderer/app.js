@@ -6747,7 +6747,7 @@ function renderSettings() {
   const pageDefinitions = [
     { id: 'allgemein', label: 'Allgemein', group: 'base', icon: 'sliders', description: 'Fenster, Sprache und Updates', search: 'fenster window vordergrund foreground always on top drop target oberfläche interface updates update aktualisierung version language sprache' },
     { id: 'uploads', label: 'Uploads', group: 'base', icon: 'upload', description: 'Leistung und Warteschlange', search: 'upload queue warteschlange waiting fertig completed completion abschluss entfernen remove parallel geschwindigkeit speed limit fortsetzen resume wiederherstellen restore hoster' },
-    { id: 'mega', label: 'Mega-Import', group: 'base', icon: 'cloud', description: 'Remote-Upload, Temp-Cache und SmartProxy', search: 'mega import remote upload voe byse kette chain real-debrid debrid proxy smartproxy 509 temp cache speicher' },
+    { id: 'mega', label: 'Mega-Import', group: 'base', icon: 'cloud', description: 'Remote-Upload, Temp-Cache und SmartProxy', search: 'mega import remote upload voe byse kette chain real-debrid debrid proxy smartproxy 509 temp cache speicher worker chunk direkt parallel' },
     { id: 'automatik', label: 'Automatik', group: 'base', icon: 'clock', description: 'Ordner und Wiederholungen', search: 'automatisch automation automatic retry wiederholen ordner folder monitor überwachen watch dateierweiterungen extensions unterordner subfolders duplikate duplicates' },
     { id: 'benachrichtigungen', label: 'Benachrichtigungen', group: 'connections', icon: 'bell', description: 'Meldungen und Webhooks', search: 'benachrichtigungen notifications webhook discord meldung message ping erwähnung mention batch fertig completed' },
     { id: 'logs', label: 'Logs & Support', group: 'management', icon: 'files', description: 'Protokolle und Supportpakete', search: 'log logs protokoll logging debug verbose diagnose diagnostics support paket package datei file ordner folder' },
@@ -6909,13 +6909,28 @@ function renderSettings() {
       <div class="settings-section-label">Temp-Cache und Parallelität</div>
       <div class="settings-row">
         <label for="megaMaxConcurrentFilesInput">Max. gleichzeitige Temp-Dateien</label>
-        <input type="number" class="hs-input settings-autosave" id="megaMaxConcurrentFilesInput" value="${megaCfg.maxConcurrentFiles ?? 2}" min="1" max="5">
-        <span class="hint">1 bis 5 Dateien gleichzeitig im Temp-Cache (Standard: 2)</span>
+        <input type="number" class="hs-input settings-autosave" id="megaMaxConcurrentFilesInput" value="${megaCfg.maxConcurrentFiles ?? 6}" min="1" max="25">
+        <span class="hint">1 bis 25 Dateien gleichzeitig im Temp-Cache (Standard: 6)</span>
       </div>
       <div class="settings-row">
         <label for="megaMaxDiskGbInput">Temp-Limit (GB)</label>
-        <input type="number" class="hs-input settings-autosave" id="megaMaxDiskGbInput" value="${megaCfg.maxDiskGb ?? 15}" min="5" max="100">
-        <span class="hint">5 bis 100 GB maximaler Temp-Speicher (Standard: 15 GB)</span>
+        <input type="number" class="hs-input settings-autosave" id="megaMaxDiskGbInput" value="${megaCfg.maxDiskGb ?? 40}" min="5" max="250">
+        <span class="hint">5 bis 250 GB maximaler Temp-Speicher (Standard: 40 GB)</span>
+      </div>
+      <div class="settings-row">
+        <label for="megaDirectConcurrencyInput">Direkt-Worker (Mega)</label>
+        <input type="number" class="hs-input settings-autosave" id="megaDirectConcurrencyInput" value="${megaCfg.directConcurrency ?? 8}" min="1" max="16">
+        <span class="hint">1 bis 16 parallele Verbindungen pro Direkt-Download (Standard: 8)</span>
+      </div>
+      <div class="settings-row">
+        <label for="megaDirectChunkSizeMbInput">Direkt-Chunk-Größe (MiB)</label>
+        <input type="number" class="hs-input settings-autosave" id="megaDirectChunkSizeMbInput" value="${megaCfg.directChunkSizeMb ?? 16}" min="2" max="32">
+        <span class="hint">2 bis 32 MiB pro Direkt-Chunk (Standard: 16 MiB)</span>
+      </div>
+      <div class="settings-row">
+        <label for="megaProxyConcurrencyInput">SmartProxy-Worker (bei 509)</label>
+        <input type="number" class="hs-input settings-autosave" id="megaProxyConcurrencyInput" value="${megaCfg.proxyConcurrency ?? 16}" min="4" max="32">
+        <span class="hint">4 bis 32 parallele Proxy-Worker bei Mega 509 (Standard: 16)</span>
       </div>
       <div class="settings-section-label">Routing und Qualität</div>
       <div class="settings-option">
@@ -7796,8 +7811,11 @@ async function performSaveSettings(options = {}) {
     },
     mega: {
       ...(cur.mega || {}),
-      maxConcurrentFiles: elInt('megaMaxConcurrentFilesInput', cur.mega?.maxConcurrentFiles ?? 2, 2, 1, 5),
-      maxDiskGb: elInt('megaMaxDiskGbInput', cur.mega?.maxDiskGb ?? 15, 15, 5, 100),
+      maxConcurrentFiles: elInt('megaMaxConcurrentFilesInput', cur.mega?.maxConcurrentFiles ?? 6, 6, 1, 25),
+      maxDiskGb: elInt('megaMaxDiskGbInput', cur.mega?.maxDiskGb ?? 40, 40, 5, 250),
+      directConcurrency: elInt('megaDirectConcurrencyInput', cur.mega?.directConcurrency ?? 8, 8, 1, 16),
+      proxyConcurrency: elInt('megaProxyConcurrencyInput', cur.mega?.proxyConcurrency ?? 16, 16, 4, 32),
+      directChunkSizeMb: elInt('megaDirectChunkSizeMbInput', cur.mega?.directChunkSizeMb ?? 16, 16, 2, 32),
       preferVoeNative: elChk('megaPreferVoeNativeInput', cur.mega?.preferVoeNative !== false),
       byseViaVoeChain: elChk('megaByseViaVoeChainInput', cur.mega?.byseViaVoeChain === true),
       realDebridApiKey: elTxt('megaRealDebridApiKeyInput', '').trim(),

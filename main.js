@@ -1449,16 +1449,25 @@ function buildUploadTasksFromJobs(config, jobs, pick) {
 
 function sanitizeMegaSettingsForRenderer(mega) {
   const src = mega && typeof mega === 'object' ? mega : {};
+  const clampInt = (val, fallback, min, max) => {
+    if (val === null || val === undefined || (typeof val === 'string' && val.trim() === '')) return fallback;
+    const n = Number(val);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, Math.round(n)));
+  };
   return {
-    maxConcurrentFiles: Math.max(1, Math.min(5, Number(src.maxConcurrentFiles) || 2)),
-    maxDiskGb: Math.max(5, Math.min(100, Number(src.maxDiskGb) || 15)),
+    maxConcurrentFiles: clampInt(src.maxConcurrentFiles, 6, 1, 25),
+    maxDiskGb: clampInt(src.maxDiskGb, 40, 5, 250),
+    directConcurrency: clampInt(src.directConcurrency, 8, 1, 16),
+    proxyConcurrency: clampInt(src.proxyConcurrency, 16, 4, 32),
+    directChunkSizeMb: clampInt(src.directChunkSizeMb, 16, 2, 32),
     preferVoeNative: src.preferVoeNative !== false,
     byseViaVoeChain: src.byseViaVoeChain === true,
     realDebridApiKey: '',
     hasRealDebridApiKey: typeof src.realDebridApiKey === 'string' && src.realDebridApiKey.trim().length > 0,
     smartProxyEnabled: src.smartProxyEnabled !== false,
     smartProxyConfig: typeof src.smartProxyConfig === 'string' ? src.smartProxyConfig : '',
-    recheck509Minutes: Math.max(1, Math.min(1440, Number(src.recheck509Minutes) || 60)),
+    recheck509Minutes: clampInt(src.recheck509Minutes, 60, 1, 1440),
     tempDir: typeof src.tempDir === 'string' ? src.tempDir : ''
   };
 }
