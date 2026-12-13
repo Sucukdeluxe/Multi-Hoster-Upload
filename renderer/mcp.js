@@ -247,7 +247,7 @@
     <section class="mcp-card" aria-labelledby="mcpSetupTitle">
       <div class="mcp-card-heading"><h4 id="mcpSetupTitle">${text('Einrichtung und Berechtigungen', 'Setup and permissions')}</h4></div>
       <p>${text('Name und Berechtigungen auswählen. Änderungen werden erst mit dem Speichern wirksam.', 'Choose a name and permissions. Changes take effect only when saved.')}</p>
-      <div class="mcp-name-row" data-settings-search-entry data-settings-search-label="Installationsname" data-settings-keywords="MCP Fernzugriff Name Gerät"><label for="mcpName">${text('Installationsname', 'Installation name')}</label><input id="mcpName" class="key-input" maxlength="100" disabled></div>
+      <div class="mcp-name-row" data-settings-search-entry data-settings-search-label="Installationsname" data-settings-keywords="MCP Fernzugriff remote access Name Gerät"><label for="mcpName">${text('Installationsname', 'Installation name')}</label><input id="mcpName" class="key-input" maxlength="100" disabled></div>
       <fieldset class="mcp-permissions"><legend>${text('Lokale Berechtigungen', 'Local permissions')}</legend>${[
         ['read', 'Lesen und Diagnose', 'Read and diagnostics', 'Status, Uploads, Protokolle und Diagnose lesen.', 'Read status, uploads, logs and diagnostics.', 'MCP Fernzugriff Lesen Diagnose Logs Status'],
         ['control', 'App steuern', 'Control app', 'Uploads und Konten verwalten. Kritische Aktionen lokal bestätigen.', 'Manage uploads and accounts. Confirm critical actions locally.', 'MCP Fernzugriff steuern Uploads Accounts'],

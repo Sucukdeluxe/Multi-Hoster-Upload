@@ -2,16 +2,22 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fsp = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
 const { WebSocket } = require('ws');
 
 const { createMcpApp } = require('../lib/mcp-app');
 const { createMcpSanitizer } = require('../lib/mcp-security');
+const { resolveGrantedFile } = require('../lib/mcp-access');
 const { requiresMcpConfirmation, createMcpToolAdapter } = require('../lib/mcp-tools');
 const { normalizeIp, isLoopbackIp, matchIpRule, evaluateClientAllowed } = require('../lib/ip-allowlist');
 const RemoteServer = require('../lib/remote-server');
 const { collectSecretValues, compileRedactor } = require('../lib/support-bundle');
 const { validateWebhookUrl, parseRetryAfterMs } = require('../lib/webhook-notify');
 const { buildSessionReport, buildSessionReportCsv } = require('../lib/session-report');
+const stats = require('../lib/stats');
+const { redactMegaUrl } = require('../lib/mega-metadata');
 
 function connectWs(url) {
   return new Promise((resolve, reject) => {
@@ -408,4 +414,98 @@ test('buildSessionReportCsv prepends UTF-8 BOM and neutralizes CSV formula injec
   assert.ok(rows[2].startsWith("'-2+3,"));
   assert.ok(rows[3].startsWith("'@SUM(A1:A2),"));
   assert.ok(rows[4].startsWith(`"'\t=IMPORTXML(`));
+});
+
+test('webhook-notify blocks trailing-dot localhost and NAT64/IPv4-compat IPv6 SSRF addresses', () => {
+  const blocked = [
+    'http://localhost./hook',
+    'https://api.localhost./hook',
+    'https://metadata.internal./hook',
+    'http://[64:ff9b::127.0.0.1]/hook',
+    'http://[64:ff9b:1::10.0.0.1]/hook',
+    'http://[::127.0.0.1]/hook',
+    'http://[::ffff:0:127.0.0.1]/hook',
+    'http://[2002:7f00:0001::1]/hook',
+    'http://198.18.0.1/hook'
+  ];
+
+  for (const url of blocked) {
+    const res = validateWebhookUrl(url);
+    assert.equal(res.ok, false, `Expected SSRF URL to be blocked: ${url}`);
+  }
+});
+
+test('stats.formatLinks neutralizes CSV formulas and blocks javascript:/data: hrefs in HTML output', () => {
+  const rows = [
+    { fileName: '=CMD|calc', hoster: '+1+1', url: 'https://example.com/v/1' },
+    { fileName: '-2+3', hoster: '@SUM(A1)', url: 'https://example.com/v/2' },
+    { fileName: '\t=IMPORTXML("http://evil","//a")', hoster: 'byse.sx', url: 'https://example.com/v/3' }
+  ];
+
+  const csv = stats.formatLinks(rows, 'csv');
+  const lines = csv.split('\n');
+  assert.equal(lines[0], 'fileName,hoster,url');
+  assert.equal(lines[1], `"'=CMD|calc","'+1+1","https://example.com/v/1"`);
+  assert.equal(lines[2], `"'-2+3","'@SUM(A1)","https://example.com/v/2"`);
+  assert.ok(lines[3].startsWith(`"'\t=IMPORTXML(`));
+
+  const html = stats.formatLinks([
+    { fileName: 'xss', hoster: 'byse.sx', url: 'javascript:alert(1)' },
+    { fileName: 'data-xss', hoster: 'byse.sx', url: 'data:text/html,<script>alert(1)</script>' },
+    { fileName: 'safe', hoster: 'byse.sx', url: 'https://example.com/watch?a=1&b=2' }
+  ], 'html');
+
+  const htmlLines = html.split('\n');
+  assert.equal(htmlLines[0], '<span>xss</span>');
+  assert.equal(htmlLines[1], '<span>data-xss</span>');
+  assert.equal(htmlLines[2], '<a href="https://example.com/watch?a=1&amp;b=2">safe</a>');
+  assert.equal(html.toLowerCase().includes('javascript:'), false);
+});
+
+test('mcp-security scrubs exact special-char @ and quote secrets before inline regex, mcp-access rejects hardlinks, and redactMegaUrl handles short IDs and mega://', async (t) => {
+  const trickyPass = 'p@ss"word!99';
+  const trickyKey = 'my@secret"token123';
+  const sanitize = createMcpSanitizer(() => ({
+    hosters: {
+      'byse.sx': [{ id: 'a1', password: trickyPass, apiKey: trickyKey }]
+    },
+    globalSettings: {}
+  }));
+
+  const cleaned = sanitize({
+    proxyLog: `Failed http://user:${trickyPass}@203.0.113.9:8080`,
+    jsonLog: `{"password":"p@ss\\"word!99","api_key":"my@secret\\"token123"}`,
+    rawLog: `key=${trickyKey} pass=${trickyPass}`
+  });
+
+  const joined = JSON.stringify(cleaned);
+  assert.equal(joined.includes('word!99'), false);
+  assert.equal(joined.includes('token123'), false);
+  assert.equal(joined.includes('p@ss'), false);
+  assert.equal(joined.includes('my@secret'), false);
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-hardlink-'));
+  t.after(() => fsp.rm(tmpDir, { recursive: true, force: true }));
+  const realRoot = await fsp.realpath(tmpDir);
+  const origFile = path.join(realRoot, 'orig.mkv');
+  const linkedFile = path.join(realRoot, 'linked.mkv');
+  const singleFile = path.join(realRoot, 'single.mkv');
+  await fsp.writeFile(origFile, Buffer.from('shared-inode'));
+  await fsp.link(origFile, linkedFile);
+  await fsp.writeFile(singleFile, Buffer.from('unique-inode'));
+
+  const grants = [{ id: 'g1', path: realRoot, enabled: true, readOnly: false }];
+  const linkedStat = await fsp.stat(linkedFile);
+  assert.equal(linkedStat.nlink, 2);
+  await assert.rejects(
+    () => resolveGrantedFile(grants, 'g1', 'linked.mkv', { regularFile: true }),
+    (err) => err && err.code === 'PATH_NOT_GRANTED'
+  );
+  const okSingle = await resolveGrantedFile(grants, 'g1', 'single.mkv', { regularFile: true });
+  assert.equal(okSingle.stat.nlink, 1);
+
+  assert.equal(redactMegaUrl('https://mega.nz/file/abc#123456'), 'https://mega.nz/file/abc#<redacted>');
+  assert.equal(redactMegaUrl('https://mega.nz/folder/xyz#123456/file/abc'), 'https://mega.nz/folder/xyz#<redacted>/file/abc');
+  assert.equal(redactMegaUrl('mega://file/abc#SecretKey12345'), 'mega://file/abc#<redacted>');
+  assert.equal(redactMegaUrl('mega://node123#MyMegaKeyXYZ'), 'mega://node123#<redacted>');
 });

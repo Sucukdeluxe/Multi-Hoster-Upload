@@ -912,9 +912,10 @@ body.col-resizing, body.col-resizing * { cursor: col-resize !important; user-sel
 .ctx-submenu { position: relative; }
 .ctx-submenu-items {
   display: none;
-  position: absolute;
-  left: 100%;
-  top: -4px;
+  position: fixed;
+  z-index: 1010;
+  left: 0;
+  top: 0;
   background: #1e1e30;
   border: 1px solid var(--border-hover);
   border-radius: 6px;
@@ -926,9 +927,9 @@ body.col-resizing, body.col-resizing * { cursor: col-resize !important; user-sel
   overscroll-behavior: contain;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
 }
-/* Flip submenu to the left when it would overflow the viewport */
-.ctx-submenu-items.flip-left { left: auto; right: 100%; }
-.ctx-submenu:hover .ctx-submenu-items { display: block; }
+.ctx-submenu:hover .ctx-submenu-items,
+.ctx-submenu:focus-within .ctx-submenu-items,
+.ctx-submenu.open .ctx-submenu-items { display: block; }
 
 /* Settings View */
 .settings-container {
@@ -5863,6 +5864,7 @@ input[type="checkbox"] {
 
 .settings-sidebar-grouped .settings-sidebar-status .view-sidebar-section-label { color: #b9c2d0; font-size: 12px; font-weight: 400; letter-spacing: .07em; }
 .settings-sidebar-grouped .settings-sidebar-status .save-feedback { display: block; color: #d9dee8; font-size: 13px; line-height: 20px; }
+.settings-sidebar-grouped .settings-sidebar-status .save-feedback[data-tone="error"] { color: var(--danger); }
 
 @media (max-width: 1199px) {
   .settings-layout.settings-layout-grouped { grid-template-columns: 268px minmax(0, 1fr); }
