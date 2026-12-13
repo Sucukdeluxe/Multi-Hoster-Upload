@@ -143,7 +143,9 @@ const sourceFiles = [
   'tests/clouddrop-bridge.test.js',
   'tests/clouddrop-bridge-stress.test.js',
   'tests/mass-upload-resilience.test.js',
+  'tests/mega-account-failover.test.js',
   'tests/mega-metadata-resilience.test.js',
+  'tests/mega-upload-parity.test.js',
 ];
 const screenshotFiles = [
   'assets/product-overview.png',
