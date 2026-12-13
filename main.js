@@ -3915,6 +3915,10 @@ ipcMain.handle('add-jobs-to-batch', async (_event, payload) => {
 
   await registerAutomationCompletionJobs(batchManager, jobs);
   const addResult = batchManager.addJobs(tasks);
+  if (addResult && addResult.rejected === 'batch-ending') {
+    debugLog('add-jobs-to-batch: rejected (batch-ending)');
+    return { ok: false, added: 0, rejected: 'batch-ending', error: 'Upload wird gerade abgeschlossen' };
+  }
   const added = typeof addResult === 'number' ? addResult : (addResult && addResult.added) || 0;
   const alreadyInBatchJobIds = (addResult && Array.isArray(addResult.alreadyInBatchJobIds))
     ? addResult.alreadyInBatchJobIds
