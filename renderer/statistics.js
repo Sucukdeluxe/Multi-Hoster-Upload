@@ -8,9 +8,12 @@
   let pending = false;
   let resetting = false;
   let current = null;
+  const rangeCache = new Map();
   let lastSpeed = 0;
   let lastSpeedAt = 0;
   const points = [];
+  const MAX_POINTS = 120;
+  let tickTimer = null;
   const count = value => new Intl.NumberFormat(window.getUiLocale(), { maximumFractionDigits: 0 }).format(value);
   const decimal = value => new Intl.NumberFormat(window.getUiLocale(), { maximumFractionDigits: 1 }).format(value);
   function bytes(value) {
@@ -32,8 +35,9 @@
   function controls(disabled) {
     view.querySelectorAll('[data-statistics-reset]').forEach(button => { button.disabled = disabled || (button.dataset.statisticsReset === 'errors' && !current?.failed); });
   }
-  function render(data) {
+  function render(data, targetRange = range) {
     current = data;
+    rangeCache.set(targetRange, data);
     const message = data.historyImported
       ? 'Enthält vorhandenen Verlauf. Frühere Wiederholungen und aktive Uploadzeit sind nicht vollständig erfasst.'
       : 'Lokale Upload-Statistik. Wiederholungen zählen zum Datenverkehr; abgebrochene und übersprungene Uploads nicht zur Erfolgsquote.';
@@ -46,7 +50,8 @@
       view.querySelector('[data-statistics-source="' + key + '"]').textContent = text(sources[key]);
     }
     view.querySelector('[data-statistics-card="failed"]').classList.toggle('statistics-kpi-danger', data.failed > 0);
-    const rows = data.providers.map(provider => {
+    const providers = Array.isArray(data.providers) ? data.providers : [];
+    const rows = providers.map(provider => {
       const row = document.createElement('div');
       row.className = 'statistics-provider-row';
       row.setAttribute('role', 'row');
@@ -60,18 +65,26 @@
       }
       return row;
     });
-    byId('statisticsProviders').replaceChildren(...rows);
+    if (rows.length > 0) {
+      byId('statisticsProviders').replaceChildren(...rows);
+    } else {
+      const empty = document.createElement('div');
+      empty.className = 'statistics-provider-empty';
+      empty.textContent = text('Keine Hoster-Daten in diesem Zeitraum.');
+      byId('statisticsProviders').replaceChildren(empty);
+    }
     notice(data.persistenceError ? text(data.persistenceError) : '');
     controls(resetting);
     draw();
   }
   async function refresh(force = false) {
     if ((!force && (!view.classList.contains('active') || !view.classList.contains('statistics-mode'))) || pending || resetting) return;
+    const requestedRange = range;
     const request = ++generation;
     pending = true;
     try {
-      const data = await window.api.getStatistics(range);
-      if (request === generation) render(data);
+      const data = await window.api.getStatistics(requestedRange);
+      if (request === generation) render(data, requestedRange);
     } catch {
       if (request === generation) {
         notice(text('Statistiken konnten nicht geladen werden. Erneut versuchen.'));
@@ -83,7 +96,6 @@
     if (!Object.hasOwn(labels, value)) return;
     generation++;
     pending = false;
-    current = null;
     range = value;
     view.classList.add('statistics-mode');
     window.closeHistoryRetentionMenu();
@@ -93,11 +105,17 @@
       button.setAttribute('aria-pressed', String(active));
       if (active) window._syncSidebarIndicator(button, true);
     });
-    view.querySelectorAll('[data-statistics-value]').forEach(node => { node.textContent = '–'; });
-    byId('statisticsProviders').replaceChildren();
-    byId('statisticsMessage').textContent = text('Statistiken werden geladen…');
-    byId('statisticsProviderScope').textContent = text(labels[range]);
-    controls(true);
+    const cached = rangeCache.get(range);
+    if (cached) {
+      render(cached, range);
+    } else {
+      byId('statisticsProviderScope').textContent = text(labels[range]);
+      if (!current) {
+        view.querySelectorAll('[data-statistics-value]').forEach(node => { node.textContent = '–'; });
+        byId('statisticsMessage').textContent = text('Statistiken werden geladen…');
+        controls(true);
+      }
+    }
     void refresh(true);
   }
   function showHistory() {
@@ -109,18 +127,22 @@
   }
   async function reset(scope) {
     if (resetting) return;
+    resetting = true;
     const messages = {
       session: 'Statistikwerte dieser Sitzung zurücksetzen? Uploads, Dateien und Verlauf bleiben erhalten.',
       all: 'Alle gespeicherten Statistikwerte zurücksetzen? Uploads, Dateien und Verlauf bleiben erhalten.',
       errors: 'Fehlerzähler in allen Statistikzeiträumen zurücksetzen? Uploads und Verlauf bleiben unverändert.'
     };
-    if (!await window.showAppConfirm({ title: 'Statistiken zurücksetzen?', message: messages[scope], confirmText: 'Zurücksetzen', danger: true })) return;
-    generation++;
-    pending = false;
-    resetting = true;
-    controls(true);
     try {
+      if (!await window.showAppConfirm({ title: 'Statistiken zurücksetzen?', message: messages[scope], confirmText: 'Zurücksetzen', danger: true })) {
+        resetting = false;
+        return;
+      }
+      generation++;
+      pending = false;
+      controls(true);
       await window.api.resetStatistics(scope);
+      rangeCache.clear();
       resetting = false;
       await refresh(true);
     } catch {
@@ -142,7 +164,7 @@
     ctx.scale(dpr, dpr);
     const style = window.getComputedStyle(document.documentElement);
     const color = name => style.getPropertyValue(name).trim();
-    ctx.font = '11px ' + window.getComputedStyle(document.body).fontFamily;
+    ctx.font = '12px ' + window.getComputedStyle(document.body).fontFamily;
     const now = Date.now();
     const visible = points.filter(p => p.time >= now - 60000);
     const max = Math.max(1000000, ...visible.map(p => p.speed));
@@ -185,14 +207,36 @@
     lastSpeed = data.state === 'idle' ? 0 : Math.max(0, Number(data.globalSpeedKbs) || 0) * 1000;
     lastSpeedAt = Date.now();
   });
-  setInterval(() => {
+  function tickStatistics() {
+    if (document.hidden) return;
     const now = Date.now();
     if (now - lastSpeedAt > 3000) lastSpeed = 0;
     points.push({ time: now, speed: lastSpeed });
     while (points.length && points[0].time < now - 60000) points.shift();
+    while (points.length > MAX_POINTS) points.shift();
     void refresh();
     draw();
-  }, 1000);
+  }
+  function syncTickTimer() {
+    if (document.hidden) {
+      if (tickTimer !== null) {
+        clearInterval(tickTimer);
+        tickTimer = null;
+      }
+      return;
+    }
+    if (tickTimer === null) {
+      tickTimer = setInterval(tickStatistics, 1000);
+    }
+  }
+  document.addEventListener('visibilitychange', () => {
+    syncTickTimer();
+    if (!document.hidden) {
+      void refresh();
+      draw();
+    }
+  });
+  syncTickTimer();
   new window.ResizeObserver(draw).observe(byId('statisticsCanvas'));
   window.UploadStatisticsView = { refresh, showHistory, selectRange, localize: () => { if (current) render(current); else draw(); } };
   controls(true);
