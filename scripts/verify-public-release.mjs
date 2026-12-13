@@ -149,6 +149,8 @@ const sourceFiles = [
   'tests/mega-metadata-resilience.test.js',
   'tests/mega-upload-parity.test.js',
   'tests/updater-progress-smooth.test.js',
+  'tests/upload-progress-100-final.test.js',
+  'tests/voe-remote-404-guard.test.js',
 ];
 const screenshotFiles = [
   'assets/product-overview.png',
