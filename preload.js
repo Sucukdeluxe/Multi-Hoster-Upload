@@ -129,6 +129,11 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.on('clouddrop-bridge:enqueue', listener);
     return () => ipcRenderer.removeListener('clouddrop-bridge:enqueue', listener);
   },
+  onCloudDropBridgeNotice: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('clouddrop-bridge:notice', listener);
+    return () => ipcRenderer.removeListener('clouddrop-bridge:notice', listener);
+  },
   replyCloudDropBridgeEnqueue: (requestId, result) => ipcRenderer.send('clouddrop-bridge:enqueue-reply', { requestId, ...(result && typeof result === 'object' ? result : {}) }),
 
   // Clipboard
@@ -262,5 +267,6 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.removeAllListeners('session-failed-accounts-changed');
     ipcRenderer.removeAllListeners('clouddrop-bridge:status');
     ipcRenderer.removeAllListeners('clouddrop-bridge:enqueue');
+    ipcRenderer.removeAllListeners('clouddrop-bridge:notice');
   }
 });

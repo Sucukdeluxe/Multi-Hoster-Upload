@@ -5058,15 +5058,15 @@ function _markSkippedJobs(result) {
 }
 
 async function startSelectedUpload(explicitJobs, options = {}) {
-  if (await isAutomationPaused()) return { ok: false, error: 'Automatik ist pausiert' };
+  if (await isAutomationPaused()) return { ok: false, added: 0, started: false, error: 'Automatik ist pausiert' };
   if (options.guard) await options.guard();
   const scopedJobs = Array.isArray(explicitJobs) ? explicitJobs : _getVisibleSelectedQueueJobs();
   if (uploading) {
     _hydrateMissingJobSizes();
     const addable = scopedJobs.filter(j => isStartableQueueStatus(j.status));
     if (addable.length === 0) {
-      if (selectedJobIds.size > 0) showCopyToast('Keine startbaren Jobs ausgewählt (alle laufen schon oder sind fertig).');
-      return { ok: false, error: 'Keine startbaren Jobs vorhanden.' };
+      if (selectedJobIds.size > 0 && !options.suppressToast) showCopyToast('Keine startbaren Jobs ausgewählt (alle laufen schon oder sind fertig).');
+      return { ok: false, added: 0, started: false, error: 'Keine startbaren Jobs vorhanden.' };
     }
     {
       const originalStates = captureUploadJobStates(addable);
@@ -5086,8 +5086,8 @@ async function startSelectedUpload(explicitJobs, options = {}) {
         restoreUploadJobStates(originalStates);
         renderQueueTable();
         const error = sanitizeUploadControlError(err, 'Jobs konnten nicht hinzugefügt werden.');
-        showCopyToast(error, 6000, 'error');
-        return { ok: false, error };
+        if (!options.suppressToast) showCopyToast(error, 6000, 'error');
+        return { ok: false, added: 0, started: false, error };
       }
 
       if (result && result.error === 'Kein Upload aktiv') {
@@ -5103,8 +5103,8 @@ async function startSelectedUpload(explicitJobs, options = {}) {
         restoreUploadJobStates(originalStates);
         renderQueueTable();
         const error = sanitizeUploadControlError(result.error, 'Jobs konnten nicht hinzugefügt werden.');
-        showCopyToast(error, 6000, 'error');
-        return { ok: false, error };
+        if (!options.suppressToast) showCopyToast(error, 6000, 'error');
+        return { ok: false, added: 0, started: false, error };
       }
       const outcome = applyAddJobsOutcome(addable, result, {
         analysis: addRequest,
@@ -5115,39 +5115,46 @@ async function startSelectedUpload(explicitJobs, options = {}) {
       if (!outcome.consistent) {
         persistQueueStateSoon();
         const error = 'Jobs konnten nicht eindeutig bestätigt werden.';
-        showCopyToast(error, 6000, 'error');
-        return { ok: false, error };
+        if (!options.suppressToast) showCopyToast(error, 6000, 'error');
+        return { ok: false, added: 0, started: false, error };
       }
       applyAddJobsFingerprints(addRequest, result?.sourceCleanupFingerprints);
       persistQueueStateSoon();
       const added = outcome.added;
-      // Use ASCII-only toast text here to avoid encoding artifacts on some systems.
       const skipped = Array.isArray(result && result.skippedJobs) ? result.skippedJobs.length : 0;
       const alreadyInBatch = Array.isArray(result && result.alreadyInBatchJobIds)
         ? result.alreadyInBatchJobIds.length
         : Math.max(0, addable.length - added - skipped);
       const toastParts = [];
-      if (added > 0) toastParts.push(`${added} hinzugefuegt`);
+      if (added > 0) toastParts.push(`${added} hinzugefügt`);
       if (alreadyInBatch > 0) toastParts.push(`${alreadyInBatch} bereits im Batch`);
-      if (skipped > 0) toastParts.push(`${skipped} ohne gueltigen Account`);
-      if (result && result.error) {
-        showCopyToast(`Jobs konnten nicht hinzugefügt werden: ${result.error}`, 6000, 'error');
-      } else if (toastParts.length > 0) {
-        showCopyToast(`Jobs: ${toastParts.join(', ')}`);
-      } else {
-        showCopyToast('Keine Jobs hinzugefuegt');
+      if (skipped > 0) toastParts.push(`${skipped} ohne gültigen Account`);
+      if (!options.suppressToast) {
+        if (result && result.error) {
+          showCopyToast(`Jobs konnten nicht hinzugefügt werden: ${result.error}`, 6000, 'error');
+        } else if (toastParts.length > 0) {
+          showCopyToast(`Jobs: ${toastParts.join(', ')}`);
+        } else {
+          showCopyToast('Keine Jobs hinzugefügt');
+        }
       }
-      return { ok: true, added };
+      if (added <= 0) {
+        const noStartError = skipped > 0
+          ? `${skipped} Job${skipped === 1 ? '' : 's'} ohne gültigen Account übersprungen.`
+          : (alreadyInBatch > 0 ? 'Jobs sind bereits im laufenden Batch.' : 'Keine Jobs zum laufenden Batch hinzugefügt.');
+        return { ok: false, added: 0, started: false, error: noStartError };
+      }
+      return { ok: true, added, started: true };
     }
   }
-  uploading = true; // set immediately to prevent double-click race
+  uploading = true;
   updateQueueActionButtons();
 
   const hosters = Array.isArray(explicitJobs) && explicitJobs.length > 0
     ? [...new Set(explicitJobs.map(j => j.hoster).filter(Boolean))]
     : getSelectedHosters();
   const jobsToStart = scopedJobs.filter(job => isStartableQueueStatus(job.status));
-  if (jobsToStart.length === 0) { uploading = false; updateQueueActionButtons(); return { ok: false, error: 'Keine startbaren Jobs vorhanden.' }; }
+  if (jobsToStart.length === 0) { uploading = false; updateQueueActionButtons(); return { ok: false, added: 0, started: false, error: 'Keine startbaren Jobs vorhanden.' }; }
   const originalStates = captureUploadJobStates(jobsToStart);
   let cleanupPreparation = { groups: [], rollbackStates: [] };
 
@@ -5170,7 +5177,7 @@ async function startSelectedUpload(explicitJobs, options = {}) {
       hosters,
       jobs: jobsToStart.map(serializeUploadJob),
       sourceCleanupGroups: cleanupPreparation.groups
-  };
+    };
     if (options.guard) await options.guard();
     const result = await window.api.startUpload(uploadPayload);
     if (result && result.error) {
@@ -5181,21 +5188,36 @@ async function startSelectedUpload(explicitJobs, options = {}) {
       renderQueueTable();
       updateQueueActionButtons();
       updateStatusBar();
-      if (options.silentAlert) showCopyToast(error, 6500, 'error');
-      else await showAppAlert(error, 'Upload-Start fehlgeschlagen');
-      return { ok: false, error };
+      if (options.silentAlert) {
+        if (!options.suppressToast) showCopyToast(error, 6500, 'error');
+      } else {
+        await showAppAlert(error, 'Upload-Start fehlgeschlagen');
+      }
+      return { ok: false, added: 0, started: false, error };
     }
-    if (result?.started !== true) {
+    const hasZeroTasks = typeof result?.taskCount === 'number' && result.taskCount === 0;
+    if (result?.started !== true || hasZeroTasks) {
       restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
       restoreUploadJobStates(originalStates);
-      const error = 'Upload wurde nicht bestätigt.';
+      const skippedJobs = Array.isArray(result?.skippedJobs) ? result.skippedJobs : [];
+      if (skippedJobs.length > 0) {
+        _markSkippedJobs(result);
+      }
+      const skippedReason = skippedJobs.find(s => s && s.reason)?.reason || '';
+      const error = (hasZeroTasks || skippedReason)
+        ? sanitizeUploadControlError(skippedReason, 'Keine Upload-Aufgaben gestartet.')
+        : 'Upload wurde nicht bestätigt.';
       uploading = false;
       renderQueueTable();
       updateQueueActionButtons();
       updateStatusBar();
-      if (options.silentAlert) showCopyToast(error, 6500, 'error');
-      else await showAppAlert(error, 'Upload-Start fehlgeschlagen');
-      return { ok: false, error };
+      persistQueueStateSoon();
+      if (options.silentAlert) {
+        if (!options.suppressToast) showCopyToast(error, 6500, 'error');
+      } else {
+        await showAppAlert(error, 'Upload-Start fehlgeschlagen');
+      }
+      return { ok: false, added: 0, started: false, error };
     }
     if (result?.sourceCleanupFingerprints && window.SourceCleanupPolicy) {
       window.SourceCleanupPolicy.applyFingerprints(queueJobs, result.sourceCleanupFingerprints);
@@ -5203,7 +5225,10 @@ async function startSelectedUpload(explicitJobs, options = {}) {
     _markSkippedJobs(result);
     persistQueueStateSoon();
 
-    return { ok: true };
+    const startedCount = typeof result?.taskCount === 'number' && result.taskCount > 0
+      ? result.taskCount
+      : jobsToStart.length;
+    return { ok: true, added: startedCount, started: true };
   } catch (err) {
     restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
     restoreUploadJobStates(originalStates);
@@ -5212,9 +5237,12 @@ async function startSelectedUpload(explicitJobs, options = {}) {
     updateQueueActionButtons();
     updateStatusBar();
     const error = sanitizeUploadControlError(err, 'Upload konnte nicht gestartet werden.');
-    if (options.silentAlert) showCopyToast(error, 6500, 'error');
-    else await showAppAlert(error, 'Upload-Start fehlgeschlagen');
-    return { ok: false, error };
+    if (options.silentAlert) {
+      if (!options.suppressToast) showCopyToast(error, 6500, 'error');
+    } else {
+      await showAppAlert(error, 'Upload-Start fehlgeschlagen');
+    }
+    return { ok: false, added: 0, started: false, error };
   }
 }
 
@@ -6730,6 +6758,7 @@ function formatCloudDropBridgeTime(iso) {
 function formatCloudDropBridgeLastJob(status) {
   if (!status || (!status.lastJobSummary && !status.lastJobAt)) return 'Noch kein Batch empfangen';
   const summary = status.lastJobSummary;
+  const locale = getUiLocale();
   let label = '';
   if (typeof summary === 'string') {
     label = summary.trim();
@@ -6737,8 +6766,19 @@ function formatCloudDropBridgeLastJob(status) {
     const parts = [];
     if (summary.sourceLabel) parts.push(String(summary.sourceLabel).trim());
     const queued = Number(summary.queuedCount);
-    if (Number.isFinite(queued)) parts.push(`${queued.toLocaleString(getUiLocale())} in Queue`);
+    const duplicates = Number(summary.duplicateCount);
+    const skipped = Number(summary.skippedCount);
+    if (Number.isFinite(queued)) parts.push(`${queued.toLocaleString(locale)} in Queue`);
+    if (Number.isFinite(duplicates) && duplicates > 0 && Number.isFinite(skipped) && skipped > duplicates) {
+      parts.push(`${skipped.toLocaleString(locale)} übersprungen (${duplicates.toLocaleString(locale)} ${duplicates === 1 ? 'Duplikat' : 'Duplikate'})`);
+    } else if (Number.isFinite(duplicates) && duplicates > 0) {
+      parts.push(`${duplicates.toLocaleString(locale)} ${duplicates === 1 ? 'Duplikat' : 'Duplikate'} übersprungen`);
+    } else if (Number.isFinite(skipped) && skipped > 0) {
+      parts.push(`${skipped.toLocaleString(locale)} übersprungen`);
+    }
     if (summary.started === true) parts.push('gestartet');
+    const errorText = typeof summary.error === 'string' ? summary.error.trim() : '';
+    if (errorText) parts.push(`Fehler: ${errorText}`);
     label = parts.join(' - ');
   }
   const timeText = status.lastJobAt ? formatCloudDropBridgeTime(status.lastJobAt) : '';
@@ -7132,7 +7172,7 @@ function renderSettings() {
             <label for="cloudDropBridgeSkipDuplicatesInput">Duplikate überspringen</label>
             <span class="settings-option-description">Überspringt Dateien, die bereits im Upload-Log oder im Verlauf vorhanden sind.</span>
           </div>
-          <input type="checkbox" class="settings-autosave" id="cloudDropBridgeSkipDuplicatesInput" ${bridgeCfg.skipDuplicates === false ? '' : 'checked'}>
+          <input type="checkbox" class="settings-autosave" id="cloudDropBridgeSkipDuplicatesInput" ${bridgeCfg.skipDuplicates === true ? 'checked' : ''}>
         </div>
         <div class="clouddrop-bridge-hosters">
           <span class="clouddrop-bridge-hosters-label">Ziel-Hoster</span>
@@ -8089,7 +8129,7 @@ async function performSaveSettings(options = {}) {
         baseUrl: elTxt('cloudDropBridgeBaseUrlInput', cur.mega?.cloudDropBridge?.baseUrl || 'https://clouddrop.cc').trim() || 'https://clouddrop.cc',
         clientName: elTxt('cloudDropBridgeClientNameInput', cur.mega?.cloudDropBridge?.clientName || '').trim(),
         autoStart: elChk('cloudDropBridgeAutoStartInput', cur.mega?.cloudDropBridge?.autoStart !== false),
-        skipDuplicates: elChk('cloudDropBridgeSkipDuplicatesInput', cur.mega?.cloudDropBridge?.skipDuplicates !== false),
+        skipDuplicates: elChk('cloudDropBridgeSkipDuplicatesInput', cur.mega?.cloudDropBridge?.skipDuplicates === true),
         hosters: document.querySelector('.clouddrop-bridge-hoster-checkbox')
           ? Array.from(document.querySelectorAll('.clouddrop-bridge-hoster-checkbox:checked')).map(el => el.dataset.bridgeHoster)
           : (Array.isArray(cur.mega?.cloudDropBridge?.hosters) ? cur.mega.cloudDropBridge.hosters : [])
@@ -11597,6 +11637,61 @@ function confirmMegaImport() {
   }
 }
 
+const CLOUDDROP_BRIDGE_ACTIVE_STATUSES = new Set(['queued', 'getting-server', 'uploading', 'retrying']);
+let _megaBridgeJobSeq = 0;
+
+function createMegaBridgeJobId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `mega-${crypto.randomUUID()}`;
+  }
+  _megaBridgeJobSeq += 1;
+  return `mega-${Date.now()}-${_megaBridgeJobSeq}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function handleCloudDropBridgeNotice(notice) {
+  if (!notice || typeof notice !== 'object') return;
+  const locale = getUiLocale();
+  const sourceLabel = typeof notice.sourceLabel === 'string' ? notice.sourceLabel.trim() : '';
+  const sourceSuffix = sourceLabel ? ` aus ${sourceLabel}` : '';
+  const duplicateCount = Math.max(0, Number(notice.duplicateCount) || 0);
+  const skippedCount = Math.max(0, Number(notice.skippedCount) || 0);
+  const errorCount = Math.max(0, Number(notice.errorCount) || 0);
+  const queuedCount = Math.max(0, Number(notice.queuedCount) || 0);
+  const customMessage = typeof notice.message === 'string' ? notice.message.trim() : '';
+  const rawError = typeof notice.error === 'string' ? notice.error.trim() : '';
+
+  let message = '';
+  if (customMessage) {
+    message = customMessage.startsWith('CloudDrop-Bridge:')
+      ? customMessage
+      : `CloudDrop-Bridge: ${customMessage}`;
+  } else if (duplicateCount > 0 && queuedCount === 0) {
+    const fileWord = duplicateCount === 1 ? 'Datei' : 'Dateien';
+    const dupLabel = duplicateCount === 1 ? 'Duplikat übersprungen' : 'Duplikate übersprungen';
+    const otherSkipped = Math.max(0, skippedCount - duplicateCount);
+    const extraParts = [];
+    if (otherSkipped > 0) extraParts.push(`${otherSkipped.toLocaleString(locale)} weitere übersprungen`);
+    if (errorCount > 0) extraParts.push(`${errorCount.toLocaleString(locale)} Fehler`);
+    const extraSuffix = extraParts.length > 0 ? `, ${extraParts.join(', ')}` : '';
+    message = `CloudDrop-Bridge: ${duplicateCount.toLocaleString(locale)} ${fileWord}${sourceSuffix} bereits vorhanden (${dupLabel}${extraSuffix})`;
+  } else if (errorCount > 0 && queuedCount === 0) {
+    const detail = rawError ? `: ${rawError}` : '';
+    message = `CloudDrop-Bridge: Übernahme${sourceSuffix} fehlgeschlagen (${errorCount.toLocaleString(locale)} Fehler${detail})`;
+  } else if (skippedCount > 0 && queuedCount === 0) {
+    const fileWord = skippedCount === 1 ? 'Datei' : 'Dateien';
+    message = `CloudDrop-Bridge: ${skippedCount.toLocaleString(locale)} ${fileWord}${sourceSuffix} übersprungen (keine gültigen Video-Dateien)`;
+  } else if (rawError) {
+    message = `CloudDrop-Bridge: ${rawError}`;
+  } else {
+    message = `CloudDrop-Bridge: Keine neuen Dateien${sourceSuffix} übernommen.`;
+  }
+
+  const tone = notice.tone === 'error' || (errorCount > 0 && duplicateCount === 0 && queuedCount === 0)
+    ? 'error'
+    : (notice.tone === 'success' ? 'success' : 'warning');
+  showCopyToast(message, 5000, tone);
+}
+
 async function handleCloudDropBridgeEnqueue(payload) {
   const requestId = payload && typeof payload.requestId === 'string' ? payload.requestId : '';
   const sendReply = (result) => {
@@ -11607,22 +11702,40 @@ async function handleCloudDropBridgeEnqueue(payload) {
   };
 
   try {
+    const locale = getUiLocale();
     const files = Array.isArray(payload?.files) ? payload.files : [];
-    const configuredNonCloudDrop = getAvailableHosters()
-      .map(h => h.name)
-      .filter(h => h && h !== 'clouddrop.cc');
-    const configuredSet = new Set(configuredNonCloudDrop);
+    const allAvailableHosters = getAvailableHosters()
+      .map(h => h && h.name)
+      .filter(Boolean);
+    const allAvailableSet = new Set(allAvailableHosters);
+    const configuredNonCloudDrop = allAvailableHosters.filter(h => h !== 'clouddrop.cc');
+    const configuredNonCloudDropSet = new Set(configuredNonCloudDrop);
+
+    const explicitPayloadHosters = Array.isArray(payload?.hosters)
+      ? payload.hosters.filter(h => typeof h === 'string' && h.trim())
+      : [];
+    const explicitCloudDropRequested = explicitPayloadHosters.includes('clouddrop.cc');
+    const allowedHosterSet = explicitCloudDropRequested ? allAvailableSet : configuredNonCloudDropSet;
 
     let targetHosters = [];
-    if (Array.isArray(payload?.hosters) && payload.hosters.length > 0) {
-      targetHosters = payload.hosters.filter(h => configuredSet.has(h));
+    if (explicitPayloadHosters.length > 0) {
+      targetHosters = [...new Set(explicitPayloadHosters.filter(h => allowedHosterSet.has(h)))];
     } else {
-      const selected = getSelectedHosters().filter(h => configuredSet.has(h));
-      targetHosters = selected.length > 0 ? selected : configuredNonCloudDrop;
+      const selected = getSelectedHosters().filter(h => configuredNonCloudDropSet.has(h));
+      targetHosters = selected.length > 0 ? [...new Set(selected)] : configuredNonCloudDrop;
     }
 
-    if (targetHosters.length === 0) {
-      showCopyToast('CloudDrop-Bridge: Keine konfigurierten Ziel-Hoster verfügbar.', 6500, 'error');
+    const hasAnyFileTargetHoster = files.some(file => {
+      const perFile = Array.isArray(file?.bridgeHosters)
+        ? file.bridgeHosters
+        : (Array.isArray(payload?.perFileHosters?.[file?.canonicalFileKey])
+          ? payload.perFileHosters[file.canonicalFileKey]
+          : null);
+      return Array.isArray(perFile) && perFile.some(h => typeof h === 'string' && allowedHosterSet.has(h));
+    });
+
+    if (targetHosters.length === 0 && !hasAnyFileTargetHoster) {
+      showCopyToast('CloudDrop-Bridge: Keine konfigurierten Ziel-Hoster verfügbar.', 5000, 'error');
       sendReply({
         ok: false,
         queuedCount: 0,
@@ -11635,9 +11748,25 @@ async function handleCloudDropBridgeEnqueue(payload) {
       return;
     }
 
-    const existingKeys = new Set(queueJobs.map(j => `${j.file}|${j.hoster}`));
+    const skipDuplicates = payload?.skipDuplicates === true;
+    const autoStart = payload?.autoStart === true;
+    const jobsByPairKey = new Map();
+    for (const job of queueJobs) {
+      const pairKey = `${job.file}|${job.hoster}`;
+      let list = jobsByPairKey.get(pairKey);
+      if (!list) {
+        list = [];
+        jobsByPairKey.set(pairKey, list);
+      }
+      list.push(job);
+    }
+
     const addedJobs = [];
+    const jobsToStart = [];
+    const jobsToStartIds = new Set();
+    const removedJobIds = new Set();
     const details = [];
+    let queueModified = false;
     let queuedFilesCount = 0;
     let duplicateFilesCount = 0;
     let skippedFilesCount = 0;
@@ -11652,12 +11781,57 @@ async function handleCloudDropBridgeEnqueue(payload) {
         });
         continue;
       }
-      const addedHostersForFile = [];
-      for (const hoster of targetHosters) {
+
+      const rawFileHosters = Array.isArray(file.bridgeHosters)
+        ? file.bridgeHosters
+        : (Array.isArray(payload?.perFileHosters?.[file.canonicalFileKey])
+          ? payload.perFileHosters[file.canonicalFileKey]
+          : null);
+      const fileTargetHosters = rawFileHosters
+        ? [...new Set(rawFileHosters.filter(h => typeof h === 'string' && allowedHosterSet.has(h)))]
+        : targetHosters;
+
+      if (fileTargetHosters.length === 0) {
+        skippedFilesCount += 1;
+        details.push({
+          filename: file.fileName || '',
+          outcome: 'skipped-no-hosters',
+          hosters: []
+        });
+        continue;
+      }
+
+      const queuedHostersForFile = [];
+      for (const hoster of fileTargetHosters) {
         const pairKey = `${file.canonicalFileKey}|${hoster}`;
-        if (existingKeys.has(pairKey)) continue;
+        const existingList = jobsByPairKey.get(pairKey) || [];
+        if (existingList.some(j => CLOUDDROP_BRIDGE_ACTIVE_STATUSES.has(j.status))) {
+          continue;
+        }
+        const previewJob = existingList.find(j => j.status === 'preview');
+        if (previewJob) {
+          previewJob.megaMeta = file.megaMeta;
+          if (Number(file.fileSize) > 0) {
+            previewJob.bytesTotal = Number(file.fileSize);
+            previewJob.sourceSize = Number(file.fileSize);
+          }
+          if (autoStart && !jobsToStartIds.has(previewJob.id)) {
+            jobsToStart.push(previewJob);
+            jobsToStartIds.add(previewJob.id);
+            queuedHostersForFile.push(hoster);
+            queueModified = true;
+          }
+          continue;
+        }
+        if (skipDuplicates && existingList.some(j => j.status === 'done')) {
+          continue;
+        }
+        for (const oldJob of existingList) {
+          removedJobIds.add(oldJob.id);
+          selectedJobIds.delete(oldJob.id);
+        }
         const job = {
-          id: `mega-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          id: createMegaBridgeJobId(),
           file: file.canonicalFileKey,
           fileName: file.fileName,
           hoster,
@@ -11678,16 +11852,22 @@ async function handleCloudDropBridgeEnqueue(payload) {
           link: ''
         };
         queueJobs.push(job);
-        existingKeys.add(pairKey);
+        jobsByPairKey.set(pairKey, [job]);
         addedJobs.push(job);
-        addedHostersForFile.push(hoster);
+        queueModified = true;
+        if (autoStart) {
+          jobsToStart.push(job);
+          jobsToStartIds.add(job.id);
+        }
+        queuedHostersForFile.push(hoster);
       }
-      if (addedHostersForFile.length > 0) {
+
+      if (queuedHostersForFile.length > 0) {
         queuedFilesCount += 1;
         details.push({
           filename: file.fileName || '',
           outcome: 'queued',
-          hosters: addedHostersForFile
+          hosters: queuedHostersForFile
         });
       } else {
         duplicateFilesCount += 1;
@@ -11700,7 +11880,12 @@ async function handleCloudDropBridgeEnqueue(payload) {
       }
     }
 
-    if (addedJobs.length > 0) {
+    if (removedJobIds.size > 0) {
+      queueJobs = queueJobs.filter(j => !removedJobIds.has(j.id));
+      queueModified = true;
+    }
+
+    if (queueModified || addedJobs.length > 0) {
       rebuildJobIndex();
       _queueStatsCache = null;
       updateUploadView();
@@ -11713,10 +11898,10 @@ async function handleCloudDropBridgeEnqueue(payload) {
 
     let started = false;
     let startError = null;
-    if (payload?.autoStart === true && addedJobs.length > 0) {
+    if (autoStart && jobsToStart.length > 0) {
       try {
-        const startRes = await startSelectedUpload(addedJobs, { silentAlert: true });
-        if (startRes && startRes.ok === true && (startRes.added === undefined || startRes.added > 0)) {
+        const startRes = await startSelectedUpload(jobsToStart, { silentAlert: true, suppressToast: true });
+        if (startRes && startRes.ok === true && startRes.started !== false && (startRes.added === undefined || startRes.added > 0)) {
           started = true;
         } else {
           startError = startRes?.error || 'Upload konnte nicht gestartet werden.';
@@ -11729,12 +11914,34 @@ async function handleCloudDropBridgeEnqueue(payload) {
     const sourceSuffix = payload?.sourceLabel ? ` aus ${payload.sourceLabel}` : '';
     if (queuedFilesCount > 0) {
       const fileWord = queuedFilesCount === 1 ? 'Datei' : 'Dateien';
-      const statusSuffix = started
-        ? ' (Upload gestartet)'
-        : (startError ? ' (Auto-Start fehlgeschlagen)' : '');
-      showCopyToast(`CloudDrop-Bridge: ${queuedFilesCount.toLocaleString(getUiLocale())} ${fileWord}${sourceSuffix} zur Queue hinzugefügt${statusSuffix}`);
+      if (startError) {
+        showCopyToast(
+          `CloudDrop-Bridge: ${queuedFilesCount.toLocaleString(locale)} ${fileWord}${sourceSuffix} in Queue, Auto-Start fehlgeschlagen: ${startError}`,
+          5000,
+          'warning'
+        );
+      } else {
+        const statusSuffix = started ? ' (Upload gestartet)' : '';
+        showCopyToast(
+          `CloudDrop-Bridge: ${queuedFilesCount.toLocaleString(locale)} ${fileWord}${sourceSuffix} zur Queue hinzugefügt${statusSuffix}`,
+          5000,
+          'success'
+        );
+      }
     } else if (duplicateFilesCount > 0) {
-      showCopyToast(`CloudDrop-Bridge: Alle Dateien${sourceSuffix} sind bereits in der Queue.`);
+      const dupWord = duplicateFilesCount === 1 ? 'Datei' : 'Dateien';
+      showCopyToast(
+        `CloudDrop-Bridge: ${duplicateFilesCount.toLocaleString(locale)} ${dupWord}${sourceSuffix} bereits in der Queue.`,
+        5000,
+        'warning'
+      );
+    } else if (skippedFilesCount > 0) {
+      const skippedWord = skippedFilesCount === 1 ? 'Datei' : 'Dateien';
+      showCopyToast(
+        `CloudDrop-Bridge: ${skippedFilesCount.toLocaleString(locale)} ${skippedWord}${sourceSuffix} übersprungen.`,
+        5000,
+        'warning'
+      );
     }
 
     sendReply({
@@ -11748,7 +11955,7 @@ async function handleCloudDropBridgeEnqueue(payload) {
     });
   } catch (err) {
     const message = err?.message || String(err || 'Unbekannter Fehler');
-    showCopyToast(`CloudDrop-Bridge: Übernahme fehlgeschlagen (${message})`, 6500, 'error');
+    showCopyToast(`CloudDrop-Bridge: Übernahme fehlgeschlagen (${message})`, 5000, 'error');
     sendReply({
       ok: false,
       queuedCount: 0,
@@ -11765,6 +11972,7 @@ window.api.onUpdateAvailable(showUpdateBanner);
 window.api.onCloudLogStatus?.(renderCloudLogStatus);
 window.api.onCloudDropBridgeStatus?.(renderCloudDropBridgeStatus);
 window.api.onCloudDropBridgeEnqueue?.(handleCloudDropBridgeEnqueue);
+window.api.onCloudDropBridgeNotice?.(handleCloudDropBridgeNotice);
 window.api.onUpdateProgress(handleUpdateProgress);
 window.api.onPrepareClose(prepareForWindowClose);
 initializeStaticHeader();
