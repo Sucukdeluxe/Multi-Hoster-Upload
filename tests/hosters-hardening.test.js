@@ -15,6 +15,8 @@ const hosters = require('../lib/hosters');
 const VoeUploader = require('../lib/voe-upload');
 const { extractVoeApiKeyFromHtml } = require('../lib/voe-remote-upload');
 const VidmolyUploader = require('../lib/vidmoly-upload');
+const DoodstreamUploader = require('../lib/doodstream-upload');
+const UploadManager = require('../lib/upload-manager');
 const ClouddropUploader = require('../lib/clouddrop-upload');
 const { uploadViaLease, shutdownLeasePool } = require('../lib/clouddrop-lease');
 const { e64 } = require('../lib/clouddrop-lease-crypto');
@@ -922,4 +924,197 @@ test('DoodstreamOtpCoordinator sync-throw in login() does not deadlock inFlight 
     { instanceId: 1, username: 'otp-user', otp: null },
     { instanceId: 1, username: 'otp-user', otp: '654321' }
   ]);
+
+  let releaseFirstOtp;
+  const firstOtpGate = new Promise((resolve) => { releaseFirstOtp = resolve; });
+  const distinctOtpCalls = [];
+  const distinctCoordinator = createDoodstreamOtpCoordinator({
+    createUploader: () => ({
+      async login(_username, _password, otp) {
+        distinctOtpCalls.push(otp || null);
+        if (!otp) {
+          const err = new Error('OTP code sent');
+          err.otpRequired = true;
+          throw err;
+        }
+        if (otp === '111111') {
+          await firstOtpGate;
+          const err = new Error('OTP code invalid');
+          err.otpRequired = true;
+          throw err;
+        }
+        assert.equal(otp, '222222');
+      },
+      cloneSession() {
+        return { ok: true };
+      }
+    })
+  });
+
+  const challengeRes = await distinctCoordinator.check({ username: 'chain-user', password: 'pw' });
+  assert.equal(challengeRes.status, 'otp_required');
+
+  const otp1Promise = distinctCoordinator.check({ username: 'chain-user', password: 'pw', otp: '111111' });
+  await new Promise((r) => setImmediate(r));
+  const otp2Promise = distinctCoordinator.check({ username: 'chain-user', password: 'pw', otp: '222222' });
+  releaseFirstOtp();
+
+  const [otp1Res, otp2Res] = await Promise.all([otp1Promise, otp2Promise]);
+  assert.equal(otp1Res.status, 'otp_required');
+  assert.equal(otp2Res.status, 'ok');
+  assert.deepEqual(distinctOtpCalls, [null, '111111', '222222']);
+});
+
+test('HTTP 507 sets storageFull, UploadManager._isTransientNetworkError returns false, and CF 403 HTML classifies as transientNetwork', async (t) => {
+  const originalFetch = global.fetch;
+  t.after(() => { global.fetch = originalFetch; });
+
+  const uploadManager = new UploadManager({}, {}, {});
+  const err507Prop = new Error('HTTP 507 Insufficient Storage');
+  err507Prop.storageFull = true;
+  assert.equal(uploadManager._isTransientNetworkError(err507Prop), false);
+
+  const err507Status = new Error('Server error');
+  err507Status.httpStatus = 507;
+  assert.equal(uploadManager._isTransientNetworkError(err507Status), false);
+
+  assert.equal(uploadManager._isTransientNetworkError(new Error('Upload failed: HTTP 507 Insufficient Storage')), false);
+  assert.equal(uploadManager._isTransientNetworkError(new Error('Upload failed: HTTP 503 Service Unavailable')), true);
+
+  global.fetch = async () => makeFetchResponse('Insufficient Storage', 507, { 'content-type': 'text/plain' });
+
+  const dood507 = new DoodstreamUploader({ cookies: [['xfsts', 's1']], sessId: 's1' });
+  await assert.rejects(() => dood507._getUploadServer(), (err) => {
+    assert.equal(err.httpStatus, 507);
+    assert.equal(err.storageFull, true);
+    assert.equal(err.accountError, true);
+    assert.equal(uploadManager._isTransientNetworkError(err), false);
+    return true;
+  });
+
+  const vidmoly507 = new VidmolyUploader({ cookies: [['vidmoly_session', 's1']], csrfToken: 'c1', userId: '1' });
+  await assert.rejects(() => vidmoly507.getUploadParams(), (err) => {
+    assert.equal(err.httpStatus, 507);
+    assert.equal(err.storageFull, true);
+    assert.equal(err.accountError, true);
+    assert.equal(uploadManager._isTransientNetworkError(err), false);
+    return true;
+  });
+
+  const cfHtml = '<!doctype html><html><head><title>Just a moment...</title></head><body>Cloudflare challenge-platform</body></html>';
+  global.fetch = async () => makeFetchResponse(cfHtml, 403, {
+    'content-type': 'text/html; charset=utf-8',
+    'server': 'cloudflare',
+    'cf-ray': '998877665544-FRA'
+  });
+
+  const doodCf = new DoodstreamUploader({ cookies: [['xfsts', 's1']], sessId: 's1' });
+  await assert.rejects(() => doodCf._getUploadServer(), (err) => {
+    assert.equal(err.httpStatus, 403);
+    assert.equal(err.transientNetwork, true);
+    assert.notEqual(err.accountError, true);
+    return true;
+  });
+
+  const vidmolyCf = new VidmolyUploader({ cookies: [['vidmoly_session', 's1']], csrfToken: 'c1', userId: '1' });
+  await assert.rejects(() => vidmolyCf.getUploadParams(), (err) => {
+    assert.equal(err.httpStatus, 403);
+    assert.equal(err.transientNetwork, true);
+    assert.notEqual(err.accountError, true);
+    return true;
+  });
+});
+
+test('clouddrop-lease rejects HTTP 200 corrupt or null JSON, clouddrop-upload preserves ENOENT, and CRLF URLs are rejected across hosters', async (t) => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-v108-hosters-'));
+  t.after(() => fsp.rm(tmpDir, { recursive: true, force: true }));
+  t.after(() => shutdownLeasePool());
+
+  const sampleFile = path.join(tmpDir, 'sample.bin');
+  await fsp.writeFile(sampleFile, Buffer.alloc(1024, 0x42));
+
+  let mode = 'corrupt';
+  const badJsonServer = createTrackedHttpServer((req, res) => {
+    req.resume();
+    req.once('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(mode === 'corrupt' ? '{not-valid-json' : 'null');
+    });
+  });
+  const badPort = await badJsonServer.listen();
+  t.after(() => badJsonServer.close());
+
+  for (const nextMode of ['corrupt', 'null']) {
+    mode = nextMode;
+    await assert.rejects(
+      () => uploadViaLease({
+        apiKey: 'cd_0123456789abcdef0123456789abcdef',
+        baseUrl: `http://127.0.0.1:${badPort}`,
+        userAgent: 'test-agent',
+        filePath: sampleFile,
+        fileName: 'sample.bin',
+        fileSize: 1024,
+        sleep: async () => {},
+        options: { connections: 1, chunkSize: 1024 }
+      }),
+      (err) => {
+        assert.equal(err.status, 200);
+        assert.equal(err.transientNetwork, true);
+        assert.match(err.message, /Ungültige API-Antwort/);
+        return true;
+      }
+    );
+  }
+
+  let sleepCalls = 0;
+  const cdUploader = new ClouddropUploader('cd_0123456789abcdef0123456789abcdef', {
+    sleep: async () => { sleepCalls += 1; }
+  });
+  const missingFile = path.join(tmpDir, 'gone.mkv');
+  await assert.rejects(
+    () => cdUploader.upload(missingFile),
+    (err) => {
+      assert.equal(err.code, 'ENOENT');
+      return true;
+    }
+  );
+  await assert.rejects(
+    () => cdUploader._uploadSimple(missingFile, 'gone.mkv', 1024),
+    (err) => {
+      assert.equal(err.code, 'ENOENT');
+      return true;
+    }
+  );
+  assert.equal(sleepCalls, 0);
+
+  await assert.rejects(
+    () => cdUploader._uploadExpress(
+      {
+        sessionId: 'sess-crlf',
+        uploadBaseUrl: 'https://express.clouddrop.cc\r\nX-Injected: 1',
+        uploadTicket: 'tok-1',
+        chunkSize: 65536
+      },
+      sampleFile,
+      1024
+    ),
+    /Ungültige Express-Upload-Adresse/
+  );
+
+  const originalFetch = global.fetch;
+  t.after(() => { global.fetch = originalFetch; });
+
+  global.fetch = async () => makeFetchResponse({
+    status: 'ok',
+    result: 'https://s1.dood.to/upload\r\nX-Injected: 1'
+  }, 200, { 'content-type': 'application/json' });
+  const doodCrlf = new DoodstreamUploader({ cookies: [['xfsts', 's1']], sessId: 's1' });
+  await assert.rejects(() => doodCrlf._getUploadServer(), /Ungültige Upload-Server-Adresse/);
+
+  global.fetch = async () => makeFetchResponse({
+    sess_id: 'sess-1',
+    upload_url: 'https://s1.vidmoly.me/upload\r\nX-Injected: 1'
+  }, 200, { 'content-type': 'application/json' });
+  const vidmolyCrlf = new VidmolyUploader({ cookies: [['vidmoly_session', 's1']], csrfToken: 'c1', userId: '1' });
+  await assert.rejects(() => vidmolyCrlf.getUploadParams(), /Ungültige Upload-Server-Adresse/);
 });
