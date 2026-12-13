@@ -37,6 +37,8 @@ mcp-disabled.marker
 !/tests/build-dependency-compatibility.test.js
 !/tests/clouddrop-bridge.test.js
 !/tests/clouddrop-bridge-stress.test.js
+!/tests/clouddrop-log-api.test.js
+!/tests/doodstream-api-turbo.test.js
 !/tests/mass-upload-resilience.test.js
 !/tests/mega-account-failover.test.js
 !/tests/mega-metadata-resilience.test.js
