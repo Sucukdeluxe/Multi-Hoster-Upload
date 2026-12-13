@@ -469,6 +469,7 @@ body {
   padding: 0;
   background: rgba(255, 255, 255, 0.02);
   contain: strict;
+  will-change: scroll-position;
 }
 
 /* Queue Table */
@@ -518,13 +519,13 @@ body {
 .col-resizer.dragging { background: rgba(102, 126, 234, 0.6); }
 body.col-resizing, body.col-resizing * { cursor: col-resize !important; user-select: none !important; }
 
-.col-filename { width: 25%; }
-.col-size { width: 14%; }
-.col-host { width: 11%; }
-.col-status { width: 15%; min-width: 116px; }
-.col-elapsed { width: 6%; }
-.col-remaining { width: 6%; }
-.col-speed { width: 10%; }
+.col-filename { width: 23%; }
+.col-size { width: 14%; font-variant-numeric: tabular-nums; }
+.col-host { width: 10%; }
+.col-status { width: 18%; min-width: 136px; }
+.col-elapsed { width: 6%; font-variant-numeric: tabular-nums; }
+.col-remaining { width: 6%; font-variant-numeric: tabular-nums; }
+.col-speed { width: 10%; font-variant-numeric: tabular-nums; }
 .col-progress { width: 13%; }
 
 .queue-table td {
@@ -543,19 +544,21 @@ body.col-resizing, body.col-resizing * { cursor: col-resize !important; user-sel
    upload (queued→getting-server→uploading→done) don't trigger compositor
    repaints with 150ms tweens for every visible row. With 30+ rows flipping
    simultaneously the overlapping transitions cost real GPU time. */
-.queue-row { cursor: pointer; }
-.queue-row:hover { background: rgba(255, 255, 255, 0.04); transition: background 0.15s; }
+.queue-row { cursor: pointer; contain: layout style; }
+.queue-row:hover { background: rgba(255, 255, 255, 0.04); }
 .queue-row.selected { background: rgba(102, 126, 234, 0.12) !important; }
 
 .queue-row.status-uploading { background: rgba(102, 126, 234, 0.08); }
 .queue-row.status-getting-server { background: rgba(102, 126, 234, 0.05); }
+.queue-row.status-mega-queued { background: rgba(169, 184, 204, 0.025); }
+.queue-row.status-mega-downloading { background: rgba(102, 208, 224, 0.05); }
+.queue-row.status-mega-ready { background: rgba(126, 214, 178, 0.03); }
 .queue-row.status-retrying { background: rgba(253, 203, 110, 0.08); }
 .queue-row.status-done { background: rgba(0, 184, 148, 0.06); }
 .queue-row.status-error { background: rgba(231, 76, 60, 0.1); }
 .queue-row.status-aborted { background: rgba(240, 195, 108, 0.08); }
 .queue-row.status-skipped { background: rgba(255, 255, 255, 0.02); opacity: 0.6; }
 
-/* Status Badge */
 .status-badge {
   display: inline-block;
   padding: 2px 7px;
@@ -568,13 +571,15 @@ body.col-resizing, body.col-resizing * { cursor: col-resize !important; user-sel
 .status-badge.status-queued { color: var(--text-muted); background: rgba(255,255,255,0.05); }
 .status-badge.status-getting-server { color: var(--accent); }
 .status-badge.status-uploading { color: #5dabf7; background: rgba(93, 171, 247, 0.15); }
+.status-badge.status-mega-queued { color: #a9b8cc; background: rgba(169, 184, 204, 0.10); }
+.status-badge.status-mega-downloading { color: #66d0e0; background: rgba(102, 208, 224, 0.13); }
+.status-badge.status-mega-ready { color: #7ed6b2; background: rgba(126, 214, 178, 0.12); }
 .status-badge.status-retrying { color: var(--warning); background: rgba(253, 203, 110, 0.15); }
 .status-badge.status-done { color: var(--success); background: rgba(0, 184, 148, 0.15); }
 .status-badge.status-error { color: var(--danger); background: rgba(231, 76, 60, 0.15); }
 .status-badge.status-aborted { color: var(--warning); background: rgba(240, 195, 108, 0.16); }
 .status-badge.status-skipped { color: var(--text-dim); }
 
-/* Progress in table cell */
 .progress-cell { display: flex; align-items: center; gap: 4px; }
 .progress-bar-bg {
   flex: 1;
@@ -591,14 +596,16 @@ body.col-resizing, body.col-resizing * { cursor: col-resize !important; user-sel
 }
 .progress-bar-fill.status-uploading {
   background: linear-gradient(90deg, var(--success), var(--success-end));
-  transition: transform 180ms linear;
+}
+.progress-bar-fill.status-mega-downloading {
+  background: linear-gradient(90deg, #3fb6c9, #66d0e0);
 }
 .progress-bar-fill.status-getting-server { background: var(--accent); }
 .progress-bar-fill.status-retrying { background: var(--warning); }
 .progress-bar-fill.status-done { background: linear-gradient(90deg, var(--success), var(--success-end)); }
 .progress-bar-fill.status-error { background: var(--danger); }
 .progress-bar-fill.status-aborted { background: linear-gradient(90deg, #e0b458, #f0c36c); }
-.progress-pct { font-size: 11px; color: var(--text-muted); min-width: 32px; text-align: right; font-variant-numeric: tabular-nums; }
+.progress-pct { font-size: 12px; color: var(--text-muted); min-width: 36px; text-align: right; font-variant-numeric: tabular-nums; }
 
 /* Queue Actions */
 .queue-actions {
@@ -4085,7 +4092,7 @@ select.hs-input { max-width: none; width: auto; min-width: 140px; padding-right:
 
 .progress-bar-bg {
   height: 6px;
-  border-radius: 999px;
+  border-radius: 3px;
   background: #303030;
 }
 
@@ -5009,6 +5016,7 @@ input[type="checkbox"] {
   overflow-y: visible;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
   text-box: trim-both cap alphabetic;
 }
 
@@ -5072,13 +5080,13 @@ input[type="checkbox"] {
     gap: 5px;
   }
 
-  .queue-table .col-filename { width: 22%; }
+  .queue-table .col-filename { width: 21%; }
   .queue-table .col-size { width: 14%; }
-  .queue-table .col-host { width: 11%; }
-  .queue-table .col-status { width: 16%; }
-  .queue-table .col-elapsed { width: 7%; }
-  .queue-table .col-remaining { width: 7%; }
-  .queue-table .col-speed { width: 10%; }
+  .queue-table .col-host { width: 10%; }
+  .queue-table .col-status { width: 19%; min-width: 136px; }
+  .queue-table .col-elapsed { width: 6%; }
+  .queue-table .col-remaining { width: 6%; }
+  .queue-table .col-speed { width: 11%; }
   .queue-table .col-progress { width: 13%; }
 
   #accounts-view.active,
@@ -6253,6 +6261,12 @@ input[type="checkbox"] {
   border-color: #51668a;
 }
 
+.clouddrop-bridge-state[data-state="reconnecting"] {
+  color: #f6d28b;
+  background: #382e1d;
+  border-color: #7d6230;
+}
+
 .clouddrop-bridge-state[data-state="unauthorized"],
 .clouddrop-bridge-state[data-state="error"] {
   color: #ffb1b1;
@@ -6326,10 +6340,24 @@ input[type="checkbox"] {
   padding-top: 4px;
 }
 
+.clouddrop-bridge-hosters-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
 .clouddrop-bridge-hosters-label {
   font-size: 13px;
   font-weight: 600;
   color: var(--text);
+}
+
+.clouddrop-bridge-hosters-count {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .clouddrop-bridge-hosters-grid {
@@ -6347,11 +6375,30 @@ input[type="checkbox"] {
   cursor: pointer;
 }
 
+.clouddrop-bridge-hoster-option.is-disabled {
+  color: var(--text-dim);
+  cursor: default;
+}
+
 .clouddrop-bridge-hoster-option input[type="checkbox"] {
   width: 16px;
   height: 16px;
   accent-color: var(--accent);
   cursor: pointer;
+}
+
+.clouddrop-bridge-hoster-option input[type="checkbox"]:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.clouddrop-bridge-hoster-note {
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.clouddrop-bridge-hoster-note[hidden] {
+  display: none;
 }
 
 .clouddrop-bridge-meta {
@@ -6901,6 +6948,220 @@ input[type="checkbox"] {
 
 [data-theme="light"] .mega-proxy-metric dd[data-tone="error"] {
   color: #991b1b;
+}
+
+.mega-stage-strip {
+  height: 32px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-secondary);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  user-select: none;
+}
+
+.mega-stage-strip[hidden],
+.mega-stage-mode[hidden],
+.mega-stage-warn[hidden],
+.mega-stage-disk[hidden] {
+  display: none;
+}
+
+.mega-stage-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--text);
+  flex-shrink: 0;
+}
+
+.mega-stage-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #a9b8cc;
+}
+
+.mega-stage-strip[data-state="downloading"] .mega-stage-dot {
+  background: #66d0e0;
+}
+
+.mega-stage-strip[data-state="ready"] .mega-stage-dot {
+  background: #7ed6b2;
+}
+
+.mega-stage-title-text {
+  display: inline-block;
+  padding-block: 3px;
+  overflow-x: clip;
+  overflow-y: visible;
+  text-box: trim-both cap alphabetic;
+}
+
+@supports not (text-box: trim-both cap alphabetic) {
+  .mega-stage-title-text {
+    padding-block: 1px;
+    transform: translateY(-0.5px);
+  }
+}
+
+.mega-stage-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border);
+  flex-shrink: 0;
+}
+
+.mega-stage-counts {
+  color: var(--text);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mega-stage-mode {
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.mega-stage-warn {
+  padding: 2px 7px;
+  border-radius: 4px;
+  color: #f6d28b;
+  background: #382e1d;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.mega-stage-metrics {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.mega-stage-disk {
+  color: var(--text-muted);
+}
+
+.mega-stage-speed {
+  min-width: 74px;
+  text-align: right;
+  font-weight: 600;
+  color: #66d0e0;
+}
+
+[data-theme="light"] .status-badge.status-mega-queued {
+  color: #475569;
+  background: #edf1f6;
+}
+
+[data-theme="light"] .status-badge.status-mega-downloading {
+  color: #0e6475;
+  background: #e1f4f7;
+}
+
+[data-theme="light"] .status-badge.status-mega-ready {
+  color: #166534;
+  background: #e6f5ec;
+}
+
+[data-theme="light"] .queue-row.status-mega-queued {
+  background: rgba(71, 85, 105, 0.04);
+}
+
+[data-theme="light"] .queue-row.status-mega-downloading {
+  background: rgba(14, 100, 117, 0.06);
+}
+
+[data-theme="light"] .queue-row.status-mega-ready {
+  background: rgba(22, 101, 52, 0.04);
+}
+
+[data-theme="light"] .progress-bar-bg {
+  background: #e2e8f0;
+}
+
+[data-theme="light"] .progress-bar-fill.status-mega-downloading {
+  background: linear-gradient(90deg, #0e7490, #0891b2);
+}
+
+[data-theme="light"] .mega-stage-strip {
+  background: #f5f7fa;
+  border-bottom-color: #d8dee6;
+  color: #475569;
+}
+
+[data-theme="light"] .mega-stage-title,
+[data-theme="light"] .mega-stage-counts {
+  color: #1e293b;
+}
+
+[data-theme="light"] .mega-stage-dot {
+  background: #64748b;
+}
+
+[data-theme="light"] .mega-stage-strip[data-state="downloading"] .mega-stage-dot {
+  background: #0e6475;
+}
+
+[data-theme="light"] .mega-stage-strip[data-state="ready"] .mega-stage-dot {
+  background: #166534;
+}
+
+[data-theme="light"] .mega-stage-speed {
+  color: #0e6475;
+}
+
+[data-theme="light"] .mega-stage-warn {
+  color: #7c4a03;
+  background: #fef5e3;
+}
+
+[data-theme="light"] .clouddrop-bridge-state[data-state="connected"],
+[data-theme="light"] .clouddrop-bridge-feedback[data-tone="success"] {
+  color: #14532d;
+  background: #e8f7ee;
+  border-color: #86c7a0;
+}
+
+[data-theme="light"] .clouddrop-bridge-state[data-state="connecting"] {
+  color: #1d4ed8;
+  background: #eaf1ff;
+  border-color: #93b4f5;
+}
+
+[data-theme="light"] .clouddrop-bridge-state[data-state="reconnecting"] {
+  color: #7c4a03;
+  background: #fef5e3;
+  border-color: #d9a74a;
+}
+
+[data-theme="light"] .clouddrop-bridge-state[data-state="unauthorized"],
+[data-theme="light"] .clouddrop-bridge-state[data-state="error"],
+[data-theme="light"] .clouddrop-bridge-feedback[data-tone="error"],
+[data-theme="light"] .clouddrop-bridge-error {
+  color: #991b1b;
+  background: #fdecec;
+  border-color: #df9a9a;
+}
+
+[data-theme="light"] .clouddrop-bridge-token-state[data-saved="true"] {
+  color: #14532d;
+  border-color: #86c7a0;
 }
 
 @keyframes megaProxyPanelReveal {

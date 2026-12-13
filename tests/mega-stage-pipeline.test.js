@@ -14,6 +14,8 @@ const {
   DEFAULT_MAX_ACTIVE_MEGA_DOWNLOADS
 } = require('../lib/mega-stage-coordinator');
 const ConfigStore = require('../lib/config-store');
+const UploadManager = require('../lib/upload-manager');
+const Stats = require('../lib/stats');
 
 function createDeferred() {
   let resolve;
@@ -599,4 +601,416 @@ test('ConfigStore sets new mega defaults, clamps maxActiveMegaDownloads 1..4, an
   } finally {
     fs.promises.readFile = origReadFile;
   }
+});
+
+test('Staggered 4-hoster failure latch runs strictly 1 MEGA download and clears only on allowRetry', async (t) => {
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-stage-latch-'));
+  t.after(async () => {
+    await fsp.rm(tempRoot, { recursive: true, force: true });
+  });
+
+  const coordinator = new MegaStageCoordinator({
+    tempRoot,
+    batchId: 'batch-latch',
+    fileRetryDelayMs: 5
+  });
+
+  const key = 'mega://file/S01E08';
+  const meta = { nodeId: 'S01E08', fileName: 'Chicago.Justice.S01E08.mkv', fileSize: 512 };
+  coordinator.registerFilePlan(key, meta, ['voe.sx', 'byse.sx', 'vidmoly.me', 'doodstream.com']);
+
+  let downloadCalls = 0;
+  let shouldFail = true;
+  const downloadFn = async (destPath) => {
+    downloadCalls += 1;
+    if (shouldFail) {
+      throw new Error('Upstream permanent failure');
+    }
+    await fsp.writeFile(destPath, Buffer.alloc(512, 0x55));
+    return { filePath: destPath, fileSize: 512, fileName: meta.fileName };
+  };
+
+  await assert.rejects(
+    Promise.all([
+      coordinator.acquireStagedFile(key, downloadFn, { hoster: 'byse.sx', leaseId: 'l-byse' }),
+      coordinator.acquireStagedFile(key, downloadFn, { hoster: 'doodstream.com', leaseId: 'l-dood' })
+    ]),
+    /Upstream permanent failure/
+  );
+  assert.equal(downloadCalls, 1);
+
+  await assert.rejects(
+    coordinator.acquireStagedFile(key, downloadFn, { hoster: 'voe.sx', leaseId: 'l-voe' }),
+    /Upstream permanent failure/
+  );
+  await assert.rejects(
+    coordinator.acquireStagedFile(key, downloadFn, { hoster: 'vidmoly.me', leaseId: 'l-vm' }),
+    /Upstream permanent failure/
+  );
+  assert.equal(downloadCalls, 1);
+
+  coordinator.registerFilePlan(key, meta, ['voe.sx'], { allowRetry: false });
+  await assert.rejects(
+    coordinator.acquireStagedFile(key, downloadFn, { hoster: 'voe.sx', leaseId: 'l-voe-2' }),
+    /Upstream permanent failure/
+  );
+  assert.equal(downloadCalls, 1);
+
+  shouldFail = false;
+  coordinator.registerFilePlan(key, meta, ['voe.sx', 'byse.sx', 'vidmoly.me', 'doodstream.com'], { allowRetry: true });
+  const results = await Promise.all([
+    coordinator.acquireStagedFile(key, downloadFn, { hoster: 'voe.sx', leaseId: 'r-voe' }),
+    coordinator.acquireStagedFile(key, downloadFn, { hoster: 'byse.sx', leaseId: 'r-byse' }),
+    coordinator.acquireStagedFile(key, downloadFn, { hoster: 'vidmoly.me', leaseId: 'r-vm' }),
+    coordinator.acquireStagedFile(key, downloadFn, { hoster: 'doodstream.com', leaseId: 'r-dood' })
+  ]);
+  assert.equal(downloadCalls, 2);
+  assert.equal(results.length, 4);
+  assert.equal(fs.existsSync(results[0].filePath), true);
+
+  await coordinator.cleanupBatch();
+});
+
+test('Active-lease protection prevents premature deletion and serialized missing-on-disk recovery preserves hosters', async (t) => {
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-stage-lease-'));
+  t.after(async () => {
+    await fsp.rm(tempRoot, { recursive: true, force: true });
+  });
+
+  const coordinator = new MegaStageCoordinator({ tempRoot, batchId: 'batch-lease' });
+  const key = 'mega://file/LEASE1';
+  const meta = { nodeId: 'LEASE1', fileName: 'lease.mkv', fileSize: 256 };
+
+  coordinator.registerFilePlan(key, meta, ['byse.sx']);
+  const staged = await coordinator.acquireStagedFile(key, async (destPath) => {
+    await fsp.writeFile(destPath, Buffer.alloc(256, 0x22));
+    return { filePath: destPath, fileSize: 256, fileName: meta.fileName };
+  }, { hoster: 'byse.sx', leaseId: 'lease-active-1' });
+
+  const relHoster = await coordinator.releaseHoster(key, 'byse.sx');
+  assert.equal(relHoster.deleted, false);
+  assert.equal(fs.existsSync(staged.filePath), true);
+
+  const relLease = await coordinator.releaseLease(key, 'lease-active-1');
+  assert.equal(relLease.deleted, true);
+  assert.equal(fs.existsSync(staged.filePath), false);
+
+  const key2 = 'mega://file/RECOVER1';
+  const meta2 = { nodeId: 'RECOVER1', fileName: 'recover.mkv', fileSize: 128 };
+  coordinator.registerFilePlan(key2, meta2, ['voe.sx', 'byse.sx']);
+  let dlCount = 0;
+  const dlFn = async (destPath) => {
+    dlCount += 1;
+    await new Promise(r => setTimeout(r, 15));
+    await fsp.writeFile(destPath, Buffer.alloc(128, dlCount));
+    return { filePath: destPath, fileSize: 128, fileName: meta2.fileName };
+  };
+  const first = await coordinator.acquireStagedFile(key2, dlFn, { hoster: 'voe.sx', leaseId: 'l1' });
+  assert.equal(dlCount, 1);
+  await fsp.unlink(first.filePath);
+
+  const [rec1, rec2] = await Promise.all([
+    coordinator.acquireStagedFile(key2, dlFn, { hoster: 'voe.sx', leaseId: 'l2' }),
+    coordinator.acquireStagedFile(key2, dlFn, { hoster: 'byse.sx', leaseId: 'l3' })
+  ]);
+  assert.equal(dlCount, 2);
+  assert.equal(rec1.filePath, rec2.filePath);
+  assert.equal(fs.existsSync(rec1.filePath), true);
+  const entryAfter = coordinator._plans.get(key2);
+  assert.equal(entryAfter._hadRegisteredHosters, true);
+  assert.equal(entryAfter.remainingHosters.size, 2);
+
+  await coordinator.cleanupBatch();
+});
+
+test('MegaStageCoordinator emits phase transitions, replays progress to late callers, and reports unique-file getStats', async (t) => {
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-stage-phases-'));
+  t.after(async () => {
+    await fsp.rm(tempRoot, { recursive: true, force: true });
+  });
+
+  const entryUpdates = [];
+  const coordinator = new MegaStageCoordinator({
+    tempRoot,
+    batchId: 'batch-phases',
+    maxActiveMegaDownloads: 1,
+    fileRetryDelayMs: 5,
+    onEntryUpdate: (key, snap) => entryUpdates.push({ key, ...snap })
+  });
+
+  const key1 = 'mega://file/P1';
+  const key2 = 'mega://file/P2';
+  const meta1 = { nodeId: 'P1', fileName: 'p1.mkv', fileSize: 1024 };
+  const meta2 = { nodeId: 'P2', fileName: 'p2.mkv', fileSize: 1024 };
+
+  coordinator.registerFilePlan(key1, meta1, ['voe.sx', 'byse.sx', 'vidmoly.me', 'doodstream.com']);
+  coordinator.registerFilePlan(key2, meta2, ['voe.sx', 'byse.sx']);
+
+  const gate = createDeferred();
+  const dl1Started = createDeferred();
+  const p1Promise = coordinator.acquireStagedFile(key1, async (destPath, ctx) => {
+    ctx.onProgress({
+      stage: 'hybrid',
+      mode: 'hybrid',
+      downloadedBytes: 512,
+      totalBytes: 1024,
+      percent: 50,
+      speedBytesPerSec: 80000000,
+      directSlots: 4,
+      proxySlots: 12,
+      activeProxies: 120,
+      poolHealthy: 120
+    });
+    dl1Started.resolve();
+    await gate.promise;
+    await fsp.writeFile(destPath, Buffer.alloc(1024, 0x11));
+    return { filePath: destPath, fileSize: 1024, fileName: meta1.fileName };
+  });
+
+  await dl1Started.promise;
+
+  const lateEvents = [];
+  const latePromise = coordinator.acquireStagedFile(key1, null, {
+    onProgress: (ev) => lateEvents.push(ev)
+  });
+
+  assert.ok(lateEvents.length >= 1);
+  assert.equal(lateEvents[0].megaPhase, 'downloading');
+  assert.equal(lateEvents[0].percent, 50);
+
+  const midStats = coordinator.getStats();
+  assert.equal(midStats.activeDownloads, 1);
+  assert.equal(midStats.stagedReady, 0);
+  assert.equal(midStats.queuedFiles, 1);
+  assert.equal(midStats.combinedDownloadSpeedBps, 80000000);
+
+  gate.resolve();
+  await Promise.all([p1Promise, latePromise]);
+
+  const afterStats = coordinator.getStats();
+  assert.equal(afterStats.activeDownloads, 0);
+  assert.equal(afterStats.stagedReady, 1);
+  assert.equal(afterStats.combinedDownloadSpeedBps, 0);
+
+  const p1Phases = entryUpdates.filter(e => e.key === key1).map(e => e.megaPhase);
+  assert.ok(p1Phases.includes('queued'));
+  assert.ok(p1Phases.includes('starting'));
+  assert.ok(p1Phases.includes('downloading'));
+  assert.ok(p1Phases.includes('staged-ready'));
+
+  const parserKey = 'mega://file/PARSER1';
+  coordinator.registerFilePlan(parserKey, { nodeId: 'PARSER1', fileName: 'parse.mkv', fileSize: 64 }, ['voe.sx']);
+  let parserAttempts = 0;
+  await coordinator.acquireStagedFile(parserKey, async (destPath) => {
+    parserAttempts += 1;
+    if (parserAttempts === 1) {
+      const err = new Error('Response does not match the HTTP/1.1 protocol (Missing expected CR after header value)');
+      err.name = 'HTTPParserError';
+      err[Symbol.for('undici.error.UND_ERR_HTTP_PARSER')] = true;
+      throw err;
+    }
+    await fsp.writeFile(destPath, Buffer.alloc(64, 0x44));
+    return { filePath: destPath, fileSize: 64, fileName: 'parse.mkv' };
+  });
+  assert.equal(parserAttempts, 2);
+
+  await coordinator.cleanupBatch();
+});
+
+test('UploadManager dedups mid-batch retries, preserves duplicate hoster refcounts, recovers ENOENT, emits leader-only speed and megaStage stats, and skips paused-account prefetch', async (t) => {
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-um-pipeline-'));
+  t.after(async () => {
+    await fsp.rm(tempRoot, { recursive: true, force: true });
+  });
+
+  let failFirstMega = true;
+  const downloadsByNode = new Map();
+  const s01e08Failed = createDeferred();
+  const releaseOtherJob = createDeferred();
+
+  const downloadMegaFileToPath = async (meta, destPath, opts = {}) => {
+    downloadsByNode.set(meta.nodeId, (downloadsByNode.get(meta.nodeId) || 0) + 1);
+    if (opts.onProgress) {
+      opts.onProgress({
+        stage: 'hybrid',
+        mode: 'hybrid',
+        downloadedBytes: 512,
+        totalBytes: 1024,
+        percent: 50,
+        speedBytesPerSec: 64000000,
+        directSlots: 4,
+        proxySlots: 8,
+        activeProxies: 50,
+        poolHealthy: 50
+      });
+    }
+    if (meta.nodeId === 'E08' && failFirstMega) {
+      throw new Error('Synthetic E08 failure');
+    }
+    await fsp.writeFile(destPath, Buffer.alloc(1024, 0x61));
+    return { filePath: destPath, fileSize: 1024, mode: 'hybrid', stage: 'hybrid' };
+  };
+
+  const manager = new UploadManager(
+    {
+      'voe.sx': { parallelCount: 1, retries: 0 },
+      'byse.sx': { parallelCount: 1, retries: 0 },
+      'vidmoly.me': { parallelCount: 1, retries: 0 },
+      'doodstream.com': { parallelCount: 1, retries: 0 }
+    },
+    {
+      mega: {
+        tempDir: tempRoot,
+        downloadMode: 'hybrid',
+        maxActiveMegaDownloads: 2,
+        preferVoeNative: false,
+        byseViaVoeChain: false
+      }
+    },
+    {
+      'doodstream.com': [{ id: 'dood-dead', apiKey: 'dead' }]
+    },
+    { downloadMegaFileToPath }
+  );
+
+  const progressEvents = [];
+  const statsEvents = [];
+  manager.on('progress', (ev) => progressEvents.push(ev));
+  manager.on('stats', (st) => statsEvents.push(st));
+
+  let enoentTriggered = false;
+  let failedE08Count = 0;
+  manager._executeUpload = async (task) => {
+    if (task.jobId === 'hold-batch') {
+      await releaseOtherJob.promise;
+    }
+    if (task.jobId === 'dup-1' && !enoentTriggered) {
+      enoentTriggered = true;
+      await fsp.unlink(task.file).catch(() => {});
+      const err = new Error('ENOENT: staged file vanished');
+      err.code = 'ENOENT';
+      throw err;
+    }
+    if (!fs.existsSync(task.file)) {
+      const err = new Error('ENOENT: missing staged file');
+      err.code = 'ENOENT';
+      throw err;
+    }
+    return {
+      download_url: `https://${task.hoster}/d/${task.jobId}`,
+      embed_url: `https://${task.hoster}/e/${task.jobId}`,
+      file_code: task.jobId
+    };
+  };
+
+  manager.on('progress', (ev) => {
+    if (ev.status === 'error' && String(ev.jobId || '').startsWith('e08-')) {
+      failedE08Count += 1;
+      if (failedE08Count === 4) {
+        s01e08Failed.resolve();
+      }
+    }
+  });
+
+  const makeMegaTask = (jobId, nodeId, hoster, accountId = 'acc-ok') => ({
+    jobId,
+    hoster,
+    accountId,
+    sourceType: 'mega',
+    file: `mega://file/${nodeId}`,
+    displayName: `${nodeId}.mkv`,
+    megaMeta: {
+      canonicalFileKey: `mega://file/${nodeId}`,
+      nodeId,
+      fileName: `${nodeId}.mkv`,
+      fileSize: 1024,
+      sourceKind: 'file'
+    }
+  });
+
+  let batchSummary = null;
+  manager.once('batch-done', (s) => {
+    batchSummary = s;
+  });
+
+  const initialTasks = [
+    makeMegaTask('hold-batch', 'HOLD', 'voe.sx'),
+    makeMegaTask('dup-1', 'DUP', 'byse.sx'),
+    makeMegaTask('dup-2', 'DUP', 'byse.sx'),
+    makeMegaTask('e08-voe', 'E08', 'voe.sx'),
+    makeMegaTask('e08-byse', 'E08', 'byse.sx'),
+    makeMegaTask('e08-vm', 'E08', 'vidmoly.me'),
+    makeMegaTask('e08-dood', 'E08', 'doodstream.com')
+  ];
+
+  const batchPromise = manager.startBatch(initialTasks);
+  await s01e08Failed.promise;
+
+  assert.equal(downloadsByNode.get('E08'), 1);
+  failFirstMega = false;
+  const addRes = manager.addJobs([
+    makeMegaTask('e08-voe', 'E08', 'voe.sx'),
+    makeMegaTask('e08-byse', 'E08', 'byse.sx'),
+    makeMegaTask('e08-vm', 'E08', 'vidmoly.me'),
+    makeMegaTask('e08-dood', 'E08', 'doodstream.com')
+  ]);
+  assert.equal(addRes.added, 4);
+
+  manager._emitStats();
+  releaseOtherJob.resolve();
+  await batchPromise;
+
+  assert.equal(downloadsByNode.get('E08'), 2);
+  assert.equal(downloadsByNode.get('DUP'), 2);
+  assert.equal(downloadsByNode.get('HOLD'), 1);
+  assert.ok(batchSummary);
+  assert.equal(batchSummary.total, 7);
+  assert.equal(batchSummary.succeeded, 7);
+  assert.equal(batchSummary.failed, 0);
+
+  const e08DlEvents = progressEvents.filter(e => String(e.jobId || '').startsWith('e08-') && e.megaPhase === 'downloading');
+  assert.ok(e08DlEvents.length > 0);
+  const leaderEvents = e08DlEvents.filter(e => e.megaStageLeader === true);
+  const followerEvents = e08DlEvents.filter(e => e.megaStageLeader === false);
+  assert.ok(leaderEvents.some(e => e.speedKbs > 0));
+  assert.ok(followerEvents.every(e => e.speedKbs === 0));
+
+  const readyEvents = progressEvents.filter(e => e.megaPhase === 'staged-ready');
+  assert.ok(readyEvents.length > 0);
+  for (const ev of readyEvents) {
+    assert.equal(ev.status, 'queued');
+    assert.equal(ev.speedKbs, 0);
+    assert.equal(ev.megaSpeedBps, 0);
+  }
+
+  const statsWithMega = statsEvents.find(s => s && s.megaStage && typeof s.megaStage === 'object');
+  assert.ok(statsWithMega);
+  assert.equal(typeof statsWithMega.megaStage.activeDownloads, 'number');
+  assert.equal(typeof statsWithMega.megaStage.stagedReady, 'number');
+  assert.equal(typeof statsWithMega.megaStage.queuedFiles, 'number');
+  assert.equal(typeof statsWithMega.megaStage.combinedDownloadSpeedBps, 'number');
+
+  const pausedManager = new UploadManager(
+    { 'doodstream.com': { parallelCount: 1, retries: 0 } },
+    { mega: { tempDir: tempRoot, downloadMode: 'direct-only' } },
+    { 'doodstream.com': [{ id: 'only-acc', apiKey: 'k1' }] },
+    {
+      downloadMegaFileToPath: async () => {
+        throw new Error('Should not prefetch when all accounts are failed');
+      }
+    }
+  );
+  pausedManager._failedAccounts.set('doodstream.com:only-acc', true);
+  let pausedSummary = null;
+  pausedManager.once('batch-done', (s) => { pausedSummary = s; });
+  await pausedManager.startBatch([makeMegaTask('paused-1', 'PAUSED1', 'doodstream.com', 'only-acc')]);
+  assert.equal(pausedSummary.failed, 1);
+
+  assert.equal(Stats.classifyErrorCategory('MEGA_EOVERQUOTA (-17)'), 'network');
+  assert.equal(Stats.isRetryableCategory(Stats.classifyErrorCategory('MEGA_EOVERQUOTA (-17)')), true);
+  assert.equal(Stats.classifyErrorCategory('Mega bandwidth limit exceeded (HTTP 509)'), 'network');
+  assert.equal(Stats.isRetryableCategory(Stats.classifyErrorCategory('Mega bandwidth limit exceeded (HTTP 509)')), true);
+  assert.equal(Stats.classifyErrorCategory('Response does not match the HTTP/1.1 protocol'), 'network');
+  assert.equal(Stats.classifyErrorCategory('UND_ERR_RES_CONTENT_LENGTH_MISMATCH'), 'network');
+  assert.equal(Stats.classifyErrorCategory('Maximum storage space of the account used up'), 'account-error');
 });

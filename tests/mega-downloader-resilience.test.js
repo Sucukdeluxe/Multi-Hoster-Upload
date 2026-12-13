@@ -4,11 +4,19 @@ const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const fsp = require('node:fs/promises');
 const http = require('node:http');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const { request: undiciRequest } = require('undici');
 
 const { MegaSmartProxyManager } = require('../lib/mega-smart-proxy');
+const {
+  isHttpParserError,
+  isContentLengthMismatchError,
+  isLenientHttpHost,
+  clearLenientHttpHosts,
+} = require('../lib/http-error-utils');
 
 const {
   DEFAULT_PROXY_CHUNK_SIZE_BYTES,
@@ -1415,6 +1423,438 @@ test('real MegaSmartProxyManager recovers cleanly from mid-chunk TCP crash and m
       await manager.close();
     }
     await Promise.all(servers.map((s) => s.destroyAll()));
+    await fsp.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+function createRawTcpServer(onSocket) {
+  const sockets = new Set();
+  const server = net.createServer((sock) => {
+    sockets.add(sock);
+    sock.once('close', () => sockets.delete(sock));
+    onSocket(sock);
+  });
+  return {
+    server,
+    listen: () =>
+      new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+          server.off('error', reject);
+          resolve(server.address().port);
+        });
+      }),
+    close: () =>
+      new Promise((resolve) => {
+        for (const sock of sockets) {
+          sock.destroy();
+        }
+        sockets.clear();
+        server.close(() => resolve());
+      }),
+  };
+}
+
+function createDualModeProxyServer() {
+  const sockets = new Set();
+  const server = http.createServer((req, res) => {
+    const target = new URL(req.url);
+    const upstream = net.connect(Number(target.port || 80), target.hostname);
+    sockets.add(upstream);
+    upstream.once('close', () => sockets.delete(upstream));
+    const reqPath = `${target.pathname || '/'}${target.search || ''}`;
+    upstream.once('connect', () => {
+      upstream.write(`GET ${reqPath} HTTP/1.1\r\nHost: ${target.host}\r\nConnection: close\r\n\r\n`);
+    });
+    const clientSock = req.socket;
+    upstream.pipe(clientSock);
+    upstream.on('error', () => {
+      if (!clientSock.destroyed) clientSock.destroy();
+    });
+    clientSock.on('error', () => {
+      if (!upstream.destroyed) upstream.destroy();
+    });
+  });
+
+  server.on('connection', (sock) => {
+    sockets.add(sock);
+    sock.once('close', () => sockets.delete(sock));
+  });
+
+  server.on('connect', (req, clientSock, head) => {
+    const [host, rawPort] = String(req.url || '').split(':');
+    const port = Number(rawPort || 80);
+    const upstream = net.connect(port, host, () => {
+      clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head && head.length > 0) {
+        upstream.write(head);
+      }
+      upstream.pipe(clientSock);
+      clientSock.pipe(upstream);
+    });
+    sockets.add(upstream);
+    upstream.once('close', () => sockets.delete(upstream));
+    upstream.on('error', () => {
+      if (!clientSock.destroyed) clientSock.destroy();
+    });
+    clientSock.on('error', () => {
+      if (!upstream.destroyed) upstream.destroy();
+    });
+  });
+
+  return {
+    server,
+    listen: () =>
+      new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+          server.off('error', reject);
+          resolve(server.address().port);
+        });
+      }),
+    close: () =>
+      new Promise((resolve) => {
+        for (const sock of sockets) {
+          sock.destroy();
+        }
+        sockets.clear();
+        server.close(() => resolve());
+      }),
+  };
+}
+
+test('raw TCP bare-LF origin fails strict undici and recovers via lenient direct, HTTP forward proxy, and CONNECT proxy', async () => {
+  clearLenientHttpHosts();
+  const fixture = createEncryptedFixture(128 * 1024, 131);
+  const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mega-bare-lf-'));
+
+  const originServer = createRawTcpServer((sock) => {
+    let raw = '';
+    sock.on('data', (buf) => {
+      raw += buf.toString('latin1');
+      if (!raw.includes('\r\n\r\n')) return;
+      const firstLine = raw.split('\r\n')[0] || '';
+      const reqPath = firstLine.split(' ')[1] || '/';
+      if (reqPath.startsWith('/no-cl-404')) {
+        const header =
+          'HTTP/1.1 404 Not Found\r\n' +
+          'Access-Control-Allow-Origin: *\n' +
+          'Cache-Control: no-store\n' +
+          '\r\n';
+        sock.end(header);
+        return;
+      }
+      const match = /\/(\d+)-(\d+)$/.exec(reqPath);
+      if (!match) {
+        sock.end('HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n');
+        return;
+      }
+      const start = Number(match[1]);
+      const end = Number(match[2]);
+      const slice = fixture.encrypted.subarray(start, end + 1);
+      const header =
+        'HTTP/1.1 200 OK\r\n' +
+        `Content-Length: ${slice.length}\r\n` +
+        'Content-Type: application/octet-stream\r\n' +
+        'Access-Control-Allow-Origin: *\n' +
+        'Access-Control-Allow-Headers: MEGA-Chrome-AntileakAccess-Control-Max-Age: 86400\n' +
+        'Cache-Control: no-store\n' +
+        '\r\n';
+      sock.write(header);
+      sock.end(slice);
+    });
+  });
+
+  const proxyServer = createDualModeProxyServer();
+  let forwardMgr = null;
+  let connectMgr = null;
+
+  try {
+    const originPort = await originServer.listen();
+    const proxyPort = await proxyServer.listen();
+    const baseGUrl = `http://127.0.0.1:${originPort}/dl/s01e08`;
+
+    let parserErr = null;
+    try {
+      await undiciRequest(`http://127.0.0.1:${originPort}/no-cl-404`, { method: 'GET' });
+    } catch (err) {
+      parserErr = err;
+    }
+    assert.ok(parserErr);
+    assert.equal(parserErr.code, undefined);
+    assert.equal(isHttpParserError(parserErr), true);
+
+    let clErr = null;
+    try {
+      await undiciRequest(`${baseGUrl}/0-1023`, { method: 'GET' });
+    } catch (err) {
+      clErr = err;
+    }
+    assert.ok(clErr);
+    assert.equal(isContentLengthMismatchError(clErr), true);
+
+    clearLenientHttpHosts();
+    const directDest = path.join(tempDir, 'direct.bin');
+    const directRes = await downloadMegaFileToPath(fixture.meta, directDest, {
+      downloadMode: 'direct-only',
+      directConcurrency: 2,
+      directChunkSizeBytes: 32 * 1024,
+      directRetryBaseDelayMs: 1,
+      directRetryMaxDelayMs: 5,
+      requestDownloadUrlImpl: async () => ({
+        downloadUrl: baseGUrl,
+        size: fixture.plain.length,
+      }),
+    });
+    assert.equal(directRes.fileSize, fixture.plain.length);
+    assert.equal(isLenientHttpHost(baseGUrl), true);
+    assert.deepEqual(await fsp.readFile(directDest), fixture.plain);
+
+    clearLenientHttpHosts();
+    forwardMgr = new MegaSmartProxyManager({
+      customProxies: `http://127.0.0.1:${proxyPort}`,
+      usePublicProxyFallback: false,
+      connectTimeoutMs: 2000,
+      idleTimeoutMs: 3000,
+      totalTimeoutMs: 8000,
+    });
+    const forwardDest = path.join(tempDir, 'proxy-forward.bin');
+    const forwardRes = await downloadMegaFileToPath(fixture.meta, forwardDest, {
+      downloadMode: 'proxy-swarm',
+      proxyMaxParallelSlots: 2,
+      proxyChunkSizeBytes: 32 * 1024,
+      proxyManager: forwardMgr,
+      requestDownloadUrlImpl: async () => ({
+        downloadUrl: baseGUrl,
+        size: fixture.plain.length,
+      }),
+    });
+    assert.equal(forwardRes.fileSize, fixture.plain.length);
+    assert.equal(forwardMgr.getStats().blocked, 0);
+    assert.equal(isLenientHttpHost(baseGUrl), true);
+    assert.deepEqual(await fsp.readFile(forwardDest), fixture.plain);
+
+    clearLenientHttpHosts();
+    connectMgr = new MegaSmartProxyManager({
+      customProxies: `http://127.0.0.1:${proxyPort}`,
+      usePublicProxyFallback: false,
+      connectTimeoutMs: 2000,
+      idleTimeoutMs: 3000,
+      totalTimeoutMs: 8000,
+    });
+    await connectMgr.ensureLoaded();
+    for (const key of connectMgr.proxies.keys()) {
+      connectMgr._forceConnectProxies.add(key);
+    }
+    const connectDest = path.join(tempDir, 'proxy-connect.bin');
+    const connectRes = await downloadMegaFileToPath(fixture.meta, connectDest, {
+      downloadMode: 'proxy-swarm',
+      proxyMaxParallelSlots: 2,
+      proxyChunkSizeBytes: 32 * 1024,
+      proxyManager: connectMgr,
+      requestDownloadUrlImpl: async () => ({
+        downloadUrl: baseGUrl,
+        size: fixture.plain.length,
+      }),
+    });
+    assert.equal(connectRes.fileSize, fixture.plain.length);
+    assert.equal(connectMgr.getStats().blocked, 0);
+    assert.equal(isLenientHttpHost(baseGUrl), true);
+    assert.deepEqual(await fsp.readFile(connectDest), fixture.plain);
+  } finally {
+    clearLenientHttpHosts();
+    if (forwardMgr) await forwardMgr.close();
+    if (connectMgr) await connectMgr.close();
+    await proxyServer.close();
+    await originServer.close();
+    await fsp.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('premature EOF triggers UND_ERR_RES_CONTENT_LENGTH_MISMATCH and direct lane recovers cleanly', async () => {
+  clearLenientHttpHosts();
+  const fixture = createEncryptedFixture(64 * 1024, 132);
+  const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mega-eof-cl-'));
+  const destPath = path.join(tempDir, 'eof.bin');
+  const seenRanges = new Map();
+
+  const server = createRawTcpServer((sock) => {
+    let raw = '';
+    sock.on('data', (buf) => {
+      raw += buf.toString('latin1');
+      if (!raw.includes('\r\n\r\n')) return;
+      const firstLine = raw.split('\r\n')[0] || '';
+      const reqPath = firstLine.split(' ')[1] || '/';
+      const match = /\/(\d+)-(\d+)$/.exec(reqPath);
+      if (!match) {
+        sock.end('HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n');
+        return;
+      }
+      const start = Number(match[1]);
+      const end = Number(match[2]);
+      const slice = fixture.encrypted.subarray(start, end + 1);
+      const count = (seenRanges.get(reqPath) || 0) + 1;
+      seenRanges.set(reqPath, count);
+      const header =
+        'HTTP/1.1 200 OK\r\n' +
+        `Content-Length: ${slice.length}\r\n` +
+        'Connection: close\r\n\r\n';
+      if (count === 1) {
+        sock.write(header);
+        sock.end(slice.subarray(0, Math.floor(slice.length / 2)));
+        return;
+      }
+      sock.write(header);
+      sock.end(slice);
+    });
+  });
+
+  try {
+    const port = await server.listen();
+    const baseGUrl = `http://127.0.0.1:${port}/dl/eof`;
+
+    const res = await downloadMegaFileToPath(fixture.meta, destPath, {
+      downloadMode: 'direct-only',
+      directConcurrency: 1,
+      directChunkSizeBytes: 32 * 1024,
+      directRetryBaseDelayMs: 1,
+      directRetryMaxDelayMs: 5,
+      requestDownloadUrlImpl: async () => ({
+        downloadUrl: baseGUrl,
+        size: fixture.plain.length,
+      }),
+    });
+
+    assert.equal(res.fileSize, fixture.plain.length);
+    assert.deepEqual(await fsp.readFile(destPath), fixture.plain);
+  } finally {
+    clearLenientHttpHosts();
+    await server.close();
+    await fsp.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('hybrid mode preserves proxy pool on origin HTTPParserError, rotates gUrl, and exposes structured slot/pool fields', async () => {
+  clearLenientHttpHosts();
+  const fixture = createEncryptedFixture(256 * 1024, 133);
+  const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mega-hybrid-preserve-'));
+  const destPath = path.join(tempDir, 'hybrid.bin');
+
+  let gUrlCalls = 0;
+  const badUrl = 'https://gfs208n223.userstorage.mega.co.nz/dl/bad-node';
+  const goodUrl = 'https://gfs206n477.userstorage.mega.co.nz/dl/good-node';
+  const badHttpUrl = 'http://gfs208n223.userstorage.mega.co.nz/dl/bad-node';
+
+  const makeUndiciParserErr = () => {
+    const err = new Error('Response does not match the HTTP/1.1 protocol (Missing expected CR after header value)');
+    err.name = 'HTTPParserError';
+    err[Symbol.for('undici.error.UND_ERR_HTTP_PARSER')] = true;
+    return err;
+  };
+
+  const blockedProxies = new Map();
+  const softExcluded = new Map();
+  const proxies = Array.from({ length: 12 }, (_, idx) => ({
+    key: `http://10.0.0.${idx + 1}:8080`,
+    url: `http://10.0.0.${idx + 1}:8080`,
+    protocol: 'http',
+    host: `10.0.0.${idx + 1}`,
+    port: 8080,
+    tier: 'private',
+  }));
+  let cursor = 0;
+  const mockProxyManager = {
+    proxies: new Map(proxies.map((p) => [p.key, p])),
+    async ensureLoaded() {},
+    async prewarm() {},
+    async waitForHealthyProxies() {},
+    acquireProxy(excludeSet) {
+      for (let i = 0; i < proxies.length; i += 1) {
+        const p = proxies[(cursor + i) % proxies.length];
+        if (blockedProxies.has(p.key)) continue;
+        if (excludeSet && excludeSet.has(p.key)) continue;
+        cursor = (cursor + i + 1) % proxies.length;
+        return p;
+      }
+      return null;
+    },
+    releaseProxy() {},
+    markSuccess() {},
+    softExclude(key) {
+      softExcluded.set(key, (softExcluded.get(key) || 0) + 1);
+    },
+    blockProxy(key, reason) {
+      blockedProxies.set(key, reason);
+    },
+    evictPool() {},
+    getStats() {
+      const healthy = proxies.length - blockedProxies.size;
+      return {
+        total: proxies.length,
+        blocked: blockedProxies.size,
+        verifiedHealthy: healthy,
+        activeHealthy: healthy,
+        softExcluded: softExcluded.size,
+        banned509: 0,
+        privateTotal: proxies.length,
+      };
+    },
+    async fetchChunkViaProxy(chunkUrl) {
+      if (chunkUrl.startsWith(badUrl) || chunkUrl.startsWith(badHttpUrl)) {
+        throw makeUndiciParserErr();
+      }
+      const { start, end } = parseRangeFromChunkUrl(chunkUrl);
+      const body = fixture.encrypted.subarray(start, end + 1);
+      return { status: 200, headers: { 'content-length': String(body.length) }, body };
+    },
+  };
+
+  const progressEvents = [];
+  try {
+    const res = await downloadMegaFileToPath(fixture.meta, destPath, {
+      downloadMode: 'hybrid',
+      directConcurrency: 2,
+      directChunkSizeBytes: 64 * 1024,
+      proxyMaxParallelSlots: 4,
+      proxyChunkSizeBytes: 64 * 1024,
+      directRetryBaseDelayMs: 1,
+      directRetryMaxDelayMs: 5,
+      minUrlRefreshIntervalMs: 0,
+      proxyManager: mockProxyManager,
+      onProgress: (ev) => progressEvents.push(ev),
+      fetchImpl: async (chunkUrl) => {
+        if (chunkUrl.startsWith(badUrl) || chunkUrl.startsWith(badHttpUrl)) {
+          throw makeUndiciParserErr();
+        }
+        const { start, end } = parseRangeFromChunkUrl(chunkUrl);
+        const body = fixture.encrypted.subarray(start, end + 1);
+        return {
+          status: 200,
+          headers: new Headers({ 'content-length': String(body.length) }),
+          body: createAsyncBody([body]),
+        };
+      },
+      requestDownloadUrlImpl: async () => {
+        gUrlCalls += 1;
+        return {
+          downloadUrl: gUrlCalls === 1 ? badUrl : goodUrl,
+          size: fixture.plain.length,
+        };
+      },
+    });
+
+    assert.equal(res.fileSize, fixture.plain.length);
+    assert.deepEqual(await fsp.readFile(destPath), fixture.plain);
+    assert.equal(blockedProxies.size, 0);
+    assert.ok(gUrlCalls >= 2);
+    assert.ok(progressEvents.length > 0);
+    const lastEv = progressEvents[progressEvents.length - 1];
+    assert.equal(lastEv.activeProxies, 12);
+    assert.equal(lastEv.poolHealthy, 12);
+    assert.equal(typeof lastEv.activeProxySlots, 'number');
+    assert.equal(typeof lastEv.directSlots, 'number');
+  } finally {
+    clearLenientHttpHosts();
     await fsp.rm(tempDir, { recursive: true, force: true });
   }
 });
