@@ -1,7 +1,10 @@
 const { monitorEventLoopDelay, PerformanceObserver } = require('perf_hooks');
 const { app, BrowserWindow, ipcMain, dialog, clipboard, nativeTheme, Tray, Menu, nativeImage } = require('electron');
 const { relaunchWithThreadpoolSize } = require('./lib/threadpool-relaunch');
-if (relaunchWithThreadpoolSize(app)) {
+const _hasSingleInstanceLock = app.requestSingleInstanceLock();
+if (!_hasSingleInstanceLock) {
+  app.quit();
+} else if (relaunchWithThreadpoolSize(app)) {
   app.exit(0);
   process.exit(0);
 }
@@ -30,7 +33,7 @@ const { createDoodstreamOtpCoordinator, selectUploadAuth } = require('./lib/acco
 const { createAccountCooldownController, createAccountPicker, selectFallbackAccount } = require('./lib/account-rotation');
 const ClouddropUploader = require('./lib/clouddrop-upload');
 const { CloudLogSync } = require('./lib/cloud-log-sync');
-const { checkForUpdate, prepareUpdate, verifyPreparedUpdate, launchVerifiedUpdate, launchPreparedUpdate, abortUpdate, createUpdateAnnouncementState } = require('./lib/updater');
+const { checkForUpdate, prepareUpdate, verifyPreparedUpdate, launchVerifiedUpdate, launchPreparedUpdate, cleanupPreparedUpdate, sweepStaleUpdateDirs, abortUpdate, createUpdateAnnouncementState } = require('./lib/updater');
 const backupCrypto = require('./lib/backup-crypto');
 const { downloadOnlineBackup, downloadRecoveryPublicKey, normalizeOnlineBackupRetention } = require('./lib/online-backup');
 const { createOnlineBackupKeyring } = require('./lib/online-backup-keyring');
@@ -45,7 +48,8 @@ const { formatUploadLogLine, iterateUploadLogEntries, summarizeBatchPlan, format
 const { createInternalLogPathResolver, createInternalLogWriter, createUploadAuditWriter, createBufferedInternalLogFlusher, getLogOpenDirectory } = require('./lib/upload-audit');
 const { selectOrphanTmps } = require('./lib/orphan-tmp');
 const { sanitizeConfig, buildSupportBundleText, collectSecretValues, redactLogText, scrubProxyCredentials, valueScrub, collectFile, collectFileSnapshot, REDACTED } = require('./lib/support-bundle');
-const { buildWebhookRequest, isAllAborted } = require('./lib/webhook-notify');
+const webhookNotify = require('./lib/webhook-notify');
+const { buildWebhookRequest, isAllAborted } = webhookNotify;
 const stats = require('./lib/stats');
 const { UploadStatistics } = require('./lib/upload-statistics');
 const { createCollectors } = require('./lib/diagnostics-collectors');
@@ -92,8 +96,9 @@ let _lastCpuT = Date.now();
 let _gcCount = 0;
 let _gcTotalMs = 0;
 let _gcMaxMs = 0;
+let _gcObserver = null;
 try {
-  const _gcObserver = new PerformanceObserver((list) => {
+  _gcObserver = new PerformanceObserver((list) => {
     for (const entry of list.getEntries()) {
       _gcCount++;
       _gcTotalMs += entry.duration;
@@ -103,18 +108,30 @@ try {
   _gcObserver.observe({ entryTypes: ['gc'] });
 } catch {}
 
+function _resetEventLoopDelayMetrics() {
+  try { _eventLoopDelay.reset(); } catch {}
+  _gcCount = 0;
+  _gcTotalMs = 0;
+  _gcMaxMs = 0;
+  try { _lastCpu = process.cpuUsage(); } catch {}
+  _lastCpuT = Date.now();
+  _eldLastLog = Date.now();
+}
+
 const _perfOn = process.env.MHU_PERF !== '0';
 let _lastIpcChannel = '';
+let _driftInterval = null;
 if (_perfOn) {
   let _driftTick = Date.now();
-  setInterval(() => {
+  _driftInterval = setInterval(() => {
     const now = Date.now();
     const drift = now - _driftTick - 100;
     _driftTick = now;
     if (drift >= 100) {
       try { logInfo(`main-longtask blocked=${drift}ms lastIpc=${_lastIpcChannel || '-'} gc=${_gcCount} gcMax=${_gcMaxMs.toFixed(0)}ms`); } catch {}
     }
-  }, 100).unref();
+  }, 100);
+  _driftInterval.unref?.();
 
   const IPC_SLOW_MS = 50;
   const _ipcLog = (m) => { try { logInfo(m); } catch {} };
@@ -338,7 +355,7 @@ function sendCloudDropBridgeNotice(payload) {
   if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return false;
   return safeSend('clouddrop-bridge:notice', {
     jobId: String(payload?.jobId || ''),
-    sourceLabel: String(payload?.sourceLabel || '').trim(),
+    sourceLabel: redactBridgeMessage(String(payload?.sourceLabel || '').trim()),
     queuedCount: Number(payload?.queuedCount) || 0,
     duplicateCount: Number(payload?.duplicateCount) || 0,
     skippedCount: Number(payload?.skippedCount) || 0,
@@ -362,7 +379,10 @@ function startCloudDropBridgeWhenReady() {
   if (quitTeardownStarted || closeFlushRequested || !closeHandshakeReady) return;
   if (cloudDropBridgeStarted) return;
   cloudDropBridgeStarted = true;
-  void cloudDropBridge.start();
+  Promise.resolve(cloudDropBridge.start()).catch(error => {
+    cloudDropBridgeStarted = false;
+    logCloudDropBridge('error', 'start failed', error);
+  });
 }
 
 function stopCloudDropBridge() {
@@ -389,11 +409,13 @@ function getCloudDropBridgeAvailableHosters(cfg) {
 function getCloudDropBridgeSettings() {
   const mega = configStore.load().globalSettings?.mega;
   const raw = mega && typeof mega === 'object' ? mega.cloudDropBridge : null;
+  const rawBaseUrl = typeof raw?.baseUrl === 'string' ? raw.baseUrl : '';
   const normalized = normalizeCloudDropBridgeSettings(raw || {});
   const fallbackName = String(os.hostname() || '').trim().slice(0, 64) || 'MHU-Client';
   return {
     ...DEFAULT_CLOUDDROP_BRIDGE_SETTINGS,
     ...(normalized && typeof normalized === 'object' ? normalized : {}),
+    rawBaseUrl,
     clientName: (normalized && typeof normalized.clientName === 'string' && normalized.clientName.trim())
       ? normalized.clientName.trim().slice(0, 64)
       : fallbackName
@@ -576,39 +598,58 @@ function getMddProxyListPath() {
   return path.join(appDataDir, 'Multi-Debrid-Downloader', 'runtime', 'proxy-list-online-backup.txt');
 }
 
+let _mddProxyRefreshInFlight = null;
+
+function _refreshMddProxyInfoAsync() {
+  const filePath = getMddProxyListPath();
+  if (!filePath) return Promise.resolve({ detected: false, count: 0 });
+  if (_mddProxyRefreshInFlight) return _mddProxyRefreshInFlight;
+  const now = Date.now();
+  _mddProxyRefreshInFlight = (async () => {
+    let stat;
+    try {
+      stat = await fs.promises.stat(filePath);
+    } catch {
+      _cachedMddProxyInfo = { filePath, mtimeMs: 0, size: 0, checkedAt: Date.now(), detected: false, count: 0 };
+      return { detected: false, count: 0 };
+    }
+    if (!stat.isFile() || stat.size <= 0 || stat.size > MEGA_PROXY_FILE_MAX_BYTES) {
+      _cachedMddProxyInfo = { filePath, mtimeMs: stat.mtimeMs, size: stat.size, checkedAt: Date.now(), detected: false, count: 0 };
+      return { detected: false, count: 0 };
+    }
+    if (_cachedMddProxyInfo && _cachedMddProxyInfo.filePath === filePath && _cachedMddProxyInfo.mtimeMs === stat.mtimeMs && _cachedMddProxyInfo.size === stat.size) {
+      _cachedMddProxyInfo.checkedAt = now;
+      return { detected: _cachedMddProxyInfo.detected, count: _cachedMddProxyInfo.count };
+    }
+    try {
+      const rawText = await fs.promises.readFile(filePath, 'utf8');
+      const summary = summarizeProxyText(rawText);
+      const count = summary.validCount > 0 ? summary.validCount : summary.listUrlCount;
+      const detected = count > 0;
+      _cachedMddProxyInfo = { filePath, mtimeMs: stat.mtimeMs, size: stat.size, checkedAt: Date.now(), detected, count };
+      return { detected, count };
+    } catch {
+      _cachedMddProxyInfo = { filePath, mtimeMs: stat.mtimeMs, size: stat.size, checkedAt: Date.now(), detected: false, count: 0 };
+      return { detected: false, count: 0 };
+    }
+  })().finally(() => {
+    _mddProxyRefreshInFlight = null;
+  });
+  return _mddProxyRefreshInFlight;
+}
+
 function inspectMddProxyListSync() {
   const filePath = getMddProxyListPath();
   if (!filePath) return { detected: false, count: 0 };
   const now = Date.now();
-  if (_cachedMddProxyInfo && _cachedMddProxyInfo.filePath === filePath && (now - _cachedMddProxyInfo.checkedAt) < MDD_PROXY_CACHE_TTL_MS) {
+  if (_cachedMddProxyInfo && _cachedMddProxyInfo.filePath === filePath) {
+    if ((now - _cachedMddProxyInfo.checkedAt) >= MDD_PROXY_CACHE_TTL_MS) {
+      void _refreshMddProxyInfoAsync();
+    }
     return { detected: _cachedMddProxyInfo.detected, count: _cachedMddProxyInfo.count };
   }
-  let stat;
-  try {
-    stat = fs.statSync(filePath);
-  } catch {
-    _cachedMddProxyInfo = { filePath, mtimeMs: 0, size: 0, checkedAt: now, detected: false, count: 0 };
-    return { detected: false, count: 0 };
-  }
-  if (!stat.isFile() || stat.size <= 0 || stat.size > MEGA_PROXY_FILE_MAX_BYTES) {
-    _cachedMddProxyInfo = { filePath, mtimeMs: stat.mtimeMs, size: stat.size, checkedAt: now, detected: false, count: 0 };
-    return { detected: false, count: 0 };
-  }
-  if (_cachedMddProxyInfo && _cachedMddProxyInfo.filePath === filePath && _cachedMddProxyInfo.mtimeMs === stat.mtimeMs && _cachedMddProxyInfo.size === stat.size) {
-    _cachedMddProxyInfo.checkedAt = now;
-    return { detected: _cachedMddProxyInfo.detected, count: _cachedMddProxyInfo.count };
-  }
-  try {
-    const rawText = fs.readFileSync(filePath, 'utf8');
-    const summary = summarizeProxyText(rawText);
-    const count = summary.validCount > 0 ? summary.validCount : summary.listUrlCount;
-    const detected = count > 0;
-    _cachedMddProxyInfo = { filePath, mtimeMs: stat.mtimeMs, size: stat.size, checkedAt: now, detected, count };
-    return { detected, count };
-  } catch {
-    _cachedMddProxyInfo = { filePath, mtimeMs: stat.mtimeMs, size: stat.size, checkedAt: now, detected: false, count: 0 };
-    return { detected: false, count: 0 };
-  }
+  void _refreshMddProxyInfoAsync();
+  return { detected: false, count: 0 };
 }
 
 function prepareIncomingMegaBridgeSettings(incomingMega, existingMega) {
@@ -1412,7 +1453,7 @@ function requestQueuePersist(timeoutMs = 15000) {
   });
 }
 const activeUploadProducerTrackers = new Set();
-const settingsImportGate = createSettingsImportGate(() => !!(uploadManager && uploadManager.running));
+const settingsImportGate = createSettingsImportGate(() => !!(uploadManager || activeUploadProducerTrackers.size > 0));
 
 function assertConfigWriteAllowed() {
   if (mcpUpdate.blocksTransfers() && !mcpUpdateResuming) throw new Error('MCP-Update wird vorbereitet');
@@ -1425,6 +1466,7 @@ async function waitForConfigStoreWrites() {
   await configStore.drainWrites();
   await uploadStatistics.flush();
   await configStore.drainAutomationCompletionWrites();
+  await configStore.drainAutomationDismissalWrites();
 }
 
 const ONLINE_BACKUP_RENDERER_URL = pathToFileURL(path.join(__dirname, 'renderer', 'index.html'));
@@ -1487,10 +1529,15 @@ const MCP_UPDATE_CLOSE_TIMEOUT_MS = 900000;
 let closeLaunchAttempt = null;
 
 function waitForCloseOperation(promise, timeoutMs) {
+  let timer = null;
   return Promise.race([
     Promise.resolve(promise),
-    new Promise((_, reject) => setTimeout(() => reject(new Error('Speichern vor dem Beenden hat zu lange gedauert')), timeoutMs))
-  ]);
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Speichern vor dem Beenden hat zu lange gedauert')), timeoutMs);
+    })
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
 }
 
 function trackUploadProducer(manager) {
@@ -1532,9 +1579,11 @@ function releaseCloseQuiesce(attempt) {
 
 function rejectPendingUpdate(error) {
   if (!preparedUpdate && !updateQuitPending) return false;
+  const stalePrepared = preparedUpdate;
   preparedUpdate = null;
   updateQuitPending = false;
   preparedUpdateLaunchStarted = false;
+  if (stalePrepared) void cleanupPreparedUpdate(stalePrepared);
   if (mcpUpdateHandoff) { const pending = mcpUpdateHandoff; mcpUpdateHandoff = null; pending.reject(error); }
   safeSend('app:update-progress', {
     stage: 'error',
@@ -1554,9 +1603,13 @@ function restoreClosePreparation(attempt, clearRestart = true) {
   if (clearRestart) restartAfterClosePreparation = false;
   if (closeFolderMonitorWasRunning) {
     closeFolderMonitorWasRunning = false;
-    const settings = configStore.load().globalSettings?.folderMonitor;
-    if (settings?.enabled && settings.folderPath) {
-      void startFolderMonitor(settings).catch(error => debugLog(`folder-monitor close recovery failed: ${error.message}`));
+    try {
+      const settings = configStore.load().globalSettings?.folderMonitor;
+      if (settings?.enabled && settings.folderPath) {
+        void startFolderMonitor(settings).catch(error => debugLog(`folder-monitor close recovery failed: ${error.message}`));
+      }
+    } catch (error) {
+      debugLog(`folder-monitor close recovery config load failed: ${error.message}`);
     }
   }
   if (closeCloudDropBridgeWasRunning) {
@@ -1598,7 +1651,6 @@ function requestClosePreparation() {
   return true;
 }
 
-const _hasSingleInstanceLock = app.requestSingleInstanceLock();
 const nativeStartupLog = _hasSingleInstanceLock ? createNativeStartupLog({ fs, path, directory: app.getPath('userData'), commandLine: app.commandLine }) : null;
 const startupIncidentKeys = new Set();
 if (nativeStartupLog) {
@@ -1607,15 +1659,18 @@ if (nativeStartupLog) {
   nativeLogMaintenance.unref();
   process.once('exit', () => nativeStartupLog.maintain());
 }
-if (!_hasSingleInstanceLock) {
-  app.quit();
-} else {
+if (_hasSingleInstanceLock) {
   app.on('second-instance', () => {
-    if (mainWindow) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) mainWindow.restore();
       if (!mainWindow.isVisible()) mainWindow.show();
       mainWindow.focus();
     }
+  });
+  app.on('child-process-gone', (_event, details) => {
+    startupDiagnostics.write('child-process-gone', { type: details.type, reason: details.reason, exitCode: details.exitCode });
+    _writeCrashLogAsync('CHILD PROCESS GONE', new Error(details.reason || 'unknown'), details);
+    debugLog(`CHILD PROCESS GONE: type=${details.type} reason=${details.reason} exitCode=${details.exitCode}`);
   });
 }
 
@@ -1702,27 +1757,8 @@ const doodstreamHealthCoordinator = createDoodstreamOtpCoordinator({
   createUploader: () => new DoodstreamUploader()
 });
 
-// --- Debug logging (writes to upload-debug.log next to the app) ---
-function getDebugLogPath() {
-  const baseDir = app.isPackaged
-    ? path.dirname(process.execPath)
-    : __dirname;
-  return path.join(baseDir, 'upload-debug.log');
-}
-
-// Buffered async writer: debugLog is called hundreds of times per second during
-// busy uploads (unhandledRejection traces, progress transitions, folder-monitor
-// events). Sync appendFileSync per call blocked the main event loop. We now
-// queue lines in memory and flush on a short interval / on process exit.
-const _debugLogBuffer = [];
-let _debugLogFlushTimer = null;
-let _debugLogWriting = false;
-let _debugLogWrite = Promise.resolve();
-
-// 25 MB cap for upload-debug.log + 10 MB for account-rotation.log. Each
-// keeps 2 numbered backups, so the on-disk worst case is bounded:
-// upload-debug ~75 MB, account-rotation ~30 MB. Reuses the same
-// lib/log-rotation.js helper that fileuploader.log already uses.
+const LOG_RETRY_BUFFER_MAX_BYTES = 5 * 1024 * 1024;
+const CRASH_LOG_MAX_BYTES = 10 * 1024 * 1024;
 const DEBUG_LOG_MAX_BYTES = 25 * 1024 * 1024;
 const ROT_LOG_MAX_BYTES = 10 * 1024 * 1024;
 const INTERNAL_LOG_MAX_BACKUPS = 2;
@@ -1731,6 +1767,39 @@ const _resolveInternalLogPath = createInternalLogPathResolver({
   path,
   userDataPath: app.getPath('userData')
 });
+let _resolvedDebugLogPath = null;
+
+function _capLogBufferBytes(buffer, maxBytes = LOG_RETRY_BUFFER_MAX_BYTES) {
+  let total = 0;
+  for (let i = buffer.length - 1; i >= 0; i--) {
+    total += Buffer.byteLength(String(buffer[i] || ''), 'utf8');
+    if (total > maxBytes) {
+      buffer.splice(0, i + 1);
+      return;
+    }
+  }
+}
+
+function getDebugLogPath() {
+  if (_resolvedDebugLogPath) return _resolvedDebugLogPath;
+  const preferredDir = app.isPackaged ? path.dirname(process.execPath) : __dirname;
+  const preferredPath = path.join(preferredDir, 'upload-debug.log');
+  try {
+    fs.accessSync(preferredDir, fs.constants.W_OK);
+    _resolvedDebugLogPath = preferredPath;
+    return _resolvedDebugLogPath;
+  } catch {}
+  const fallback = _resolveInternalLogPath('upload-debug.log');
+  _resolvedDebugLogPath = fallback || preferredPath;
+  return _resolvedDebugLogPath;
+}
+
+const _debugLogBuffer = [];
+let _debugLogInFlight = '';
+let _debugLogFlushTimer = null;
+let _debugLogWriting = false;
+let _debugLogWrite = Promise.resolve();
+
 const _rotLogWriter = createInternalLogWriter({
   fs,
   path,
@@ -1746,14 +1815,22 @@ const _rotLogWriter = createInternalLogWriter({
 function _flushDebugLog() {
   if (_debugLogWriting || _debugLogBuffer.length === 0) return _debugLogWrite;
   const chunk = _debugLogBuffer.splice(0).join('');
+  _debugLogInFlight = chunk;
   _debugLogWriting = true;
   _debugLogWrite = runtimePerformance.measure('log.debug.write', async () => {
     try {
       const target = getDebugLogPath();
       await maybeRotateLogFileAsync(target, DEBUG_LOG_MAX_BYTES, INTERNAL_LOG_MAX_BACKUPS);
       await fs.promises.appendFile(target, chunk, 'utf-8');
+      if (_debugLogInFlight === chunk) _debugLogInFlight = '';
     } catch {
-      _debugLogBuffer.unshift(chunk);
+      const fallback = _resolveInternalLogPath('upload-debug.log');
+      if (fallback && fallback !== _resolvedDebugLogPath) _resolvedDebugLogPath = fallback;
+      if (_debugLogInFlight === chunk) {
+        _debugLogInFlight = '';
+        _debugLogBuffer.unshift(chunk);
+        _capLogBufferBytes(_debugLogBuffer);
+      }
       if (!_debugLogFlushTimer) {
         _debugLogFlushTimer = setTimeout(() => { _debugLogFlushTimer = null; _flushDebugLog(); }, 1000);
       }
@@ -1763,6 +1840,22 @@ function _flushDebugLog() {
     if (_debugLogBuffer.length && !_debugLogFlushTimer) setImmediate(_flushDebugLog);
   });
   return _debugLogWrite;
+}
+
+function _flushDebugLogSync() {
+  const pending = (_debugLogInFlight || '') + _debugLogBuffer.join('');
+  if (!pending) return;
+  _debugLogInFlight = '';
+  _debugLogBuffer.length = 0;
+  try {
+    fs.appendFileSync(getDebugLogPath(), pending, 'utf-8');
+  } catch {
+    const fallback = _resolveInternalLogPath('upload-debug.log');
+    if (fallback) {
+      _resolvedDebugLogPath = fallback;
+      try { fs.appendFileSync(fallback, pending, 'utf-8'); } catch {}
+    }
+  }
 }
 
 function debugLog(msg) {
@@ -1923,6 +2016,51 @@ function rotLog(msg, ts) {
 
 function _sleepMs(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
+function _scrubWebhookErrorText(value) {
+  const text = String(value || '');
+  if (typeof webhookNotify.scrubWebhookToken === 'function') return webhookNotify.scrubWebhookToken(text);
+  return text.replace(/(\/api\/webhooks\/\d+\/)[\w-]+/gi, '$1[redacted]');
+}
+
+function _parseWebhookRetryAfterMs(headerValue, fallbackMs, maxMs = 60_000) {
+  if (typeof webhookNotify.parseRetryAfterMs === 'function') {
+    return webhookNotify.parseRetryAfterMs(headerValue, fallbackMs, maxMs);
+  }
+  const raw = String(headerValue || '').trim();
+  if (!raw) return fallbackMs;
+  const sec = Number(raw);
+  if (Number.isFinite(sec) && sec >= 0) {
+    return Math.min(maxMs, Math.max(fallbackMs, Math.ceil(sec * 1000)));
+  }
+  const parsedDate = Date.parse(raw);
+  if (Number.isFinite(parsedDate)) {
+    const delta = Math.max(0, parsedDate - Date.now());
+    return Math.min(maxMs, Math.max(fallbackMs, delta));
+  }
+  return fallbackMs;
+}
+
+function _validateWebhookTargetUrl(url) {
+  if (typeof webhookNotify.validateWebhookUrl === 'function') {
+    return webhookNotify.validateWebhookUrl(url);
+  }
+  const trimmed = String(url || '').trim();
+  if (!trimmed) throw new Error('Ungültige Webhook-URL');
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Ungültige Webhook-URL');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Ungültige Webhook-URL (nur http/https erlaubt)');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Webhook-URL darf keine Zugangsdaten enthalten');
+  }
+  return parsed.toString();
+}
+
 async function _postWebhookWithRetry(req, maxAttempts) {
   let lastErr = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -1931,14 +2069,12 @@ async function _postWebhookWithRetry(req, maxAttempts) {
         method: req.method,
         headers: req.headers,
         body: req.body,
+        redirect: 'manual',
         signal: AbortSignal.timeout(10_000)
       });
+      await res.body?.cancel?.().catch(() => {});
       if (res.status === 429) {
-        let waitMs = 2000 * attempt;
-        try {
-          const ra = res.headers.get('retry-after');
-          if (ra) waitMs = Math.min(60_000, Math.max(waitMs, Math.ceil(parseFloat(ra) * 1000)));
-        } catch {}
+        const waitMs = _parseWebhookRetryAfterMs(res.headers.get('retry-after'), 2000 * attempt, 60_000);
         debugLog(`webhook: 429 rate-limited, retrying in ${waitMs}ms (attempt ${attempt}/${maxAttempts})`);
         if (attempt < maxAttempts) { await _sleepMs(waitMs); continue; }
         return { ok: false, status: 429 };
@@ -1946,19 +2082,19 @@ async function _postWebhookWithRetry(req, maxAttempts) {
       if (res.status >= 200 && res.status < 300) {
         return { ok: true, status: res.status };
       }
-      if (res.status >= 400 && res.status < 500) {
-        debugLog(`webhook: client error HTTP ${res.status} — not retrying (check URL/payload)`);
+      if (res.status >= 300 && res.status < 500) {
+        debugLog(`webhook: client or redirect HTTP ${res.status} - not retrying`);
         return { ok: false, status: res.status };
       }
       debugLog(`webhook: server error HTTP ${res.status} (attempt ${attempt}/${maxAttempts})`);
       lastErr = new Error(`HTTP ${res.status}`);
     } catch (err) {
       lastErr = err;
-      debugLog(`webhook: send error: ${err && err.message ? err.message : err} (attempt ${attempt}/${maxAttempts})`);
+      debugLog(`webhook: send error: ${_scrubWebhookErrorText(err && err.message ? err.message : err)} (attempt ${attempt}/${maxAttempts})`);
     }
     if (attempt < maxAttempts) await _sleepMs(2000 * attempt);
   }
-  return { ok: false, error: lastErr && lastErr.message ? lastErr.message : String(lastErr) };
+  return { ok: false, error: _scrubWebhookErrorText(lastErr && lastErr.message ? lastErr.message : String(lastErr)) };
 }
 
 async function sendBatchWebhook(summary, durationSec, extra) {
@@ -1966,7 +2102,8 @@ async function sendBatchWebhook(summary, durationSec, extra) {
     const gs = configStore.load().globalSettings || {};
     const url = String(gs.webhookUrl || '').trim();
     if (!url || !/^https?:\/\//i.test(url)) return { ok: false, skipped: true };
-    const req = buildWebhookRequest(url, summary, {
+    const validatedUrl = _validateWebhookTargetUrl(url);
+    const req = buildWebhookRequest(validatedUrl, summary, {
       durationSec: Math.max(0, Number(durationSec) || 0),
       appVersion: app.getVersion(),
       machineName: require('os').hostname() || 'unknown-host',
@@ -1980,13 +2117,14 @@ async function sendBatchWebhook(summary, durationSec, extra) {
     else debugLog(`webhook: gave up after retries (${result.status || result.error || 'unknown'})`);
     return result;
   } catch (err) {
-    debugLog(`webhook: build failed: ${err && err.message ? err.message : err}`);
-    return { ok: false, error: err && err.message ? err.message : String(err) };
+    const safeMsg = _scrubWebhookErrorText(err && err.message ? err.message : err);
+    debugLog(`webhook: build failed: ${safeMsg}`);
+    return { ok: false, error: safeMsg };
   }
 }
 
 function safeSend(channel, data) {
-  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.webContents || mainWindow.webContents.isDestroyed()) return false;
   try {
     mainWindow.webContents.send(channel, data);
     return true;
@@ -2014,33 +2152,65 @@ function _writeCrashLog(prefix, err, extra) {
       fs.appendFileSync(target, line, 'utf-8');
     } catch {}
     try {
-      const crashDir = path.dirname(getDebugLogPath());
-      fs.appendFileSync(path.join(crashDir, 'crash.log'), line, 'utf-8');
+      const crashPath = path.join(path.dirname(getDebugLogPath()), 'crash.log');
+      maybeRotateLogFile(crashPath, CRASH_LOG_MAX_BYTES, INTERNAL_LOG_MAX_BACKUPS);
+      fs.appendFileSync(crashPath, line, 'utf-8');
     } catch {}
   } catch {}
 }
 
 const _crashLogAsyncBuffer = [];
+let _crashLogInFlight = '';
 let _crashLogAsyncFlushTimer = null;
 let _crashLogAsyncWriting = false;
 
 function _flushCrashLogAsync() {
   if (_crashLogAsyncWriting || _crashLogAsyncBuffer.length === 0) return;
   const chunk = _crashLogAsyncBuffer.splice(0).join('');
+  _crashLogInFlight = chunk;
   _crashLogAsyncWriting = true;
   const crashPath = path.join(path.dirname(getDebugLogPath()), 'crash.log');
-  fs.promises.appendFile(crashPath, chunk, 'utf-8').catch(() => {}).finally(() => {
-    _crashLogAsyncWriting = false;
-    if (_crashLogAsyncBuffer.length && !_crashLogAsyncFlushTimer) {
-      setImmediate(_flushCrashLogAsync);
-    }
-  });
+  maybeRotateLogFileAsync(crashPath, CRASH_LOG_MAX_BYTES, INTERNAL_LOG_MAX_BACKUPS)
+    .then(() => fs.promises.appendFile(crashPath, chunk, 'utf-8'))
+    .then(() => {
+      if (_crashLogInFlight === chunk) _crashLogInFlight = '';
+    })
+    .catch(() => {
+      if (_crashLogInFlight === chunk) {
+        _crashLogInFlight = '';
+        _crashLogAsyncBuffer.unshift(chunk);
+        _capLogBufferBytes(_crashLogAsyncBuffer);
+      }
+    })
+    .finally(() => {
+      _crashLogAsyncWriting = false;
+      if (_crashLogAsyncBuffer.length && !_crashLogAsyncFlushTimer) {
+        _crashLogAsyncFlushTimer = setTimeout(() => {
+          _crashLogAsyncFlushTimer = null;
+          _flushCrashLogAsync();
+        }, 1000);
+        _crashLogAsyncFlushTimer.unref?.();
+      }
+    });
+}
+
+function _flushCrashLogSync() {
+  const pending = (_crashLogInFlight || '') + _crashLogAsyncBuffer.join('');
+  if (!pending) return;
+  _crashLogInFlight = '';
+  _crashLogAsyncBuffer.length = 0;
+  try {
+    const crashPath = path.join(path.dirname(getDebugLogPath()), 'crash.log');
+    maybeRotateLogFile(crashPath, CRASH_LOG_MAX_BYTES, INTERNAL_LOG_MAX_BACKUPS);
+    fs.appendFileSync(crashPath, pending, 'utf-8');
+  } catch {}
 }
 
 function _writeCrashLogAsync(prefix, err, extra) {
   try {
     const line = _formatCrashLogLine(prefix, err, extra);
     _crashLogAsyncBuffer.push(line);
+    _capLogBufferBytes(_crashLogAsyncBuffer);
     if (!_crashLogAsyncFlushTimer) {
       _crashLogAsyncFlushTimer = setTimeout(() => {
         _crashLogAsyncFlushTimer = null;
@@ -2062,20 +2232,30 @@ process.on('uncaughtException', (err, origin) => {
 });
 
 process.on('exit', (code) => {
-  try { _writeCrashLog('PROCESS EXIT', new Error('code=' + code)); } catch {}
+  if (code !== 0) {
+    try { _writeCrashLog('PROCESS EXIT', `code=${code}`); } catch {}
+  }
 });
 
 process.on('warning', (warning) => {
   debugLog(`PROCESS WARNING: ${redactUploadManagerLogMessage(`${warning.name} ${warning.message}`)}`);
 });
 
+function _flushAllLogsAndStateSync() {
+  try { cloudLogSync.flushLocalSync?.(); } catch {}
+  try { uploadStatistics.flushSync?.(); } catch {}
+  try { systemMetrics.stop(); } catch {}
+  try { _flushCrashLogSync(); } catch {}
+  try { _flushDebugLogSync(); } catch {}
+  try { _flushUploadLogSync(); } catch {}
+  try { _rotLogFlusher.flushSync('rot-log'); } catch {}
+}
+
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) {
   try {
     process.on(sig, () => {
-      _writeCrashLog('SIGNAL ' + sig, new Error('process received ' + sig));
-      try {
-        if (_debugLogBuffer.length) fs.appendFileSync(getDebugLogPath(), _debugLogBuffer.join(''), 'utf-8');
-      } catch {}
+      _writeCrashLog('SIGNAL ' + sig, `process received ${sig}`);
+      _flushAllLogsAndStateSync();
       process.exit(0);
     });
   } catch {}
@@ -2198,6 +2378,7 @@ let _uploadLogFallbackWarned = false;
 // Buffer upload-log lines so a burst of completing jobs (e.g. 20 files finishing
 // within a second) becomes one file write instead of 20 sync writes.
 const _uploadLogBuffer = [];
+let _uploadLogInFlight = '';
 let _uploadLogFlushTimer = null;
 let _uploadLogWriting = false;
 let _uploadLogWrite = Promise.resolve();
@@ -2294,6 +2475,7 @@ async function _resolveUploadLogTargetAsync(excludedPath) {
 function _flushUploadLog() {
   if (_uploadLogWriting || _uploadLogBuffer.length === 0) return _uploadLogWrite;
   const chunk = _uploadLogBuffer.splice(0).join('');
+  _uploadLogInFlight = chunk;
   _uploadLogWriting = true;
   _uploadLogWrite = runtimePerformance.measure('log.upload.write', async () => {
     try {
@@ -2302,6 +2484,7 @@ function _flushUploadLog() {
       await fs.promises.mkdir(path.dirname(target.path), { recursive: true });
       await maybeRotateLogFileAsync(target.path, UPLOAD_LOG_MAX_BYTES, UPLOAD_LOG_MAX_BACKUPS, debugLog);
       await fs.promises.appendFile(target.path, chunk, 'utf-8');
+      if (_uploadLogInFlight === chunk) _uploadLogInFlight = '';
       _invalidateUploadLogEvidenceCache();
       if (target.isFallback && !_uploadLogFallbackWarned) {
         _uploadLogFallbackWarned = true;
@@ -2311,7 +2494,11 @@ function _flushUploadLog() {
     } catch (error) {
       debugLog('uploadLog append failed: ' + error.message);
       _invalidateUploadLogTargetCache();
-      _uploadLogBuffer.unshift(chunk);
+      if (_uploadLogInFlight === chunk) {
+        _uploadLogInFlight = '';
+        _uploadLogBuffer.unshift(chunk);
+        _capLogBufferBytes(_uploadLogBuffer);
+      }
       if (!_uploadLogFlushTimer) {
         _uploadLogFlushTimer = setTimeout(() => { _uploadLogFlushTimer = null; _flushUploadLog(); }, 1000);
       }
@@ -2321,6 +2508,17 @@ function _flushUploadLog() {
     if (_uploadLogBuffer.length && !_uploadLogFlushTimer) setImmediate(_flushUploadLog);
   });
   return _uploadLogWrite;
+}
+
+function _flushUploadLogSync() {
+  const pending = (_uploadLogInFlight || '') + _uploadLogBuffer.join('');
+  if (!pending) return;
+  _uploadLogInFlight = '';
+  _uploadLogBuffer.length = 0;
+  try {
+    const target = _resolveUploadLogTarget();
+    if (target) fs.appendFileSync(target.path, pending, 'utf-8');
+  } catch {}
 }
 
 async function flushUploadLogDurably() {
@@ -2347,28 +2545,24 @@ async function drainRuntimeLogs() {
 async function _persistFallbackLogPath(workingPath) {
   try {
     if (!settingsImportGate.canStartUpload()) return false;
-    const cfg = configStore.load();
-    const gs = cfg.globalSettings || {};
-    const mode = gs.logMode || 'single';
-    // Strip the mode-specific suffix so logFilePath stores the BARE base path.
-    // Otherwise daily would compound into "...-2026-06-03-2026-06-04.log" and
-    // session would compound a second session-stamp onto the first — which split
-    // a session's lines across two files (the first few before _persistFallback
-    // ran, the rest after, into the doubly-stamped path). gated on logMode (the
-    // legacy `sessionLog` field is no longer the source of truth).
-    let toSave = workingPath;
-    if (mode === 'daily' || mode === 'session') {
-      const dir = path.dirname(workingPath);
-      const base = path.basename(workingPath);
-      toSave = path.join(dir, stripModeStampFromFileName(base));
-    }
-    if (gs.logFilePath === toSave) return true;
-    gs.logFilePath = toSave;
-    cfg.globalSettings = gs;
-    await configStore.save({ globalSettings: gs });
+    let savedPath = null;
+    await configStore.updateGlobalSettings((gs) => {
+      const mode = gs.logMode || 'single';
+      let toSave = workingPath;
+      if (mode === 'daily' || mode === 'session') {
+        const dir = path.dirname(workingPath);
+        const base = path.basename(workingPath);
+        toSave = path.join(dir, stripModeStampFromFileName(base));
+      }
+      if (gs.logFilePath === toSave) return null;
+      savedPath = toSave;
+      return { ...gs, logFilePath: toSave };
+    });
+    if (!savedPath) return true;
+    const nextGlobal = configStore.load().globalSettings;
     _invalidateUploadLogTargetCache();
-    _invalidateLogSettings(gs);
-    safeSend('log-path-auto-updated', { logFilePath: toSave });
+    _invalidateLogSettings(nextGlobal);
+    safeSend('log-path-auto-updated', { logFilePath: savedPath });
     return true;
   } catch (err) {
     debugLog(`persist fallback logpath failed: ${err.message}`);
@@ -2393,7 +2587,8 @@ function shouldLogHosterToFile(hoster) {
 function appendUploadLog(hoster, link, fileName) {
   const line = formatUploadLogLine(new Date(), hoster, link, fileName);
   _uploadLogBuffer.push(line);
-  const cloudWrite = cloudLogSync.append(getLogFilePath(), line).catch(() => {
+  const cloudLogSourcePath = _cachedUploadLogTarget?.path || getLogFilePath();
+  const cloudWrite = cloudLogSync.append(cloudLogSourcePath, line).catch(() => {
     debugLog('cloud-log: local queue write failed');
   });
   cloudLogWrites.add(cloudWrite);
@@ -2525,6 +2720,7 @@ function hosterAccountHasCreds(name, account) {
 }
 
 function getNextFallbackAccount(config, hosterName, failedAccountId) {
+  _accountCooldowns.releaseExpired();
   const failedKeys = new Set([
     ..._accountCooldowns.activeKeys(),
     ...(uploadManager?.getFailedAccountKeys() || [])
@@ -2574,11 +2770,13 @@ function rotationCursors() {
 }
 
 function makeAccountPicker(config) {
+  _accountCooldowns.releaseExpired();
   return createAccountPicker({
     hosters: config.hosters,
     hosterSettings: config.hosterSettings,
     hasCreds: hosterAccountHasCreds,
-    indices: rotationCursors()
+    indices: rotationCursors(),
+    cooldownController: _accountCooldowns
   });
 }
 
@@ -2700,8 +2898,19 @@ function sanitizeMegaSettingsForRenderer(mega) {
 
 function sanitizeGlobalSettingsForRenderer(globalSettings) {
   if (!globalSettings || typeof globalSettings !== 'object') return {};
+  const rawCloudLog = globalSettings.cloudLogSync && typeof globalSettings.cloudLogSync === 'object'
+    ? globalSettings.cloudLogSync
+    : null;
+  const cloudLogSync = rawCloudLog
+    ? {
+        ...rawCloudLog,
+        apiKey: '',
+        hasApiKey: typeof rawCloudLog.apiKey === 'string' && rawCloudLog.apiKey.trim().length > 0
+      }
+    : undefined;
   return {
     ...globalSettings,
+    ...(cloudLogSync ? { cloudLogSync } : {}),
     mega: sanitizeMegaSettingsForRenderer(globalSettings.mega)
   };
 }
@@ -3226,9 +3435,11 @@ function createWindow() {
   });
 
   mainWindow.on('closed', () => {
+    if (mainWindow === diagnosticWindow) mainWindow = null;
     folderMonitorRendererReadyGeneration = null;
     invalidateFolderMonitorLifecycle();
     rejectPendingCloudDropBridgeEnqueues('App-Fenster wurde geschlossen');
+    try { destroyDropTargetWindow(); } catch {}
   });
 
   mainWindow.webContents.setBackgroundThrottling(false);
@@ -3296,7 +3507,7 @@ function createWindow() {
   mainWindow.webContents.on('unresponsive', () => {
     runtimePerformance.event('renderer-unresponsive');
     startupDiagnostics.write('renderer-unresponsive', { initialized: closeHandshakeReady });
-    _writeCrashLog('RENDERER UNRESPONSIVE', new Error('webContents unresponsive'));
+    _writeCrashLogAsync('RENDERER UNRESPONSIVE', new Error('webContents unresponsive'));
     debugLog('RENDERER UNRESPONSIVE');
   });
 
@@ -3308,14 +3519,8 @@ function createWindow() {
   mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
     startupDiagnostics.write('navigation-failed', { errorCode, isMainFrame });
     if (isMainFrame && errorCode !== -3) recordStartupIncident('navigation-failed');
-    _writeCrashLog('DID-FAIL-LOAD', new Error(errorDescription), { errorCode, validatedURL });
+    _writeCrashLogAsync('DID-FAIL-LOAD', new Error(errorDescription), { errorCode, validatedURL });
     debugLog(`DID-FAIL-LOAD: ${errorCode} ${errorDescription} url=${validatedURL}`);
-  });
-
-  app.on('child-process-gone', (_event, details) => {
-    startupDiagnostics.write('child-process-gone', { type: details.type, reason: details.reason, exitCode: details.exitCode });
-    _writeCrashLog('CHILD PROCESS GONE', new Error(details.reason || 'unknown'), details);
-    debugLog(`CHILD PROCESS GONE: type=${details.type} reason=${details.reason} exitCode=${details.exitCode}`);
   });
 
   let startupQuery = createStartupQuery(null, app.getVersion(), !app.isPackaged);
@@ -3345,7 +3550,11 @@ function createTray() {
     refreshTrayLanguage();
 
     tray.on('click', () => {
-      if (mainWindow) { mainWindow.show(); mainWindow.focus(); }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+      }
     });
   } catch (err) {
     tray = null;
@@ -3434,9 +3643,11 @@ async function runAutomaticUpdateCheck(forceRefresh) {
 }
 
 app.whenReady().then(async () => {
-  await mcpUpdate.load().catch(() => logError('MCP update state unavailable'));
   if (!_hasSingleInstanceLock) return;
+  await mcpUpdate.load().catch(() => logError('MCP update state unavailable'));
   await configStore.init().catch(error => logError(`config load failed: ${error?.code || error?.message || error}`));
+  void _refreshMddProxyInfoAsync();
+  void sweepStaleUpdateDirs();
   statisticsReady = configStore.loadHistory().then(history => uploadStatistics.init(history));
   await statisticsReady.catch(error => debugLog(`statistics init failed: ${error.message}`));
   statisticsTimer = setInterval(() => { void uploadStatistics.flush().catch(error => debugLog(`statistics save failed: ${error.message}`)); }, 30000);
@@ -3496,12 +3707,11 @@ app.whenReady().then(async () => {
   startRuntimePerformanceMonitor();
   systemMetrics.start();
   startupDiagnostics.write('window-load-dispatched');
-  void cloudLogSync.start();
-  void startMcpService();
+  void cloudLogSync.start().catch(error => debugLog(`cloud-log start failed: ${error?.message || error}`));
+  void startMcpService().catch(error => logError('startMcpService failed', error));
 
-  // Minimize to tray instead of taskbar
   mainWindow.on('minimize', () => {
-    mainWindow.hide();
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide();
   });
 
   try {
@@ -3515,7 +3725,6 @@ app.whenReady().then(async () => {
   }
 
 
-  // Auto-show drop target if enabled
   try {
     const dtConfig = configStore.load();
     if (dtConfig.globalSettings && dtConfig.globalSettings.showDropTarget) {
@@ -3526,12 +3735,14 @@ app.whenReady().then(async () => {
   void runAutomaticUpdateCheck(true);
   updateCheckInterval = setInterval(() => { void runAutomaticUpdateCheck(true); }, 5 * 60 * 1000);
   updateCheckInterval.unref?.();
+}).catch(error => {
+  logError('app.whenReady failed', error);
+  _writeCrashLog('APP WHENREADY FAILED', error);
 });
 
 app.on('window-all-closed', () => {
   const activeJobs = uploadManager && typeof uploadManager.getActiveJobCount === 'function' ? uploadManager.getActiveJobCount() : 0;
   debugLog(`window-all-closed: activeJobs=${activeJobs}, uploadManager=${!!uploadManager}`);
-  _writeCrashLog('WINDOW-ALL-CLOSED', new Error('all windows closed'), { activeJobs, uploadManager: !!uploadManager });
   app.quit();
 });
 
@@ -3551,55 +3762,53 @@ app.on('will-quit', () => {
   rejectPendingCloudDropBridgeEnqueues('Anwendung wird beendet');
   try { _activeMegaProxyTestController?.abort(); } catch {}
   _activeMegaProxyTestController = null;
-  systemMetrics.stop();
-  runtimePerformance.stop();
+  try { _gcObserver?.disconnect?.(); } catch {}
+  if (_driftInterval) {
+    clearInterval(_driftInterval);
+    _driftInterval = null;
+  }
+  try { void runtimeProfile.stop().catch(() => {}); } catch {}
+  try { systemMetrics.stop(); } catch {}
+  try { runtimePerformance.stop(); } catch {}
   clearInterval(statisticsTimer);
-  void uploadStatistics.flush().catch(() => {});
+  try {
+    if (typeof uploadStatistics.flushSync === 'function') uploadStatistics.flushSync();
+    else void uploadStatistics.flush().catch(() => {});
+  } catch {}
+  try { cloudLogSync.flushLocalSync?.(); } catch {}
   void mcpService?.stop();
   folderMonitorRendererReadyGeneration = null;
   if (updateCheckInterval) clearInterval(updateCheckInterval);
   updateCheckInterval = null;
-  if (preparedUpdate && updateQuitPending && closeFlushApproved && !preparedUpdateLaunchStarted) {
+  const pendingUpdateToLaunch = preparedUpdate && updateQuitPending && closeFlushApproved && !preparedUpdateLaunchStarted
+    ? preparedUpdate
+    : null;
+  preparedUpdate = null;
+  updateQuitPending = false;
+  if (uploadManager) {
+    try { uploadManager.cancel(); } catch {}
+    try { uploadManager.dispose?.(); } catch {}
+  }
+  try { _accountCooldowns.dispose?.(); } catch {}
+  try { stopFolderMonitor(); } catch {}
+  try { destroyDropTargetWindow(); } catch {}
+  try { if (tray && !tray.isDestroyed()) { tray.destroy(); tray = null; _lastTrayTooltip = null; } } catch {}
+  try { _flushCrashLogSync(); } catch {}
+  try { _flushDebugLogSync(); } catch {}
+  try { _flushUploadLogSync(); } catch {}
+  try { _rotLogFlusher.flushSync('rot-log'); } catch {}
+  if (pendingUpdateToLaunch) {
     preparedUpdateLaunchStarted = true;
     try {
-      launchPreparedUpdate(preparedUpdate);
+      launchPreparedUpdate(pendingUpdateToLaunch, {
+        installDir: path.dirname(process.execPath),
+        onError: error => logError('prepared update launch failed', error)
+      });
     } catch (error) {
       logError('prepared update launch failed', error);
     }
   }
-  preparedUpdate = null;
-  updateQuitPending = false;
   if (restartAfterClosePreparation) app.relaunch();
-  if (uploadManager) try { uploadManager.cancel(); } catch {}
-  try { stopFolderMonitor(); } catch {}
-  try { destroyDropTargetWindow(); } catch {}
-  try { if (tray && !tray.isDestroyed()) { tray.destroy(); tray = null; _lastTrayTooltip = null; } } catch {}
-  try {
-    if (_crashLogAsyncBuffer.length) {
-      const crashPath = path.join(path.dirname(getDebugLogPath()), 'crash.log');
-      fs.appendFileSync(crashPath, _crashLogAsyncBuffer.join(''), 'utf-8');
-      _crashLogAsyncBuffer.length = 0;
-    }
-  } catch {}
-  // Flush pending log buffers synchronously so no lines are lost.
-  try {
-    if (_debugLogBuffer.length) {
-      fs.appendFileSync(getDebugLogPath(), _debugLogBuffer.join(''), 'utf-8');
-      _debugLogBuffer.length = 0;
-    }
-  } catch {}
-  try {
-    if (_uploadLogBuffer.length) {
-      const target = _resolveUploadLogTarget();
-      if (target) fs.appendFileSync(target.path, _uploadLogBuffer.join(''), 'utf-8');
-      _uploadLogBuffer.length = 0;
-    }
-  } catch {}
-  try {
-    if (_rotLogBuffer.length) {
-      _rotLogFlusher.flushSync('rot-log');
-    }
-  } catch {}
 });
 
 // --- IPC Handlers ---
@@ -3665,7 +3874,18 @@ ipcMain.handle('clouddrop-bridge:test', async (event, override = {}) => {
   const src = override && typeof override === 'object' ? override : {};
   const clearToken = src.clearToken === true || src.clearCloudDropBridgeToken === true;
   const providedToken = typeof src.token === 'string' ? src.token.trim() : '';
-  const effectiveToken = clearToken ? '' : (providedToken || current.token || '');
+  const overrideBaseUrl = typeof src.baseUrl === 'string' ? src.baseUrl.trim() : '';
+  let sameOrigin = true;
+  if (overrideBaseUrl) {
+    try {
+      const parsedOverride = new URL(overrideBaseUrl);
+      const parsedCurrent = new URL(current.baseUrl || DEFAULT_CLOUDDROP_BRIDGE_SETTINGS.baseUrl);
+      sameOrigin = parsedOverride.origin === parsedCurrent.origin;
+    } catch {
+      sameOrigin = false;
+    }
+  }
+  const effectiveToken = clearToken ? '' : (providedToken || (sameOrigin ? (current.token || '') : ''));
   const effectiveOverride = {
     ...src,
     token: effectiveToken,
@@ -3697,22 +3917,41 @@ ipcMain.on('clouddrop-bridge:enqueue-reply', (event, payload) => {
 
 ipcMain.handle('save-config', async (_event, config) => {
   assertConfigWriteAllowed();
-  const prevMega = configStore.load().globalSettings?.mega
-    ? { ...configStore.load().globalSettings.mega }
-    : null;
-  if (config?.globalSettings) {
-    const existingGlobal = configStore.load().globalSettings || {};
-    config.globalSettings.cloudLogSync = existingGlobal.cloudLogSync;
-    config.globalSettings.mega = configStore._normalizeMegaSettings(
-      prepareIncomingMegaSettings(config.globalSettings.mega, existingGlobal.mega),
-      existingGlobal.mega
-    );
-  }
-  await configStore.save(config);
+  let prevMega = null;
+  await configStore.save((current) => {
+    const existingGlobal = current.globalSettings || {};
+    prevMega = existingGlobal.mega ? { ...existingGlobal.mega } : null;
+    const next = {};
+    if (config?.hosters) next.hosters = config.hosters;
+    if (config?.hosterSettings) next.hosterSettings = config.hosterSettings;
+    if (config?.globalSettings && typeof config.globalSettings === 'object') {
+      const currentFolderMonitor = existingGlobal.folderMonitor || {};
+      const incomingFolderMonitor = config.globalSettings.folderMonitor || {};
+      next.globalSettings = {
+        ...existingGlobal,
+        ...config.globalSettings,
+        speedUnits: 'decimal',
+        pendingQueue: existingGlobal.pendingQueue ?? null,
+        uploadRecovery: existingGlobal.uploadRecovery ?? null,
+        cloudLogSync: existingGlobal.cloudLogSync,
+        mega: configStore._normalizeMegaSettings(
+          prepareIncomingMegaSettings(config.globalSettings.mega, existingGlobal.mega),
+          existingGlobal.mega
+        ),
+        folderMonitor: {
+          ...currentFolderMonitor,
+          ...incomingFolderMonitor,
+          paused: currentFolderMonitor.paused === true,
+          pausedAt: currentFolderMonitor.pausedAt ?? null
+        }
+      };
+    }
+    return next;
+  });
   const nextGlobal = configStore.load().globalSettings;
   notifyUploadManagerMegaSettingsChanged(prevMega, nextGlobal);
   reconfigureCloudDropBridge();
-  if (config && config.globalSettings) _invalidateLogSettings(config.globalSettings);
+  if (config && config.globalSettings) _invalidateLogSettings(nextGlobal);
   try {
     if (config && config.globalSettings && Object.prototype.hasOwnProperty.call(config.globalSettings, 'logVerbose')) {
       setLogVerbose(!!config.globalSettings.logVerbose);
@@ -3895,18 +4134,18 @@ async function _dispatchHealthCheck(hoster, hosterConfig, otp, options = {}) {
   return { status: 'skipped', message: 'Kein Health-Check für diesen Hoster' };
 }
 
-function getUploadBrowseDirectory() {
-  const savedDirectory = configStore.load().globalSettings.lastBrowseDirectory;
+async function getUploadBrowseDirectory() {
+  const savedDirectory = configStore.getGlobalSetting('lastBrowseDirectory');
   if (savedDirectory) {
     try {
-      if (fs.statSync(savedDirectory).isDirectory()) return savedDirectory;
+      if ((await fs.promises.stat(savedDirectory)).isDirectory()) return savedDirectory;
     } catch {}
   }
   return app.getPath('downloads');
 }
 
 function getConfiguredLanguage() {
-  try { return configStore.load().globalSettings?.language === 'de' ? 'de' : 'en'; }
+  try { return configStore.getGlobalSetting('language') === 'de' ? 'de' : 'en'; }
   catch { return 'en'; }
 }
 
@@ -3918,7 +4157,7 @@ function refreshTrayLanguage() {
   if (!tray || tray.isDestroyed()) return;
   updateTrayTooltip('Multi Hoster Uploader');
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: shellText('Öffnen', 'Open'), click: () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); } } },
+    { label: shellText('Öffnen', 'Open'), click: () => { if (mainWindow && !mainWindow.isDestroyed()) { if (mainWindow.isMinimized()) mainWindow.restore(); mainWindow.show(); mainWindow.focus(); } } },
     { label: shellText('Diagnose speichern', 'Save diagnostics'), click: () => { void createSupportBundle(); } },
     { type: 'separator' },
     { label: shellText('Beenden', 'Quit'), click: () => { app.quit(); } }
@@ -3933,7 +4172,7 @@ async function rememberUploadBrowseDirectory(selectedPath, selectedDirectory = f
 
 ipcMain.handle('select-files', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
-    defaultPath: getUploadBrowseDirectory(),
+    defaultPath: await getUploadBrowseDirectory(),
     properties: ['openFile', 'multiSelections'],
     filters: [
       { name: shellText('Alle Dateien', 'All files'), extensions: ['*'] },
@@ -3945,37 +4184,44 @@ ipcMain.handle('select-files', async () => {
   return result.filePaths;
 });
 
-// Debug self-test: runs a minimal upload in the main process to verify events work
 ipcMain.handle('debug-test-upload', async () => {
   if (isAutomationPaused()) {
     return { error: 'Automatik ist pausiert' };
   }
-  const testFile = path.join(__dirname, 'test-self-check.txt');
+  const testFile = path.join(os.tmpdir(), `mhu-self-check-${process.pid}-${Date.now()}.txt`);
   try {
-    fs.writeFileSync(testFile, 'selftest ' + Date.now(), 'utf-8');
+    await fs.promises.writeFile(testFile, 'selftest ' + Date.now(), 'utf-8');
     const mgr = new UploadManager({ 'voe.sx': { retries: 0, parallelCount: 1, maxSpeedKbs: 0, restartBelowKbs: 0, timeIntervalSec: 0, maxSizeMb: 0 } });
     const events = [];
-    return new Promise((resolve) => {
+    return await new Promise((resolve) => {
+      let settled = false;
+      const finish = (payload) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        void fs.promises.unlink(testFile).catch(() => {});
+        try { mgr.dispose?.(); } catch {}
+        resolve(payload);
+      };
+      const timer = setTimeout(() => {
+        try { mgr.cancel(); } catch {}
+        finish({ ok: false, events, timeout: true });
+      }, 20000);
       mgr.on('progress', (data) => { events.push({ s: data.status, e: data.error || null }); });
       mgr.on('batch-done', (summary) => {
-        try { fs.unlinkSync(testFile); } catch {}
-        resolve({ ok: true, events, summary: { ok: summary.succeeded, fail: summary.failed } });
+        finish({ ok: true, events, summary: { ok: summary.succeeded, fail: summary.failed } });
       });
       mgr.startBatch([{ file: testFile, hoster: 'voe.sx', apiKey: 'invalid-test-key' }]);
-      setTimeout(() => {
-        try { fs.unlinkSync(testFile); } catch {}
-        resolve({ ok: false, events, timeout: true });
-      }, 20000);
     });
   } catch (err) {
-    try { fs.unlinkSync(testFile); } catch {}
+    await fs.promises.unlink(testFile).catch(() => {});
     return { ok: false, error: err.message };
   }
 });
 
 ipcMain.handle('select-folder', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
-    defaultPath: getUploadBrowseDirectory(),
+    defaultPath: await getUploadBrowseDirectory(),
     properties: ['openDirectory', 'multiSelections']
   });
   if (result.canceled || !result.filePaths.length) return null;
@@ -3988,7 +4234,7 @@ ipcMain.handle('select-folder', async () => {
 
 ipcMain.handle('select-folder-with-sizes', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
-    defaultPath: getUploadBrowseDirectory(),
+    defaultPath: await getUploadBrowseDirectory(),
     properties: ['openDirectory', 'multiSelections']
   });
   if (result.canceled || !result.filePaths.length) return null;
@@ -4016,8 +4262,13 @@ ipcMain.handle('export-session-report', async (_event, format) => {
       : [{ name: shellText('CSV-Datei', 'CSV file'), extensions: ['csv'] }]
   });
   if (canceled || !filePath) return { ok: false, canceled: true };
-  fs.writeFileSync(filePath, normalizedFormat === 'json' ? JSON.stringify(report, null, 2) : buildSessionReportCsv(report), 'utf-8');
-  return { ok: true, path: filePath, format: normalizedFormat, totalRows: report.totals.total };
+  try {
+    const content = normalizedFormat === 'json' ? JSON.stringify(report, null, 2) : buildSessionReportCsv(report);
+    await fs.promises.writeFile(filePath, content, 'utf-8');
+    return { ok: true, path: filePath, format: normalizedFormat, totalRows: report.totals.total };
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : String(err) };
+  }
 });
 
 ipcMain.handle('get-file-sizes', async (_event, paths) => {
@@ -4058,6 +4309,7 @@ async function rejectPreparedUploadStart(manager, producerTracker, error, clearR
 
 function preparedUploadStartGate(manager) {
   if (mcpUpdate.blocksTransfers() && !mcpUpdateResuming) return 'MCP-Update wird vorbereitet';
+  if (!settingsImportGate.canStartUpload()) return 'Einstellungen werden gerade importiert';
   if (uploadManager !== manager) return 'Upload-Start wurde verworfen';
   if (closeFlushRequested) return 'Die Anwendung wird gerade beendet';
   if (isAutomationPaused()) return 'Automatik ist pausiert';
@@ -4092,6 +4344,7 @@ function startPreparedUploadBatch({ manager, tasks, producerTracker, recovery, i
         if (gateError) return rejectPreparedUploadStart(manager, producerTracker, gateError, true);
         _accountCooldowns.releaseExpired();
         const pausedAccounts = _accountCooldowns.activeKeys();
+        _resetEventLoopDelayMetrics();
         let batchPromise;
         try {
           batchPromise = manager.startBatch(tasks, {
@@ -4217,7 +4470,10 @@ ipcMain.handle('start-upload', async (_event, payload) => {
   }
 
   uploadManager = new UploadManager(config.hosterSettings || {}, config.globalSettings || {}, buildAccountPools(config), {
-    acquireDoodstreamSession: (task) => doodstreamHealthCoordinator.acquire({ username: task.username, password: task.password }),
+    acquireDoodstreamSession: (task) => doodstreamHealthCoordinator.acquire({
+      username: String(task.username || '').trim(),
+      password: String(task.password || '').trim()
+    }),
     checkByseStorage: async (account, fileSize, signal) => {
       const storage = await fetchByseAccountStorage(account, { signal });
       return { isFull: isByseStorageFull(storage, fileSize), storage };
@@ -4565,19 +4821,41 @@ ipcMain.handle('start-upload', async (_event, payload) => {
     await sourceCleanup.finishBatch({ historyPersisted, queuePersisted: finalizationPersisted });
     _producerTracker.finish();
 
-    const fullyAborted = isAllAborted(summary);
-    if (isAutoRetry) {
-      debugLog('webhook: skipped — auto-retry round (initial batch already notified)');
-    } else if (fullyAborted) {
-      debugLog('webhook: skipped — batch fully aborted/cancelled');
+    if (uploadManager === _thisManager) {
+      uploadManager = null;
+      globalThis._mhuUploadManagerRef = null;
+      try { _thisManager.dispose?.(); } catch {}
     } else {
-      await sendBatchWebhook(summary, _batchDurationSec, { aborted: fullyAborted });
+      debugLog('batch-done: skipping uploadManager null-out - a newer manager replaced this one mid-await');
     }
 
-    // Shutdown after finish
+    const fullyAborted = isAllAborted(summary);
+    let webhookPromise = null;
+    if (isAutoRetry) {
+      debugLog('webhook: skipped - auto-retry round (initial batch already notified)');
+    } else if (fullyAborted) {
+      debugLog('webhook: skipped - batch fully aborted/cancelled');
+    } else {
+      webhookPromise = sendBatchWebhook(summary, _batchDurationSec, { aborted: fullyAborted }).catch(err => {
+        debugLog(`webhook: background dispatch failed: ${_scrubWebhookErrorText(err && err.message ? err.message : err)}`);
+      });
+    }
+
+    if (shutdownMode !== 'nothing' && webhookPromise) {
+      let webhookCapTimer = null;
+      try {
+        await Promise.race([
+          webhookPromise,
+          new Promise(resolve => {
+            webhookCapTimer = setTimeout(resolve, 15_000);
+          })
+        ]);
+      } finally {
+        if (webhookCapTimer) clearTimeout(webhookCapTimer);
+      }
+    }
+
     handleShutdownAfterFinish();
-    if (uploadManager === _thisManager) { uploadManager = null; globalThis._mhuUploadManagerRef = null; }
-    else debugLog('batch-done: skipping uploadManager null-out — a newer manager replaced this one mid-await');
   });
 
   const startResult = await startPreparedUploadBatch({
@@ -4781,13 +5059,16 @@ ipcMain.handle('reveal-log-file', async (_event, target) => {
   const paths = getAllLogPaths();
   const file = (target && typeof target === 'string' && paths[target]) || null;
   try {
-    if (file && fs.existsSync(file)) {
-      shell.showItemInFolder(file);
-      return { ok: true, path: file };
+    if (file) {
+      const exists = await fs.promises.access(file).then(() => true, () => false);
+      if (exists) {
+        shell.showItemInFolder(file);
+        return { ok: true, path: file };
+      }
     }
     const dir = getLogOpenDirectory(file, paths.logDir, path);
     if (dir) {
-      fs.mkdirSync(dir, { recursive: true });
+      await fs.promises.mkdir(dir, { recursive: true });
       shell.openPath(dir);
       return { ok: true, path: dir };
     }
@@ -4797,12 +5078,16 @@ ipcMain.handle('reveal-log-file', async (_event, target) => {
   }
 });
 
-ipcMain.handle('test-webhook', async (_event, payload) => {
+ipcMain.handle('test-webhook', async (event, payload) => {
+  if (!isTrustedOnlineBackupIpcEvent(event)) {
+    return { ok: false, error: 'Zugriff verweigert' };
+  }
   const target = (typeof payload === 'string' ? payload : (payload && payload.url) || '').trim();
   const mention = (payload && typeof payload === 'object' && payload.mention) || '';
   if (!target || !/^https?:\/\//i.test(target)) return { ok: false, error: 'Ungültige URL (muss mit http(s):// beginnen)' };
   try {
-    const req = buildWebhookRequest(target, {
+    const validatedTarget = _validateWebhookTargetUrl(target);
+    const req = buildWebhookRequest(validatedTarget, {
       total: 3, succeeded: 2, failed: 1,
       files: [{ name: 'test.mkv', results: [
         { hoster: 'voe.sx', status: 'done' },
@@ -4817,12 +5102,16 @@ ipcMain.handle('test-webhook', async (_event, payload) => {
       timestamp: new Date().toISOString()
     });
     const res = await fetch(req.url, {
-      method: req.method, headers: req.headers, body: req.body,
+      method: req.method,
+      headers: req.headers,
+      body: req.body,
+      redirect: 'manual',
       signal: AbortSignal.timeout(10_000)
     });
+    await res.body?.cancel?.().catch(() => {});
     return { ok: res.status >= 200 && res.status < 300, status: res.status };
   } catch (err) {
-    return { ok: false, error: err && err.message ? err.message : String(err) };
+    return { ok: false, error: _scrubWebhookErrorText(err && err.message ? err.message : String(err)) };
   }
 });
 
@@ -4896,17 +5185,20 @@ async function createSupportBundle() {
 ipcMain.handle('create-support-bundle', createSupportBundle);
 
 ipcMain.handle('open-log-folder', async () => {
-  // Reveal the active log file (or its directory) in the OS file manager.
-  // Prefers the configured log path, then the rotation log, then just the
-  // parent dir.
   const { shell } = require('electron');
   const primary = getLogFilePath();
-  if (fs.existsSync(primary)) { shell.showItemInFolder(primary); return { ok: true, path: primary }; }
+  if (await fs.promises.access(primary).then(() => true, () => false)) {
+    shell.showItemInFolder(primary);
+    return { ok: true, path: primary };
+  }
   const rot = getRotLogPath();
-  if (fs.existsSync(rot)) { shell.showItemInFolder(rot); return { ok: true, path: rot }; }
+  if (rot && await fs.promises.access(rot).then(() => true, () => false)) {
+    shell.showItemInFolder(rot);
+    return { ok: true, path: rot };
+  }
   try {
     const dir = path.dirname(primary);
-    fs.mkdirSync(dir, { recursive: true });
+    await fs.promises.mkdir(dir, { recursive: true });
     shell.openPath(dir);
     return { ok: true, path: dir };
   } catch (err) {
@@ -4920,8 +5212,11 @@ ipcMain.handle('clear-history', async () => {
   return true;
 });
 
-async function syncImportedRuntime(config) {
+async function syncImportedRuntime(config, prevMega = null) {
   cloudLogSettingsCache = config.globalSettings?.cloudLogSync || {};
+  clearByseStorageCache();
+  clearVoeStorageCache();
+  _invalidateUploadLogEvidenceCache();
   try {
     await cloudLogSync.configure({
       enabled: config.globalSettings?.cloudLogSync?.enabled === true,
@@ -4937,6 +5232,8 @@ async function syncImportedRuntime(config) {
       uploadManager.updateSettings(config.hosterSettings, config.globalSettings);
       uploadManager.replaceAccountPools(buildAccountPools(config));
     }
+    notifyUploadManagerMegaSettingsChanged(prevMega, config.globalSettings);
+    refreshTrayLanguage();
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.setAlwaysOnTop(!!config.globalSettings.alwaysOnTop);
   } catch (error) {
     debugLog(`backup runtime settings failed: ${error.message}`);
@@ -4967,34 +5264,47 @@ async function syncImportedRuntime(config) {
 }
 
 async function applyImportedSettings(imported) {
+  if (mcpUpdate.blocksTransfers()) throw new Error('MCP-Update wird vorbereitet');
   settingsImportGate.begin();
   try {
     await waitForConfigStoreWrites();
+    let prevMega = null;
+    try {
+      const existingMega = configStore.load().globalSettings?.mega;
+      if (existingMega && typeof existingMega === 'object') prevMega = { ...existingMega };
+    } catch {}
     const preparationWarnings = [];
     const prepared = prepareImportedSettings(imported, { warnings: preparationWarnings });
     const ts = new Date().toISOString().replace(/[:.]/g, '-');
     const preImportPath = configStore.filePath.replace('.json', `.pre-import-${ts}.json`);
-    try { fs.copyFileSync(configStore.filePath, preImportPath); } catch {}
+    await fs.promises.copyFile(configStore.filePath, preImportPath).catch(() => {});
     await configStore.replaceSettings(prepared);
     _rotationCursors = {};
     _accountCooldowns.clear();
     _sessionAccountOverrides.clear();
     const config = configStore.load();
     _invalidateLogSettings(config.globalSettings);
-    const warnings = await syncImportedRuntime(config);
-    return { config, warnings: [...new Set([...preparationWarnings, ...warnings])] };
+    const warnings = await syncImportedRuntime(config, prevMega);
+    return {
+      config: {
+        ...config,
+        globalSettings: sanitizeGlobalSettingsForRenderer(config.globalSettings)
+      },
+      warnings: [...new Set([...preparationWarnings, ...warnings])]
+    };
   } finally {
     settingsImportGate.end();
   }
 }
 
-function readBackupFile(filePath) {
-  const stat = fs.statSync(filePath);
-  if (!stat.isFile() || stat.size > 2 * 1024 * 1024) throw new Error('Backup-Datei ist zu groß oder ungültig');
-  return fs.readFileSync(filePath);
+const LOCAL_BACKUP_MAX_BYTES = 8 * 1024 * 1024;
+
+async function readBackupFileAsync(filePath) {
+  const stat = await fs.promises.stat(filePath);
+  if (!stat.isFile() || stat.size > LOCAL_BACKUP_MAX_BYTES) throw new Error('Backup-Datei ist zu groß oder ungültig');
+  return fs.promises.readFile(filePath);
 }
 
-// --- Backup export / import ---
 ipcMain.handle('export-backup', async (_event, options = {}) => {
   const password = typeof options?.password === 'string' ? options.password : undefined;
   if (password !== undefined && (password.length < 8 || password.length > 1024)) {
@@ -5015,10 +5325,10 @@ ipcMain.handle('export-backup', async (_event, options = {}) => {
   const config = createPortableSettingsSnapshot(configStore.load());
   if (filePath.toLowerCase().endsWith('.json')) {
     if (typeof password === 'string') throw new Error('Passwortgeschützte Backups müssen als .mhu gespeichert werden');
-    fs.writeFileSync(filePath, JSON.stringify(config, null, 2), 'utf-8');
+    await fs.promises.writeFile(filePath, JSON.stringify(config, null, 2), 'utf-8');
   } else {
-    const encrypted = backupCrypto.encrypt(config, password);
-    fs.writeFileSync(filePath, encrypted);
+    const encrypted = await backupCrypto.encryptAsync(config, password);
+    await fs.promises.writeFile(filePath, encrypted);
   }
   return { ok: true, path: filePath };
 });
@@ -5026,22 +5336,27 @@ ipcMain.handle('export-backup', async (_event, options = {}) => {
 ipcMain.handle('import-backup', async (_event, legacyPassword) => {
   let buffer;
   let sourcePath = _lastImportPath;
-  if (legacyPassword && sourcePath) {
-    buffer = readBackupFile(sourcePath);
-  } else {
-    const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
-      title: shellText('Backup importieren', 'Import backup'),
-      filters: [
-        { name: 'Multi Hoster backup', extensions: ['mhu', 'json'] },
-        { name: 'Verschlüsselt (.mhu)', extensions: ['mhu'] },
-        { name: 'Klartext (.json)', extensions: ['json'] }
-      ],
-      properties: ['openFile']
-    });
-    if (canceled || !filePaths.length) return { ok: false, canceled: true };
-    sourcePath = filePaths[0];
-    buffer = readBackupFile(sourcePath);
-    _lastImportPath = sourcePath;
+  try {
+    if (legacyPassword && sourcePath) {
+      buffer = await readBackupFileAsync(sourcePath);
+    } else {
+      const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+        title: shellText('Backup importieren', 'Import backup'),
+        filters: [
+          { name: 'Multi Hoster backup', extensions: ['mhu', 'json'] },
+          { name: 'Verschlüsselt (.mhu)', extensions: ['mhu'] },
+          { name: 'Klartext (.json)', extensions: ['json'] }
+        ],
+        properties: ['openFile']
+      });
+      if (canceled || !filePaths.length) return { ok: false, canceled: true };
+      sourcePath = filePaths[0];
+      buffer = await readBackupFileAsync(sourcePath);
+      _lastImportPath = sourcePath;
+    }
+  } catch (err) {
+    _lastImportPath = null;
+    return { ok: false, error: err && err.message ? err.message : String(err) };
   }
   let imported;
   const looksLikeJson = buffer.length >= 1 && (buffer[0] === 0x7B || buffer[0] === 0x20 || buffer[0] === 0x0A || buffer[0] === 0x0D || buffer[0] === 0x09 || buffer[0] === 0xEF);
@@ -5055,13 +5370,16 @@ ipcMain.handle('import-backup', async (_event, legacyPassword) => {
     }
   } else {
     try {
-      imported = backupCrypto.decrypt(buffer, legacyPassword);
+      imported = await backupCrypto.decryptAsync(buffer, legacyPassword);
     } catch (err) {
       if (err && err.needsPassword) {
         return { ok: false, needsPassword: true, hint: 'Falls dieses Backup mit der aktuellen Version erzeugt wurde, ist die Datei vermutlich beim Transfer beschädigt worden (z. B. FTP-Text-Modus). Versuch es mit einem Klartext-JSON-Export.' };
       }
+      if (legacyPassword) {
+        return { ok: false, needsPassword: true, hint: err && err.message ? err.message : 'Falsches Passwort oder beschädigte Datei' };
+      }
       _lastImportPath = null;
-      throw err;
+      return { ok: false, error: err && err.message ? err.message : String(err) };
     }
   }
   _lastImportPath = null;
@@ -5106,17 +5424,20 @@ ipcMain.handle('online-backup:delete-managed', (event, id) => (
   })
 ));
 
-ipcMain.handle('online-backup:restore', async (event, key) => {
-  try {
-    const normalized = String(key || '').trim();
-    if (normalized.length > 128) throw new Error('Online-Sicherungsschlüssel ist ungültig');
-    const payload = await downloadOnlineBackup(normalized);
-    assertMcpRequestLive(event);
-    return { ok: true, ...await applyImportedSettings(payload.settings) };
-  } catch (error) {
-    return { ok: false, error: error.message || String(error) };
-  }
-});
+ipcMain.handle('online-backup:restore', (event, key) => (
+  invokeTrustedOnlineBackupIpc(event, async () => {
+    try {
+      if (mcpUpdate.blocksTransfers()) throw new Error('MCP-Update wird vorbereitet');
+      const normalized = String(key || '').trim();
+      if (normalized.length > 128) throw new Error('Online-Sicherungsschlüssel ist ungültig');
+      const payload = await downloadOnlineBackup(normalized);
+      assertMcpRequestLive(event);
+      return { ok: true, ...await applyImportedSettings(payload.settings) };
+    } catch (error) {
+      return { ok: false, error: error.message || String(error) };
+    }
+  })
+));
 
 let _uploadLogEvidenceCache = null;
 let _uploadLogEvidenceInFlight = null;
@@ -5269,20 +5590,31 @@ ipcMain.handle('import-upload-log', async () => {
     properties: ['openFile']
   });
   if (canceled || !filePaths.length) return { canceled: true };
-  const content = fs.readFileSync(filePaths[0], 'utf-8');
-  // Parse log format: date|hoster|link||filename|
-  const entries = [];
-  for (const line of content.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const parts = trimmed.split('|');
-    if (parts.length >= 5) {
-      const hoster = (parts[1] || '').trim();
-      const fileName = (parts[4] || '').trim();
-      if (hoster && fileName) entries.push({ hoster, fileName });
-    }
+  const filePath = filePaths[0];
+  const stat = await fs.promises.stat(filePath);
+  if (!stat.isFile() || stat.size > 50 * 1024 * 1024) {
+    throw new Error('Upload-Log-Datei ist ungültig oder größer als 50 MB');
   }
-  return { entries, path: filePaths[0] };
+  const readline = require('node:readline');
+  const stream = fs.createReadStream(filePath, { encoding: 'utf8' });
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  const entries = [];
+  try {
+    for await (const line of rl) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const parts = trimmed.split('|');
+      if (parts.length >= 5) {
+        const hoster = (parts[1] || '').trim();
+        const fileName = (parts[4] || '').trim();
+        if (hoster && fileName) entries.push({ hoster, fileName });
+      }
+    }
+  } finally {
+    rl.close();
+    stream.destroy();
+  }
+  return { entries, path: filePath };
 });
 
 ipcMain.handle('copy-to-clipboard', async (_event, text) => {
@@ -5303,18 +5635,25 @@ ipcMain.handle('app:install-update', async event => {
   if (updatePreparationPromise || preparedUpdate || updateQuitPending) {
     return { started: false, error: 'Ein Update wird bereits vorbereitet' };
   }
+  let errorProgressEmitted = false;
   updatePreparationPromise = (async () => {
     const cancel = () => abortUpdate();
     event?.mcpContext?.signal?.addEventListener('abort', cancel, { once: true });
     let prepared;
     try {
-    prepared = await prepareUpdate((progress) => {
-      safeSend('app:update-progress', progress);
-    });
+      prepared = await prepareUpdate((progress) => {
+        if (progress?.stage === 'error') errorProgressEmitted = true;
+        safeSend('app:update-progress', progress);
+      });
     } finally { event?.mcpContext?.signal?.removeEventListener('abort', cancel); }
-    assertMcpRequestLive(event);
-    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed() || !closeHandshakeReady) {
-      throw new Error('Die Anwendung ist noch nicht bereit, das Update sicher zu installieren');
+    try {
+      assertMcpRequestLive(event);
+      if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed() || !closeHandshakeReady) {
+        throw new Error('Die Anwendung ist noch nicht bereit, das Update sicher zu installieren');
+      }
+    } catch (error) {
+      await cleanupPreparedUpdate(prepared);
+      throw error;
     }
     preparedUpdate = prepared;
     updateQuitPending = true;
@@ -5327,8 +5666,10 @@ ipcMain.handle('app:install-update', async event => {
   } catch (error) {
     const canceled = error && error.message === 'Update abgebrochen';
     if (!canceled) {
-      rejectPendingUpdate(error);
-      safeSend('app:update-progress', { stage: 'error', error: error.message });
+      const rejected = rejectPendingUpdate(error);
+      if (!rejected && !errorProgressEmitted) {
+        safeSend('app:update-progress', { stage: 'error', error: error.message });
+      }
     }
     return { started: false, canceled, error: error.message };
   } finally {
@@ -5406,6 +5747,7 @@ ipcMain.handle('app:finish-close', async (event, payload = true) => {
   try {
     if (!acquireCloseQuiesce(attempt)) return false;
     await waitForCloseOperation(waitForConfigStoreWrites(), CLOSE_STORAGE_TIMEOUT_MS);
+    await waitForCloseOperation(cloudLogSync.close(), CLOSE_STORAGE_TIMEOUT_MS);
     await waitForCloseOperation(drainRuntimeLogs(), CLOSE_STORAGE_TIMEOUT_MS);
     if (!isClosePreparationActive(attempt)) return false;
     if (payload && typeof payload === 'object' && Object.prototype.hasOwnProperty.call(payload, 'pendingQueue')) {
@@ -5415,11 +5757,19 @@ ipcMain.handle('app:finish-close', async (event, payload = true) => {
     if (mcpUpdateHandoff) {
       closeLaunchAttempt = attempt;
       await mcpUpdate.markLaunching();
-      await launchVerifiedUpdate(preparedUpdate, path.dirname(process.execPath));
+      await launchVerifiedUpdate(preparedUpdate, path.dirname(process.execPath), {
+        onError: error => logError('prepared update launch failed', error)
+      });
       preparedUpdateLaunchStarted = true;
       const handoff = mcpUpdateHandoff;
       mcpUpdateHandoff = null;
       handoff?.resolve();
+    } else if (preparedUpdate && updateQuitPending && !preparedUpdateLaunchStarted) {
+      closeLaunchAttempt = attempt;
+      await launchVerifiedUpdate(preparedUpdate, path.dirname(process.execPath), {
+        onError: error => logError('prepared update launch failed', error)
+      });
+      preparedUpdateLaunchStarted = true;
     }
     closeFlushApproved = true;
     approved = true;
@@ -5465,10 +5815,11 @@ ipcMain.handle('get-mega-settings', () => {
 
 ipcMain.handle('save-mega-settings', async (_event, megaSettings) => {
   assertConfigWriteAllowed();
-  const existingMega = configStore.load().globalSettings?.mega;
-  const prevMega = existingMega ? { ...existingMega } : null;
-  const preparedMega = prepareIncomingMegaSettings(megaSettings, existingMega);
-  await configStore.saveMegaSettings(preparedMega);
+  let prevMega = null;
+  await configStore.saveMegaSettings((existingMega) => {
+    prevMega = existingMega ? { ...existingMega } : null;
+    return prepareIncomingMegaSettings(megaSettings, existingMega);
+  });
   const nextGlobal = configStore.load().globalSettings;
   notifyUploadManagerMegaSettingsChanged(prevMega, nextGlobal);
   reconfigureCloudDropBridge();
@@ -5524,13 +5875,14 @@ ipcMain.handle('import-mega-proxy-file', async (event) => {
       error: shellText('Keine gültigen Proxy-Einträge in der Datei gefunden.', 'No valid proxy entries found in the file.')
     };
   }
-  const existingMega = configStore.load().globalSettings?.mega;
-  const prevMega = existingMega ? { ...existingMega } : null;
-  const preparedMega = prepareIncomingMegaSettings({
-    customProxiesAction: 'replace',
-    customProxiesInput: summary.normalizedText
-  }, existingMega);
-  await configStore.saveMegaSettings(preparedMega);
+  let prevMega = null;
+  await configStore.saveMegaSettings((existingMega) => {
+    prevMega = existingMega ? { ...existingMega } : null;
+    return prepareIncomingMegaSettings({
+      customProxiesAction: 'replace',
+      customProxiesInput: summary.normalizedText
+    }, existingMega);
+  });
   const nextGlobal = configStore.load().globalSettings;
   notifyUploadManagerMegaSettingsChanged(prevMega, nextGlobal);
   return {
@@ -5588,8 +5940,6 @@ ipcMain.handle('import-mdd-proxy-list', async (event, opts = {}) => {
       error: shellText('Keine gültigen Proxys in der MDD-Liste gefunden.', 'No valid proxies found in the MDD list.')
     };
   }
-  const existingMega = configStore.load().globalSettings?.mega;
-  const prevMega = existingMega ? { ...existingMega } : null;
   const reqOpts = opts && typeof opts === 'object' ? opts : {};
   const incoming = {
     customProxiesAction: 'replace',
@@ -5598,8 +5948,11 @@ ipcMain.handle('import-mdd-proxy-list', async (event, opts = {}) => {
   if (typeof reqOpts.downloadMode === 'string' && MEGA_DOWNLOAD_MODES.has(reqOpts.downloadMode.trim().toLowerCase())) {
     incoming.downloadMode = reqOpts.downloadMode.trim().toLowerCase();
   }
-  const preparedMega = prepareIncomingMegaSettings(incoming, existingMega);
-  await configStore.saveMegaSettings(preparedMega);
+  let prevMega = null;
+  await configStore.saveMegaSettings((existingMega) => {
+    prevMega = existingMega ? { ...existingMega } : null;
+    return prepareIncomingMegaSettings(incoming, existingMega);
+  });
   const nextGlobal = configStore.load().globalSettings;
   notifyUploadManagerMegaSettingsChanged(prevMega, nextGlobal);
   return {
@@ -5778,6 +6131,10 @@ ipcMain.handle('mega-select-link-file', async () => {
   });
   if (canceled || !filePaths || !filePaths.length) return { canceled: true };
   const filePath = filePaths[0];
+  const stat = await fs.promises.stat(filePath);
+  if (!stat.isFile() || stat.size > 10 * 1024 * 1024) {
+    throw new Error('Link-Datei ist ungültig oder größer als 10 MB');
+  }
   const content = await fs.promises.readFile(filePath, 'utf-8');
   return { canceled: false, content, fileName: path.basename(filePath) };
 });
@@ -5896,21 +6253,39 @@ async function validateUploadLogPath(filePath) {
 
 ipcMain.handle('save-global-settings', async (_event, globalSettings) => {
   assertConfigWriteAllowed();
-  const existingGlobal = configStore.load().globalSettings || {};
-  const prevMega = existingGlobal.mega ? { ...existingGlobal.mega } : null;
-  if (String(globalSettings?.logFilePath || '').trim() !== String(existingGlobal.logFilePath || '').trim()) {
+  const initialLogPath = String(configStore.getGlobalSetting('logFilePath') || '').trim();
+  if (String(globalSettings?.logFilePath || '').trim() !== initialLogPath) {
     await validateUploadLogPath(globalSettings?.logFilePath);
   }
-  const preparedGlobal = globalSettings && typeof globalSettings === 'object'
-    ? {
-        ...globalSettings,
-        mega: prepareIncomingMegaSettings(globalSettings.mega, existingGlobal.mega)
+  let prevMega = null;
+  const incomingSnapshot = globalSettings && typeof globalSettings === 'object' ? globalSettings : {};
+  await configStore.updateGlobalSettings((currentGlobalSettings) => {
+    prevMega = currentGlobalSettings.mega ? { ...currentGlobalSettings.mega } : null;
+    const currentFolderMonitor = currentGlobalSettings.folderMonitor || {};
+    const incomingFolderMonitor = incomingSnapshot.folderMonitor || {};
+    const preparedMega = prepareIncomingMegaSettings(incomingSnapshot.mega, currentGlobalSettings.mega);
+    const nextMega = configStore._normalizeMegaSettings(preparedMega, currentGlobalSettings.mega);
+    return {
+      ...currentGlobalSettings,
+      ...incomingSnapshot,
+      speedUnits: 'decimal',
+      pendingQueue: currentGlobalSettings.pendingQueue ?? null,
+      uploadRecovery: currentGlobalSettings.uploadRecovery ?? null,
+      lastBrowseDirectory: currentGlobalSettings.lastBrowseDirectory || '',
+      cloudLogSync: currentGlobalSettings.cloudLogSync || {},
+      historyRetention: currentGlobalSettings.historyRetention || 'all',
+      mega: nextMega,
+      folderMonitor: {
+        ...currentFolderMonitor,
+        ...incomingFolderMonitor,
+        paused: currentFolderMonitor.paused === true,
+        pausedAt: currentFolderMonitor.pausedAt ?? null
       }
-    : globalSettings;
-  await configStore.saveRendererGlobalSettings(preparedGlobal);
-  globalSettings = configStore.load().globalSettings;
-  _invalidateLogSettings(globalSettings);
-  notifyUploadManagerMegaSettingsChanged(prevMega, globalSettings);
+    };
+  });
+  const nextGlobal = configStore.load().globalSettings;
+  _invalidateLogSettings(nextGlobal);
+  notifyUploadManagerMegaSettingsChanged(prevMega, nextGlobal);
   reconfigureCloudDropBridge();
   refreshTrayLanguage();
   return true;
@@ -5946,7 +6321,7 @@ const automationLifecycleQueue = [];
 let automationPauseIntent = null;
 
 function isAutomationPaused() {
-  return automationPauseIntent !== null || configStore.load().globalSettings?.folderMonitor?.paused === true;
+  return automationPauseIntent !== null || configStore.getGlobalSetting('folderMonitor')?.paused === true;
 }
 
 let automationLifecycleRunning = false;
@@ -6020,14 +6395,13 @@ function bindFolderMonitorEvents(settings) {
   folderMonitor.on('status', () => publishAutomationStatus());
   folderMonitor.on('initial-scan-complete', async () => {
     try {
-      const latest = configStore.load();
-      const current = latest.globalSettings?.folderMonitor;
-      if (!current?.includeExisting || path.resolve(current.folderPath || '') !== path.resolve(settings.folderPath || '')) return;
-      await configStore.save({
-        globalSettings: {
-          ...latest.globalSettings,
+      await configStore.updateGlobalSettings((gs) => {
+        const current = gs.folderMonitor;
+        if (!current?.includeExisting || path.resolve(current.folderPath || '') !== path.resolve(settings.folderPath || '')) return null;
+        return {
+          ...gs,
           folderMonitor: { ...current, includeExisting: false }
-        }
+        };
       });
     } catch (error) {
       debugLog(`folder-monitor initial scan state failed: ${error.message}`);
@@ -6430,7 +6804,7 @@ ipcMain.handle('set-always-on-top', async (_event, value) => {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.setAlwaysOnTop(!!value);
   }
-  await configStore.save({ globalSettings: { ...configStore.load().globalSettings, alwaysOnTop: !!value } });
+  await configStore.updateGlobalSettings((gs) => ({ ...gs, alwaysOnTop: !!value }));
   return true;
 });
 
@@ -6487,13 +6861,17 @@ ipcMain.handle('hide-drop-target', () => {
   return true;
 });
 
-ipcMain.on('drop-target:files', (_event, paths) => {
+ipcMain.on('drop-target:files', (event, paths) => {
+  if (!dropTargetWindow || dropTargetWindow.isDestroyed() || event.sender !== dropTargetWindow.webContents) return;
+  if (!Array.isArray(paths)) return;
+  const sanitized = paths.filter(p => typeof p === 'string' && p.trim().length > 0);
+  if (sanitized.length === 0) return;
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (!mainWindow.isVisible() || mainWindow.isMinimized()) {
       mainWindow.show();
       mainWindow.focus();
     }
-    safeSend('drop-target:files', paths);
+    safeSend('drop-target:files', sanitized);
   }
 });
 
@@ -6551,8 +6929,10 @@ function handleShutdownAfterFinish() {
 
 // Restore always-on-top from config on window creation
 app.on('browser-window-created', () => {
-  const config = configStore.load();
-  if (config.globalSettings && config.globalSettings.alwaysOnTop && mainWindow) {
-    mainWindow.setAlwaysOnTop(true);
-  }
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    if (configStore.getGlobalSetting('alwaysOnTop')) {
+      mainWindow.setAlwaysOnTop(true);
+    }
+  } catch {}
 });

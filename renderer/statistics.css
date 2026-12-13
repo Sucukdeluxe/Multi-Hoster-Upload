@@ -54,11 +54,16 @@
   cursor: pointer;
   font: inherit;
   font-weight: 500;
+  transition: background-color 140ms ease-out, color 140ms ease-out, border-color 140ms ease-out, transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .statistics-reset:hover:not(:disabled) {
   background: var(--bg-card-hover);
   color: var(--text);
+}
+
+.statistics-reset:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .statistics-reset-danger {
@@ -295,3 +300,10 @@
 }
 
 #history-view.statistics-mode [data-history-filter].active .view-sidebar-badge { background: var(--bg-raised); color: var(--text-muted); }
+
+@media (prefers-reduced-motion: reduce) {
+  .statistics-reset {
+    transition: none;
+    transform: none;
+  }
+}
