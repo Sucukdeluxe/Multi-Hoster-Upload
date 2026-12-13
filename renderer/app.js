@@ -2238,6 +2238,11 @@ function _parseDecimalInput(raw) {
   return Number.isFinite(num) ? num : 0;
 }
 
+function _formatSpeedMbsValue(speedKbs) {
+  const kbs = Math.max(0, Math.min(100000000, Math.round(Number(speedKbs) || 0)));
+  return kbs > 0 ? String(+(kbs / 1000).toFixed(2)) : '0';
+}
+
 function _menuSaveParallel(v) {
   const n = Math.max(0, Math.min(100, parseInt(v, 10) || 0));
   const current = config.globalSettings?.parallelUploadCount ?? 0;
@@ -2251,15 +2256,15 @@ function _menuSaveParallel(v) {
 }
 
 function _menuSaveSpeedMbs(mbs, enabled) {
-  const parsed = _parseDecimalInput(mbs);
-  const kbs = enabled ? Math.max(0, Math.round(parsed * 1000)) : 0;
+  const parsed = Math.max(0, Math.min(100000, _parseDecimalInput(mbs)));
+  const kbs = enabled ? Math.round(parsed * 1000) : 0;
   const current = config.globalSettings?.globalMaxSpeedKbs || 0;
   if (current === kbs) return;
   const gs = { ...(config.globalSettings || {}), globalMaxSpeedKbs: kbs };
   config.globalSettings = gs;
   saveGlobalSettingsTracked(gs).catch(() => {});
   const mirror = document.getElementById('globalMaxSpeedMbsInput');
-  if (mirror) mirror.value = kbs > 0 ? String(+(kbs / 1000).toFixed(2)) : '0';
+  if (mirror) mirror.value = _formatSpeedMbsValue(kbs);
 }
 
 function _initMenuSettingsControls() {
@@ -4229,9 +4234,13 @@ function showContextMenu(x, y) {
     deleteHosterSubmenu.style.display = 'none';
   }
 
+  const maxHeight = Math.max(120, window.innerHeight - 16);
   menu.style.display = 'block';
-  menu.style.maxHeight = `${Math.max(120, window.innerHeight - 16)}px`;
-  menu.style.overflowY = 'auto';
+  menu.style.maxHeight = `${maxHeight}px`;
+  menu.style.overflowY = 'visible';
+  if (menu.scrollHeight > maxHeight) {
+    menu.style.overflowY = 'auto';
+  }
   const menuX = Math.max(8, Math.min(x, window.innerWidth - menu.offsetWidth - 8));
   const menuY = Math.max(8, Math.min(y, window.innerHeight - menu.offsetHeight - 8));
   menu.style.left = menuX + 'px';
@@ -4240,16 +4249,43 @@ function showContextMenu(x, y) {
   getVisibleContextMenuItems(menu)[0]?.focus();
 
   menu.querySelectorAll('.ctx-submenu-items').forEach(sub => {
-    sub.style.visibility = 'hidden';
-    sub.style.display = 'block';
-    sub.classList.toggle('flip-left', menuX + menu.offsetWidth + sub.offsetWidth > window.innerWidth - 8);
-    const parentRect = sub.parentElement?.getBoundingClientRect();
-    const flipsUp = parentRect ? (parentRect.top + sub.offsetHeight > window.innerHeight - 8) : false;
-    sub.style.top = flipsUp ? 'auto' : '';
-    sub.style.bottom = flipsUp ? '0' : '';
-    sub.style.display = '';
-    sub.style.visibility = '';
+    positionContextSubmenu(sub);
   });
+}
+
+function positionContextSubmenu(sub) {
+  if (!sub || !sub.parentElement) return;
+  const parentRect = sub.parentElement.getBoundingClientRect();
+  if (parentRect.width === 0 && parentRect.height === 0) return;
+  const margin = 8;
+  const maxSubHeight = Math.max(80, window.innerHeight - margin * 2);
+  const prevDisplay = sub.style.display;
+  const prevVisibility = sub.style.visibility;
+  sub.style.maxHeight = `${maxSubHeight}px`;
+  sub.style.visibility = 'hidden';
+  sub.style.display = 'block';
+  sub.style.left = '0px';
+  sub.style.top = '0px';
+  sub.style.right = 'auto';
+  sub.style.bottom = 'auto';
+  const subWidth = sub.offsetWidth;
+  const subHeight = Math.min(sub.offsetHeight, maxSubHeight);
+  const preferRight = parentRect.right - 2;
+  const fitsRight = preferRight + subWidth <= window.innerWidth - margin;
+  const preferLeft = parentRect.left - subWidth + 2;
+  const fitsLeft = preferLeft >= margin;
+  const flipLeft = !fitsRight && (fitsLeft || parentRect.left > window.innerWidth - parentRect.right);
+  const rawLeft = flipLeft ? preferLeft : preferRight;
+  const clampedLeft = Math.max(margin, Math.min(rawLeft, window.innerWidth - subWidth - margin));
+  const preferTop = parentRect.top - 4;
+  const flipsUp = preferTop + subHeight > window.innerHeight - margin;
+  const rawTop = flipsUp ? (parentRect.bottom + 4 - subHeight) : preferTop;
+  const clampedTop = Math.max(margin, Math.min(rawTop, window.innerHeight - subHeight - margin));
+  sub.classList.toggle('flip-left', flipLeft);
+  sub.style.left = `${Math.round(clampedLeft)}px`;
+  sub.style.top = `${Math.round(clampedTop)}px`;
+  sub.style.display = prevDisplay;
+  sub.style.visibility = prevVisibility;
 }
 
 function getVisibleContextMenuItems(menu) {
@@ -4266,9 +4302,13 @@ function showRecentContextMenu(row, x, y) {
   const menu = document.getElementById('recentContextMenu');
   const copyItem = menu.querySelector('[data-action="recent-copy-links"]');
   if (copyItem) copyItem.textContent = selectedRecentIds.size > 1 ? `Links kopieren (${_formatUiInteger(selectedRecentIds.size)})` : 'Link kopieren';
+  const maxHeight = Math.max(100, window.innerHeight - 16);
   menu.style.display = 'block';
-  menu.style.maxHeight = `${Math.max(100, window.innerHeight - 16)}px`;
-  menu.style.overflowY = 'auto';
+  menu.style.maxHeight = `${maxHeight}px`;
+  menu.style.overflowY = 'visible';
+  if (menu.scrollHeight > maxHeight) {
+    menu.style.overflowY = 'auto';
+  }
   menu.style.left = Math.max(8, Math.min(x, window.innerWidth - menu.offsetWidth - 8)) + 'px';
   menu.style.top = Math.max(8, Math.min(y, window.innerHeight - menu.offsetHeight - 8)) + 'px';
   contextMenuReturnFocus = row;
@@ -5066,7 +5106,21 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-document.getElementById('contextMenu').addEventListener('click', (e) => {
+const _queueContextMenuEl = document.getElementById('contextMenu');
+_queueContextMenuEl.addEventListener('mouseover', (e) => {
+  const submenu = e.target.closest('.ctx-submenu');
+  if (!submenu || e.target.closest('.ctx-submenu-items')) return;
+  positionContextSubmenu(submenu.querySelector('.ctx-submenu-items'));
+});
+_queueContextMenuEl.addEventListener('focusin', (e) => {
+  const submenu = e.target.closest('.ctx-submenu');
+  if (!submenu) return;
+  positionContextSubmenu(submenu.querySelector('.ctx-submenu-items'));
+});
+_queueContextMenuEl.addEventListener('scroll', () => {
+  _queueContextMenuEl.querySelectorAll('.ctx-submenu-items').forEach(positionContextSubmenu);
+});
+_queueContextMenuEl.addEventListener('click', (e) => {
   const item = e.target.closest('.ctx-item');
   if (!item) return;
   const action = item.dataset.action;
@@ -8194,7 +8248,7 @@ function renderSettings() {
   const pageDefinitions = [
     { id: 'allgemein', label: 'Allgemein', group: 'base', icon: 'sliders', description: 'Fenster, Sprache und Updates', search: 'fenster window vordergrund foreground always on top drop target oberfläche interface updates update aktualisierung version language sprache' },
     { id: 'uploads', label: 'Uploads', group: 'base', icon: 'upload', description: 'Leistung und Warteschlange', search: 'upload queue warteschlange waiting fertig completed completion abschluss entfernen remove parallel geschwindigkeit speed limit drossel fortsetzen resume wiederherstellen restore hoster löschen quelldatei' },
-    { id: 'mega', label: 'Mega-Import', group: 'base', icon: 'cloud', description: 'Download-Modus, Proxys und CloudDrop-Bridge', search: 'mega import clouddrop bridge direkt senden token remote upload voe byse kette chain real-debrid debrid proxy smartproxy proxy-schwarm swarm unlimited hybrid mdd whitelist 509 temp cache speicher worker chunk direkt parallel download-modus' },
+    { id: 'mega', label: 'Mega-Import', group: 'base', icon: 'cloud', description: 'Download-Modus, Proxys und CloudDrop-Bridge', search: 'mega import clouddrop bridge direkt senden token remote upload voe byse kette chain real-debrid debrid proxy smartproxy proxy-schwarm swarm unlimited hybrid mdd whitelist 509 temp cache zwischenspeicher speicher worker chunk direkt parallel download-modus' },
     { id: 'automatik', label: 'Automatik', group: 'base', icon: 'clock', description: 'Ordner und Wiederholungen', search: 'automatisch automation automatic retry wiederholen ordner folder monitor überwachen watch dateierweiterungen extensions unterordner subfolders duplikate duplicates abgleich limit' },
     { id: 'benachrichtigungen', label: 'Benachrichtigungen', group: 'connections', icon: 'bell', description: 'Meldungen und Webhooks', search: 'benachrichtigungen notifications webhook discord meldung message ping erwähnung mention batch fertig completed json' },
     { id: 'logs', label: 'Logs & Support', group: 'management', icon: 'files', description: 'Protokolle und Supportpakete', search: 'log logs protokoll logging debug verbose diagnose diagnostics support paket package datei file ordner folder clouddrop sync' },
@@ -8280,7 +8334,7 @@ function renderSettings() {
           <label for="alwaysOnTopInput">Immer im Vordergrund</label>
           <span class="settings-option-description">Hält das Programmfenster dauerhaft über anderen Fenstern.</span>
         </div>
-        <input type="checkbox" class="settings-autosave" id="alwaysOnTopInput" ${alwaysOnTopState ? 'checked' : ''}>
+        <input type="checkbox" class="settings-autosave" id="alwaysOnTopInput" ${(globalSettings.alwaysOnTop ?? alwaysOnTopState) ? 'checked' : ''}>
       </div>
       <div class="settings-option" data-settings-keywords="drop target schwebendes fenster ziehen ablegen drag floating">
         <div class="settings-option-copy">
@@ -8310,7 +8364,7 @@ function renderSettings() {
       </div>
       <div class="settings-row" data-settings-keywords="geschwindigkeit speed limit bandbreite drossel mb/s max throttle">
         <label for="globalMaxSpeedMbsInput">Globales Geschwindigkeitslimit</label>
-        <input type="number" class="hs-input settings-autosave" id="globalMaxSpeedMbsInput" value="${globalSettings.globalMaxSpeedKbs > 0 ? (globalSettings.globalMaxSpeedKbs / 1000).toFixed(2).replace(/\\.00$/, '') : '0'}" min="0" step="0.1">
+        <input type="text" inputmode="decimal" class="hs-input settings-autosave" id="globalMaxSpeedMbsInput" value="${_formatSpeedMbsValue(globalSettings.globalMaxSpeedKbs)}" autocomplete="off" spellcheck="false">
         <span class="hint">MB/s · 0 = unbegrenzt</span>
       </div>
       <div class="settings-option" data-settings-keywords="hoster limits skalieren parallel accounts verteilen">
@@ -8558,7 +8612,7 @@ function renderSettings() {
       </div>
 
       <details class="settings-advanced-details" id="megaAdvancedDetails">
-        <summary class="settings-advanced-summary">
+        <summary class="settings-advanced-summary" data-settings-search-section="Temp-Cache & Parallelität" data-settings-search-control="megaMaxDiskGbInput" data-settings-keywords="zwischenspeicher temp cache speicher routing real-debrid mega">
           <span class="settings-advanced-summary-copy">
             <span class="settings-advanced-title">Erweiterte Mega-Optionen (Zwischenspeicher, Routing & Real-Debrid)</span>
             <span class="settings-advanced-subtitle">Temp-Cache, parallele Downloads, VOE/BYSE-Routing und optionaler Real-Debrid API-Key</span>
@@ -8566,17 +8620,17 @@ function renderSettings() {
         </summary>
         <div class="settings-advanced-body">
           <div class="settings-section-label">Temp-Cache & Parallelität</div>
-          <div class="settings-row" data-settings-keywords="temp limit speicher gb cache festplatte mega">
+          <div class="settings-row" data-settings-keywords="zwischenspeicher temp limit speicher gb cache festplatte mega">
             <label for="megaMaxDiskGbInput">Temp-Limit (GB)</label>
             <input type="number" class="hs-input settings-autosave" id="megaMaxDiskGbInput" value="${megaCfg.maxDiskGb ?? 80}" min="5" max="250">
             <span class="hint">5 bis 250 GB maximaler Temp-Speicher (Standard: 80 GB)</span>
           </div>
-          <div class="settings-row" data-settings-keywords="max gleichzeitige temp dateien parallel cache mega">
+          <div class="settings-row" data-settings-keywords="zwischenspeicher max gleichzeitige temp dateien parallel cache mega">
             <label for="megaMaxConcurrentFilesInput">Max. gleichzeitige Temp-Dateien</label>
             <input type="number" class="hs-input settings-autosave" id="megaMaxConcurrentFilesInput" value="${megaCfg.maxConcurrentFiles ?? 12}" min="1" max="25">
             <span class="hint">1 bis 25 Dateien gleichzeitig im Temp-Cache (Standard: 12)</span>
           </div>
-          <div class="settings-row" data-settings-keywords="parallele mega downloads gleichzeitig temp cache">
+          <div class="settings-row" data-settings-keywords="zwischenspeicher parallele mega downloads gleichzeitig temp cache">
             <label for="megaMaxActiveDownloadsInput">Parallele MEGA-Downloads</label>
             <input type="number" class="hs-input settings-autosave" id="megaMaxActiveDownloadsInput" value="${megaCfg.maxActiveMegaDownloads ?? 2}" min="1" max="4">
             <span class="hint">1 bis 4 gleichzeitige Downloads aus MEGA in den Temp-Cache (Standard: 2)</span>
@@ -8738,7 +8792,7 @@ function renderSettings() {
           <div class="automation-status-metric"><span>Letzte erkannte Datei</span><strong class="automation-status-value" id="automationLastDetectedFile">Keine Datei erkannt</strong></div>
         </div>
         <details class="settings-advanced-details settings-advanced-details-inline" id="automationTelemetryDetails">
-          <summary class="settings-advanced-summary">
+          <summary class="settings-advanced-summary" data-settings-search-section="Automatik" data-settings-keywords="tageszähler abgleich statistik ordnerüberwachung automatik">
             <span class="settings-advanced-summary-copy">
               <span class="settings-advanced-title">Weitere Tageszähler & Abgleich-Details</span>
             </span>
@@ -8821,7 +8875,7 @@ function renderSettings() {
         <button class="btn btn-secondary" id="automationTestBtn" type="button">Ordnerüberwachung testen</button>
       </div>
       <details class="settings-advanced-details" id="automationAdvancedDetails">
-        <summary class="settings-advanced-summary">
+        <summary class="settings-advanced-summary" data-settings-search-section="Ordnerüberwachung" data-settings-search-control="fmFilterModeInput" data-settings-keywords="ordner filter dateierweiterungen verzögerung abgleichintervall queue limit">
           <span class="settings-advanced-summary-copy">
             <span class="settings-advanced-title">Erweiterte Ordner-Optionen</span>
             <span class="settings-advanced-subtitle">Dateifilter, Verzögerung, Abgleichintervall und Warteschlangen-Limit</span>
@@ -8858,7 +8912,7 @@ function renderSettings() {
           <div class="settings-row automation-capacity-row automation-field-row" data-settings-keywords="maximale automatische queue größe limit warteschlange ordner">
             <label for="fmQueueLimitInput">Maximale automatische Queue-Größe</label>
             <div class="automation-field-control">
-            <input type="number" class="hs-input settings-autosave" id="fmQueueLimitInput" value="${normalizedFm.queueLimitJobs}" min="0" step="1">
+            <input type="number" class="hs-input settings-autosave" id="fmQueueLimitInput" value="${Math.min(50000, normalizedFm.queueLimitJobs)}" min="0" max="50000" step="1">
             <span class="hint">0 = unbegrenzt</span>
             </div>
           </div>
@@ -9086,7 +9140,9 @@ function renderSettings() {
     clone.querySelectorAll('.panel-status').forEach(status => status.remove());
     return clone.textContent.trim();
   };
-  const SETTINGS_SEARCH_ENTRY_SELECTOR = '.settings-row, .settings-option, .mega-proxy-field-row, .mega-proxy-list-block, .mega-proxy-test-bar, .clouddrop-bridge-field-row, .clouddrop-bridge-hosters, .local-backup-toggle, .cloud-log-key-row, .cloud-log-backfill, [data-settings-search-entry]';
+  const SETTINGS_SEARCH_ENTRY_SELECTOR = '.settings-row, .settings-option, .mega-proxy-field-row, .mega-proxy-list-block, .mega-proxy-test-bar, .clouddrop-bridge-field-row, .clouddrop-bridge-hosters, .local-backup-toggle, .cloud-log-key-row, .cloud-log-backfill, .settings-advanced-summary, [data-settings-search-entry]';
+  const splitSearchWords = (value) => String(value || '').split(/[^a-z0-9]+/u).filter(Boolean);
+  const uniqueNormalized = (values) => [...new Set(values.map(normalizeSettingsSearchText).filter(Boolean))];
   const searchEntries = [];
   const pageSearchFallbacks = [];
   pageDefinitions.forEach((definition) => {
@@ -9096,6 +9152,9 @@ function renderSettings() {
     const englishPage = window.I18n.translateText(definition.label, 'en');
     const englishPageDesc = window.I18n.translateText(definition.description, 'en');
     const pageHeaderEl = page.querySelector('.settings-page-header') || page;
+    const pageVariants = uniqueNormalized([definition.label, englishPage]);
+    const pageWords = pageVariants.map(splitSearchWords);
+    const fallbackTitleVariants = uniqueNormalized([definition.description, englishPageDesc]);
     pageSearchFallbacks.push({
       pageId: definition.id,
       pageLabel: definition.label,
@@ -9103,6 +9162,17 @@ function renderSettings() {
       title: definition.description,
       targetElement: pageHeaderEl,
       targetControl: null,
+      isFallback: true,
+      order: pageSearchFallbacks.length,
+      titleVariants: fallbackTitleVariants,
+      titleWords: fallbackTitleVariants.map(splitSearchWords),
+      sectionVariants: pageVariants,
+      sectionWords: pageWords,
+      pageVariants,
+      pageWords,
+      keywordTokens: splitSearchWords(normalizeSettingsSearchText(definition.search || '')),
+      descriptionVariants: [],
+      descriptionWords: [],
       searchText: normalizeSettingsSearchText([
         definition.label,
         definition.description,
@@ -9119,9 +9189,12 @@ function renderSettings() {
       const explicitEntry = element.hasAttribute('data-settings-search-entry');
       if (!explicitEntry && element.parentElement?.closest(SETTINGS_SEARCH_ENTRY_SELECTOR)) return;
       const label = element.querySelector('label');
-      const sourceTitle = element.dataset.settingsSearchLabel || label?.textContent.trim() || element.textContent.trim();
+      const sourceTitle = element.dataset.settingsSearchLabel
+        || element.querySelector('.settings-advanced-title')?.textContent.trim()
+        || label?.textContent.trim()
+        || element.textContent.trim();
       if (!sourceTitle) return;
-      const sourceDescription = element.querySelector('.settings-option-description, .hint, .mega-proxy-hint, .clouddrop-bridge-hint, .local-backup-toggle-hint, .mcp-permission-description')?.textContent.trim() || '';
+      const sourceDescription = element.querySelector('.settings-option-description, .hint, .mega-proxy-hint, .clouddrop-bridge-hint, .local-backup-toggle-hint, .mcp-permission-description, .settings-advanced-subtitle')?.textContent.trim() || '';
       const sourceSection = element.dataset.settingsSearchSection || section;
       const sourceKeywords = `${element.dataset.settingsKeywords || ''} ${element.dataset.settingsSearchKeywords || ''}`.trim();
       const englishTitle = window.I18n.translateText(sourceTitle, 'en');
@@ -9131,8 +9204,11 @@ function renderSettings() {
         ? document.getElementById(element.dataset.settingsSearchControl)
         : (label?.htmlFor
           ? document.getElementById(label.htmlFor)
-          : (element.matches('input, select, textarea, button') ? element : element.querySelector('input, select, textarea, button')));
+          : (element.matches('input, select, textarea, button, summary') ? element : element.querySelector('input, select, textarea, button')));
       if (!element.id) element.id = `settings-search-target-${definition.id}-${entryIndex++}`;
+      const titleVariants = uniqueNormalized([sourceTitle, englishTitle]);
+      const sectionVariants = uniqueNormalized([sourceSection, englishSection]);
+      const descriptionVariants = uniqueNormalized([sourceDescription, englishDescription]);
       searchEntries.push({
         pageId: definition.id,
         pageLabel: definition.label,
@@ -9140,6 +9216,17 @@ function renderSettings() {
         title: sourceTitle,
         targetElement: element,
         targetControl,
+        isFallback: false,
+        order: searchEntries.length,
+        titleVariants,
+        titleWords: titleVariants.map(splitSearchWords),
+        sectionVariants,
+        sectionWords: sectionVariants.map(splitSearchWords),
+        pageVariants,
+        pageWords,
+        keywordTokens: splitSearchWords(normalizeSettingsSearchText(sourceKeywords)),
+        descriptionVariants,
+        descriptionWords: descriptionVariants.map(splitSearchWords),
         searchText: normalizeSettingsSearchText([
           definition.label,
           sourceSection,
@@ -9154,6 +9241,83 @@ function renderSettings() {
       });
     });
   });
+
+  const scoreFieldMatch = (variants, wordLists, term, weights) => {
+    let best = 0;
+    for (let i = 0; i < variants.length; i++) {
+      const text = variants[i];
+      if (!text.includes(term)) continue;
+      const words = wordLists[i];
+      if (text === term && weights.exact > best) best = weights.exact;
+      else if (text.startsWith(term) && weights.prefix > best) best = weights.prefix;
+      if (words.includes(term)) {
+        if (weights.wordExact > best) best = weights.wordExact;
+      } else if (words.some(word => word.startsWith(term))) {
+        if (weights.wordPrefix > best) best = weights.wordPrefix;
+      } else if (weights.substring > best) {
+        best = weights.substring;
+      }
+    }
+    return best;
+  };
+
+  const scoreSettingsSearchEntry = (entry, normalizedTerms, fullNormalizedQuery) => {
+    let score = 0;
+    if (fullNormalizedQuery) {
+      score += scoreFieldMatch(entry.titleVariants, entry.titleWords, fullNormalizedQuery, {
+        exact: 600,
+        prefix: 350,
+        wordExact: 260,
+        wordPrefix: 180,
+        substring: 90
+      });
+    }
+    for (const term of normalizedTerms) {
+      score += scoreFieldMatch(entry.titleVariants, entry.titleWords, term, {
+        exact: 450,
+        prefix: 360,
+        wordExact: 320,
+        wordPrefix: 240,
+        substring: 110
+      });
+      score += scoreFieldMatch(entry.sectionVariants, entry.sectionWords, term, {
+        exact: 130,
+        prefix: 110,
+        wordExact: 95,
+        wordPrefix: 75,
+        substring: 30
+      });
+      score += scoreFieldMatch(entry.pageVariants, entry.pageWords, term, {
+        exact: 80,
+        prefix: 65,
+        wordExact: 55,
+        wordPrefix: 40,
+        substring: 15
+      });
+      let keywordBest = 0;
+      for (const kw of entry.keywordTokens) {
+        if (kw === term) {
+          keywordBest = 70;
+          break;
+        }
+        if (kw.startsWith(term) && keywordBest < 45) keywordBest = 45;
+        else if (kw.includes(term) && keywordBest < 18) keywordBest = 18;
+      }
+      score += keywordBest;
+      score += scoreFieldMatch(entry.descriptionVariants, entry.descriptionWords, term, {
+        exact: 35,
+        prefix: 28,
+        wordExact: 25,
+        wordPrefix: 15,
+        substring: 5
+      });
+    }
+    if (entry.targetControl && (entry.targetControl.disabled || entry.targetControl.closest('[inert]'))) {
+      score -= 30;
+    }
+    if (entry.isFallback) score -= 60;
+    return score;
+  };
 
   const appendSettingsSearchHighlight = (container, text, tokens) => {
     const source = String(text || '');
@@ -9233,6 +9397,37 @@ function renderSettings() {
     if (focusButton) activeButton.focus();
   };
 
+  let activeSearchHighlightTimer = null;
+  const isFocusableSettingsControl = (el) => {
+    if (!el || !(el instanceof HTMLElement)) return false;
+    if (el.disabled || el.hidden) return false;
+    if (el.closest('[inert]') || el.closest('[hidden]')) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    return el.getClientRects().length > 0;
+  };
+  const resolveSettingsFocusTarget = (entry) => {
+    if (isFocusableSettingsControl(entry.targetControl)) return entry.targetControl;
+    const focusSelector = 'input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), summary, a[href], [tabindex]:not([tabindex="-1"])';
+    const scopes = [
+      entry.targetElement,
+      entry.targetElement?.closest('.mcp-card, .mega-proxy-card, .clouddrop-bridge-card, .online-backup-module, .settings-diagnostics-card, .automation-status-card, details, section'),
+      pages[entry.pageId]
+    ];
+    for (const scope of scopes) {
+      if (!scope) continue;
+      const candidates = scope.querySelectorAll(focusSelector);
+      for (const candidate of candidates) {
+        if (isFocusableSettingsControl(candidate)) return candidate;
+      }
+    }
+    if (entry.targetElement instanceof HTMLElement) {
+      if (!entry.targetElement.hasAttribute('tabindex')) entry.targetElement.setAttribute('tabindex', '-1');
+      return entry.targetElement;
+    }
+    return null;
+  };
+
   const openSettingsSearchEntry = (entry) => {
     if (!entry) return;
     searchInput.value = '';
@@ -9247,15 +9442,23 @@ function renderSettings() {
     }
     if (entry.targetElement?.tagName === 'DETAILS') entry.targetElement.open = true;
     requestAnimationFrame(() => {
+      if (activeSearchHighlightTimer) {
+        clearTimeout(activeSearchHighlightTimer);
+        activeSearchHighlightTimer = null;
+      }
+      content.querySelectorAll('.settings-search-target-highlight, .settings-search-hit-highlight').forEach(el => {
+        el.classList.remove('settings-search-target-highlight', 'settings-search-hit-highlight');
+      });
       const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
       entry.targetElement.scrollIntoView({ block: 'center', behavior: reducedMotion ? 'auto' : 'smooth' });
-      entry.targetElement.classList.remove('settings-search-target-highlight', 'settings-search-hit-highlight');
       void entry.targetElement.offsetWidth;
       entry.targetElement.classList.add('settings-search-target-highlight', 'settings-search-hit-highlight');
-      if (entry.targetControl && !entry.targetControl.closest('[inert]') && !entry.targetControl.disabled) {
-        entry.targetControl.focus({ preventScroll: true });
-      }
-      setTimeout(() => entry.targetElement.classList.remove('settings-search-target-highlight', 'settings-search-hit-highlight'), 1800);
+      const focusTarget = resolveSettingsFocusTarget(entry);
+      if (focusTarget) focusTarget.focus({ preventScroll: true });
+      activeSearchHighlightTimer = setTimeout(() => {
+        entry.targetElement.classList.remove('settings-search-target-highlight', 'settings-search-hit-highlight');
+        activeSearchHighlightTimer = null;
+      }, 1800);
     });
   };
 
@@ -9273,6 +9476,7 @@ function renderSettings() {
       showSettingsNavigation();
       return;
     }
+    const fullNormalizedQuery = normalizeSettingsSearchText(query.trim());
     const matches = searchEntries.filter(entry => normalizedTokens.every(token => entry.searchText.includes(token)));
     const matchedPages = new Set(matches.map(entry => entry.pageId));
     for (const fallback of pageSearchFallbacks) {
@@ -9280,13 +9484,19 @@ function renderSettings() {
         matches.push(fallback);
       }
     }
-    currentSearchMatches = matches;
+    const scored = matches.map(entry => ({
+      entry,
+      score: scoreSettingsSearchEntry(entry, normalizedTokens, fullNormalizedQuery)
+    }));
+    scored.sort((left, right) => right.score - left.score || Number(left.entry.isFallback) - Number(right.entry.isFallback) || left.entry.order - right.entry.order);
+    const orderedMatches = scored.map(item => item.entry);
+    currentSearchMatches = orderedMatches;
     navigation.hidden = true;
-    results.hidden = matches.length === 0;
-    empty.hidden = matches.length > 0;
-    status.textContent = `${localizeUiText('Suchergebnisse:')} ${_formatUiInteger(matches.length)}`;
+    results.hidden = orderedMatches.length === 0;
+    empty.hidden = orderedMatches.length > 0;
+    status.textContent = `${localizeUiText('Suchergebnisse:')} ${_formatUiInteger(orderedMatches.length)}`;
     results.replaceChildren();
-    matches.forEach((entry, matchIndex) => {
+    orderedMatches.forEach((entry, matchIndex) => {
       const item = document.createElement('div');
       item.className = 'settings-search-result-item';
       item.setAttribute('role', 'listitem');
@@ -9314,7 +9524,7 @@ function renderSettings() {
       item.appendChild(button);
       results.appendChild(item);
     });
-    activeSearchResultIndex = matches.length > 0 ? 0 : -1;
+    activeSearchResultIndex = orderedMatches.length > 0 ? 0 : -1;
   };
 
   navigation.addEventListener('click', (event) => {
@@ -9549,20 +9759,24 @@ function captureSettingsState() {
 function syncSettingsSaveState(message) {
   const button = document.getElementById('saveSettingsBtn');
   const feedback = document.getElementById('saveFeedback');
-  const mcpButton = document.querySelector('.settings-subpage.active #mcpControls [data-mcp-action="enable"]');
   if (button) {
-    button.disabled = mcpButton ? mcpButton.disabled : settingsSaving || !settingsDirty;
-    button.textContent = mcpButton ? mcpButton.textContent : 'Speichern';
-    button.classList.toggle('btn-primary', !!mcpButton && !mcpButton.disabled);
-    button.classList.toggle('btn-success', !mcpButton && settingsDirty && !settingsSaving);
+    button.disabled = settingsSaving || !settingsDirty;
+    button.textContent = 'Speichern';
+    button.classList.remove('btn-primary');
+    button.classList.toggle('btn-success', settingsDirty && !settingsSaving);
     button.classList.toggle('btn-secondary', button.disabled);
   }
   if (feedback) {
     if (message) feedback.dataset.settingsMessage = message;
     const mcp = window.getMcpSettingsSaveState?.();
-    feedback.textContent = mcp?.saving ? 'MCP-Einstellungen werden gespeichert…'
-      : mcp?.dirty ? 'MCP-Änderungen noch nicht gespeichert'
-        : feedback.dataset.settingsMessage || 'Keine ungespeicherten Änderungen';
+    const hasError = typeof feedback.dataset.settingsMessage === 'string' && feedback.dataset.settingsMessage.startsWith('Speichern fehlgeschlagen:');
+    feedback.dataset.tone = hasError ? 'error' : '';
+    feedback.textContent = settingsSaving ? (feedback.dataset.settingsMessage || 'Speichert…')
+      : hasError ? feedback.dataset.settingsMessage
+        : settingsDirty ? (feedback.dataset.settingsMessage || 'Ungespeicherte Änderungen')
+          : mcp?.saving ? 'MCP-Einstellungen werden gespeichert…'
+            : mcp?.dirty ? 'MCP-Änderungen noch nicht gespeichert'
+              : feedback.dataset.settingsMessage || 'Keine ungespeicherten Änderungen';
   }
 }
 
@@ -9586,6 +9800,15 @@ function saveSettings(options = {}) {
   settingsSaving = true;
   syncSettingsSaveState('Speichert…');
   return settingsSaveCoordinator.run(options).then(result => {
+    if (result && result.ok === false) {
+      const errMsg = typeof result.error === 'string' && result.error.trim()
+        ? result.error.trim()
+        : 'Ungültige Einstellungen';
+      settingsSaving = false;
+      settingsDirty = captureSettingsState() !== settingsBaseline;
+      syncSettingsSaveState(`Speichern fehlgeschlagen: ${errMsg}`);
+      return result;
+    }
     const savedMessage = options.feedbackText || 'Gespeichert!';
     settingsBaseline = result?.rebaseline ? captureSettingsState() : requestedState;
     settingsDirty = captureSettingsState() !== settingsBaseline;
@@ -9598,12 +9821,30 @@ function saveSettings(options = {}) {
   }, error => {
     settingsSaving = false;
     settingsDirty = captureSettingsState() !== settingsBaseline;
-    syncSettingsSaveState(`Speichern fehlgeschlagen: ${error.message}`);
+    const errMsg = String(error?.message || error || 'Unbekannter Fehler').trim();
+    if (/proxy/i.test(errMsg)) {
+      _setMegaProxyFeedback('error', errMsg);
+      _restoreSavedMegaProxyMeta(config?.globalSettings?.mega);
+    }
+    syncSettingsSaveState(`Speichern fehlgeschlagen: ${errMsg}`);
     throw error;
   }).finally(() => {
     settingsSaving = false;
     syncSettingsSaveState();
   });
+}
+
+function _restoreSavedMegaProxyMeta(megaCfg) {
+  const savedMetaEl = document.getElementById('megaProxySavedMeta');
+  if (!savedMetaEl) return;
+  const savedCount = _getMegaCustomProxyCount(megaCfg);
+  if (savedCount > 0) {
+    savedMetaEl.dataset.saved = 'true';
+    savedMetaEl.textContent = `Gespeichert (${_formatUiInteger(savedCount)} ${savedCount === 1 ? 'Proxy' : 'Proxys'})`;
+  } else {
+    savedMetaEl.dataset.saved = 'false';
+    savedMetaEl.textContent = 'Keine eigene Liste gespeichert';
+  }
 }
 
 async function performSaveSettings(options = {}) {
@@ -9612,21 +9853,26 @@ async function performSaveSettings(options = {}) {
   const cur = config.globalSettings || {};
   const curFm = cur.folderMonitor || {};
   const elTxt = (id, fb) => { const el = document.getElementById(id); return el ? el.value : fb; };
-  const elChk = (id, fb) => { const el = document.getElementById(id); return el ? !!el.checked : fb; };
+  const elChk = (id, fb) => { const el = document.getElementById(id); return el ? Boolean(el.checked) : fb; };
   const elInt = (id, curVal, dflt, lo, hi) => {
     const el = document.getElementById(id);
     if (!el) return curVal;
-    const n = parseInt(el.value || String(dflt), 10) || dflt;
-    return Math.max(lo, Math.min(hi, n));
+    const raw = String(el.value ?? '').trim();
+    if (raw === '') return Math.max(lo, Math.min(hi, dflt));
+    const n = parseInt(raw, 10);
+    return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : Math.max(lo, Math.min(hi, dflt));
   };
   const normalizedAutomationInputs = window.AutomationControl.normalizeAutomationSettings({
     ...curFm,
     queueLimitJobs: document.getElementById('fmQueueLimitInput')?.value ?? curFm.queueLimitJobs,
     reconcileIntervalMinutes: Number(document.getElementById('fmReconcileIntervalInput')?.value ?? curFm.reconcileIntervalMinutes)
   });
+  const cappedQueueLimitJobs = Math.max(0, Math.min(50000, normalizedAutomationInputs.queueLimitJobs));
+  const nextAlwaysOnTop = elChk('alwaysOnTopInput', Boolean(cur.alwaysOnTop ?? alwaysOnTopState));
 
   const globalSettings = {
     ...cur,
+    alwaysOnTop: nextAlwaysOnTop,
     language: (() => {
       const el = document.getElementById('languageInput');
       return window.I18n.normalizeLanguage(el ? el.value : cur.language);
@@ -9639,34 +9885,35 @@ async function performSaveSettings(options = {}) {
       return (v === 'single' || v === 'daily' || v === 'session') ? v : 'single';
     })(),
     resumeQueueOnLaunch: elChk('resumeQueueOnLaunchInput', cur.resumeQueueOnLaunch !== false),
-    autoStartRestoredQueue: elChk('autoStartRestoredQueueInput', !!cur.autoStartRestoredQueue),
+    autoStartRestoredQueue: elChk('autoStartRestoredQueueInput', Boolean(cur.autoStartRestoredQueue)),
     parallelUploadCount: elInt('parallelUploadCountInput', cur.parallelUploadCount ?? 0, 0, 0, 100),
-    scaleParallelUploads: elChk('scaleParallelUploadsInput', !!cur.scaleParallelUploads),
-    removeFromQueueOnDone: elChk('removeFromQueueOnDoneInput', !!cur.removeFromQueueOnDone),
-    deleteSourceAfterSuccessfulUpload: elChk('deleteSourceAfterSuccessfulUploadInput', !!cur.deleteSourceAfterSuccessfulUpload),
-    showDropTarget: elChk('showDropTargetInput', !!cur.showDropTarget),
+    scaleParallelUploads: elChk('scaleParallelUploadsInput', Boolean(cur.scaleParallelUploads)),
+    removeFromQueueOnDone: elChk('removeFromQueueOnDoneInput', Boolean(cur.removeFromQueueOnDone)),
+    deleteSourceAfterSuccessfulUpload: elChk('deleteSourceAfterSuccessfulUploadInput', Boolean(cur.deleteSourceAfterSuccessfulUpload)),
+    showDropTarget: elChk('showDropTargetInput', Boolean(cur.showDropTarget)),
     globalMaxSpeedKbs: (() => {
       const el = document.getElementById('globalMaxSpeedMbsInput');
       if (!el) return cur.globalMaxSpeedKbs ?? 0;
-      return Math.max(0, Math.round((parseFloat(el.value || '0') || 0) * 1000));
+      const clampedMbs = Math.max(0, Math.min(100000, _parseDecimalInput(el.value)));
+      return Math.round(clampedMbs * 1000);
     })(),
-    logVerbose: elChk('logVerboseInput', !!cur.logVerbose),
+    logVerbose: elChk('logVerboseInput', Boolean(cur.logVerbose)),
     webhookUrl: elTxt('webhookUrlInput', cur.webhookUrl || '').trim(),
     webhookMention: elTxt('webhookMentionInput', cur.webhookMention || '').trim(),
     autoRetryRounds: elInt('autoRetryRoundsInput', cur.autoRetryRounds ?? 0, 0, 0, 5),
     autoRetryDelayMin: elInt('autoRetryDelayMinInput', cur.autoRetryDelayMin ?? 5, 5, 1, 120),
     folderMonitor: {
       ...curFm,
-      enabled: elChk('fmEnabledInput', !!curFm.enabled),
+      enabled: elChk('fmEnabledInput', Boolean(curFm.enabled)),
       folderPath: elTxt('fmFolderPathInput', curFm.folderPath || '').trim(),
-      recursive: elChk('fmRecursiveInput', !!curFm.recursive),
-      includeExisting: elChk('fmIncludeExistingInput', !!curFm.includeExisting),
+      recursive: elChk('fmRecursiveInput', Boolean(curFm.recursive)),
+      includeExisting: elChk('fmIncludeExistingInput', Boolean(curFm.includeExisting)),
       filterMode: (() => { const el = document.getElementById('fmFilterModeInput'); return el ? (el.value || 'include') : (curFm.filterMode || 'include'); })(),
       extensions: elTxt('fmExtensionsInput', curFm.extensions || '').trim(),
       skipDuplicates: elChk('fmSkipDuplicatesInput', curFm.skipDuplicates !== false),
       delaySec: elInt('fmDelaySecInput', curFm.delaySec ?? 3, 3, 1, 300),
       autoStart: elChk('fmAutoStartInput', curFm.autoStart !== false),
-      queueLimitJobs: normalizedAutomationInputs.queueLimitJobs,
+      queueLimitJobs: cappedQueueLimitJobs,
       reconcileIntervalMinutes: normalizedAutomationInputs.reconcileIntervalMinutes,
       hosters: document.querySelector('.fm-hoster-checkbox')
         ? Array.from(document.querySelectorAll('.fm-hoster-checkbox:checked')).map(el => el.dataset.fmHoster)
@@ -9745,23 +9992,6 @@ async function performSaveSettings(options = {}) {
     })()
   };
 
-  // Always on top setting
-  const aotCheckbox = document.getElementById('alwaysOnTopInput');
-  if (aotCheckbox) {
-    const newAot = !!aotCheckbox.checked;
-    if (newAot !== alwaysOnTopState) {
-      alwaysOnTopState = newAot;
-      await setAlwaysOnTopTracked(newAot);
-    }
-  }
-
-  // Drop target window
-  const dtCheckbox = document.getElementById('showDropTargetInput');
-  if (dtCheckbox) {
-    if (dtCheckbox.checked) await window.api.showDropTarget();
-    else await window.api.hideDropTarget();
-  }
-
   for (const name of HOSTERS) {
     const hs = { ...(hosterSettings[name] || {}) };
     document.querySelectorAll(`.hs-input[data-hoster="${name}"]`).forEach(input => {
@@ -9774,12 +10004,44 @@ async function performSaveSettings(options = {}) {
     newHosterSettings[name] = hs;
   }
 
-  const saves = [
-    saveHosterSettingsTracked(newHosterSettings),
-    saveGlobalSettingsTracked(globalSettings)
-  ];
+  const globalSaveResult = await saveGlobalSettingsTracked(globalSettings);
+  if (globalSaveResult && typeof globalSaveResult === 'object' && globalSaveResult.ok === false) {
+    const errMsg = typeof globalSaveResult.error === 'string' && globalSaveResult.error.trim()
+      ? globalSaveResult.error.trim()
+      : 'Ungültige Einstellungen';
+    const isProxyError = globalSaveResult.code === 'INVALID_PROXY_LIST'
+      || globalSaveResult.field === 'megaCustomProxies'
+      || globalSaveResult.field === 'proxy'
+      || /proxy/i.test(errMsg)
+      || (globalSettings.mega?.customProxiesAction === 'replace' && /einträge/i.test(errMsg));
+    if (isProxyError) {
+      _setMegaProxyFeedback('error', errMsg);
+      _restoreSavedMegaProxyMeta(cur.mega);
+    }
+    return { ok: false, error: errMsg };
+  }
 
-  await Promise.all(saves);
+  await saveHosterSettingsTracked(newHosterSettings);
+
+  const aotCheckbox = document.getElementById('alwaysOnTopInput');
+  if (aotCheckbox) {
+    const newAot = Boolean(aotCheckbox.checked);
+    if (newAot !== alwaysOnTopState) {
+      alwaysOnTopState = newAot;
+      await setAlwaysOnTopTracked(newAot);
+    }
+  }
+
+  const dtCheckbox = document.getElementById('showDropTargetInput');
+  if (dtCheckbox) {
+    if (dtCheckbox.checked) await window.api.showDropTarget();
+    else await window.api.hideDropTarget();
+  }
+
+  if (megaProxyLastFeedback?.tone === 'error') {
+    _setMegaProxyFeedback('', '');
+  }
+
   config.hosterSettings = newHosterSettings;
   config.globalSettings = globalSettings;
   let rebaselineSecrets = false;
@@ -9886,18 +10148,6 @@ async function performSaveSettings(options = {}) {
           downloadModeEl.value = normalizedSavedMode;
           rebaselineSecrets = true;
         }
-        const slotsEl = document.getElementById('megaProxyMaxParallelSlots');
-        const savedSlots = String(Math.max(4, Math.min(64, Number(refreshedMega.proxyMaxParallelSlots ?? refreshedMega.proxyConcurrency ?? 32) || 32)));
-        if (slotsEl && slotsEl.value !== savedSlots) {
-          slotsEl.value = savedSlots;
-          rebaselineSecrets = true;
-        }
-        const refreshEl = document.getElementById('megaProxyUrlRefreshMinutesInput');
-        const savedRefresh = String(Math.max(5, Math.min(1440, Number(refreshedMega.proxyUrlRefreshMinutes ?? 15) || 15)));
-        if (refreshEl && refreshEl.value !== savedRefresh) {
-          refreshEl.value = savedRefresh;
-          rebaselineSecrets = true;
-        }
         const publicFallbackEl = document.getElementById('megaUsePublicProxyFallback');
         const savedPublicFallback = refreshedMega.usePublicProxyFallback !== false;
         if (publicFallbackEl && publicFallbackEl.checked !== savedPublicFallback) {
@@ -9908,6 +10158,31 @@ async function performSaveSettings(options = {}) {
       }
     } catch {}
   }
+
+  const syncNumericInput = (id, value) => {
+    const el = document.getElementById(id);
+    const nextValue = String(value);
+    if (el && el.value !== nextValue) {
+      el.value = nextValue;
+      rebaselineSecrets = true;
+    }
+  };
+  const savedMega = config.globalSettings.mega || globalSettings.mega || {};
+  syncNumericInput('parallelUploadCountInput', globalSettings.parallelUploadCount);
+  syncNumericInput('globalMaxSpeedMbsInput', _formatSpeedMbsValue(globalSettings.globalMaxSpeedKbs));
+  syncNumericInput('megaProxyMaxParallelSlots', Math.max(4, Math.min(64, Number(savedMega.proxyMaxParallelSlots ?? savedMega.proxyConcurrency ?? 32) || 32)));
+  syncNumericInput('megaProxyUrlRefreshMinutesInput', Math.max(5, Math.min(1440, Number(savedMega.proxyUrlRefreshMinutes ?? 15) || 15)));
+  syncNumericInput('megaMaxDiskGbInput', savedMega.maxDiskGb ?? globalSettings.mega.maxDiskGb);
+  syncNumericInput('megaMaxConcurrentFilesInput', savedMega.maxConcurrentFiles ?? globalSettings.mega.maxConcurrentFiles);
+  syncNumericInput('megaMaxActiveDownloadsInput', savedMega.maxActiveMegaDownloads ?? globalSettings.mega.maxActiveMegaDownloads);
+  syncNumericInput('megaDirectConcurrencyInput', savedMega.directConcurrency ?? globalSettings.mega.directConcurrency);
+  syncNumericInput('megaDirectChunkSizeMbInput', savedMega.directChunkSizeMb ?? globalSettings.mega.directChunkSizeMb);
+  syncNumericInput('fmDelaySecInput', globalSettings.folderMonitor.delaySec);
+  syncNumericInput('fmQueueLimitInput', globalSettings.folderMonitor.queueLimitJobs);
+  syncNumericInput('autoRetryRoundsInput', globalSettings.autoRetryRounds);
+  syncNumericInput('autoRetryDelayMinInput', globalSettings.autoRetryDelayMin);
+  _syncMenuSettings();
+
   void refreshCloudDropBridgeStatus();
   hosterSettings = newHosterSettings;
   const startupUrl = new URL(window.location.href);
@@ -9916,7 +10191,6 @@ async function performSaveSettings(options = {}) {
   clearTimeout(settingsSaveTimer);
   settingsSaveTimer = null;
 
-  // Start/stop folder monitor based on settings
   const fmSettings = globalSettings.folderMonitor;
   if (fmSettings && fmSettings.enabled && fmSettings.folderPath) {
     if (fmSettings.paused !== true) {
@@ -9939,10 +10213,9 @@ async function performSaveSettings(options = {}) {
   try { await refreshAutomationRuntimeStatus(); } catch {}
   refreshAutomationControlCenter();
 
-
   const feedback = document.getElementById('saveFeedback');
   if (feedback) feedback.textContent = feedbackText;
-  return { rebaseline: rebaselineSecrets };
+  return { ok: true, rebaseline: rebaselineSecrets };
 }
 
 // --- Accounts ---
@@ -11776,8 +12049,7 @@ function setupListeners() {
     renderImportPlanSummary();
   });
   document.getElementById('saveSettingsBtn').addEventListener('click', () => {
-    if (document.querySelector('.settings-subpage.active #mcpControls')) return window.saveMcpSettings?.();
-    return saveSettings();
+    saveSettings().catch(() => {});
   });
   document.getElementById('appAlertConfirmBtn').addEventListener('click', () => closeAppAlert(true));
   document.getElementById('appAlertAlternateBtn').addEventListener('click', () => closeAppAlert('alternate'));
@@ -12740,15 +13012,29 @@ const _idealColumnWidths = {};
 let _hasCustomColumnWidths = false;
 let _lastFittedQueueWidth = 0;
 const _DEFAULT_QUEUE_COL_RATIOS = {
-  filename: 0.30,
-  size: 0.12,
-  host: 0.12,
-  status: 0.10,
+  filename: 0.22,
+  size: 0.14,
+  host: 0.11,
+  status: 0.16,
   elapsed: 0.07,
   remaining: 0.07,
-  speed: 0.08,
-  progress: 0.14
+  speed: 0.10,
+  progress: 0.13
 };
+const _QUEUE_COL_MIN_WIDTHS = {
+  filename: 120,
+  size: 78,
+  host: 72,
+  status: 104,
+  elapsed: 46,
+  remaining: 46,
+  speed: 64,
+  progress: 72
+};
+
+function _getQueueColMinWidth(col) {
+  return _QUEUE_COL_MIN_WIDTHS[col] ?? 48;
+}
 
 function restoreQueueColumnWidths() {
   try {
@@ -12756,8 +13042,8 @@ function restoreQueueColumnWidths() {
     if (raw) {
       const widths = JSON.parse(raw);
       if (widths && typeof widths === 'object') {
-        for (const [col, px] of Object.entries(widths)) {
-          if (typeof px === 'number' && px > 20) _idealColumnWidths[col] = px;
+        for (const [col, val] of Object.entries(widths)) {
+          if (typeof val === 'number' && Number.isFinite(val) && val > 0) _idealColumnWidths[col] = val;
         }
       }
     }
@@ -12766,9 +13052,62 @@ function restoreQueueColumnWidths() {
   } catch {}
 }
 
-function saveDraggedColumnWidth(col, width) {
-  if (!col || typeof width !== 'number' || width < 40) return;
-  _idealColumnWidths[col] = width;
+function saveDraggedColumnWidth(col, width, snapshotWidths = null) {
+  if (!col || typeof width !== 'number' || !Number.isFinite(width) || width <= 0) return;
+  const ths = Array.from(document.querySelectorAll('#queueTable th[data-col]'));
+  const container = document.getElementById('queueContainer');
+  const available = Math.floor(container?.clientWidth || 0);
+  if (ths.length === 0) {
+    _idealColumnWidths[col] = Math.max(_getQueueColMinWidth(col), width);
+    _hasCustomColumnWidths = true;
+    try { localStorage.setItem(QUEUE_COL_WIDTHS_KEY, JSON.stringify(_idealColumnWidths)); } catch {}
+    return;
+  }
+
+  const refFallback = available > 0 ? available : 1200;
+  const baseWidths = {};
+  let baseSum = 0;
+  for (const th of ths) {
+    const c = th.dataset.col;
+    let w = 0;
+    if (snapshotWidths && typeof snapshotWidths[c] === 'number' && Number.isFinite(snapshotWidths[c]) && snapshotWidths[c] > 0) {
+      w = snapshotWidths[c];
+    } else if (typeof _idealColumnWidths[c] === 'number' && Number.isFinite(_idealColumnWidths[c]) && _idealColumnWidths[c] > 0) {
+      w = _idealColumnWidths[c] <= 1 ? _idealColumnWidths[c] * refFallback : _idealColumnWidths[c];
+    } else {
+      const rectW = th.getBoundingClientRect().width;
+      w = rectW > 0 ? rectW : (_DEFAULT_QUEUE_COL_RATIOS[c] ?? (1 / ths.length)) * refFallback;
+    }
+    baseWidths[c] = w;
+    baseSum += w;
+  }
+
+  const refTotal = available > 0 ? available : (baseSum > 0 ? baseSum : 1200);
+  const colMin = _getQueueColMinWidth(col);
+  const otherCols = ths.map(t => t.dataset.col).filter(c => c !== col);
+  const otherMinsTotal = otherCols.reduce((acc, c) => acc + _getQueueColMinWidth(c), 0);
+  const totalMin = colMin + otherMinsTotal;
+  let targetPx;
+  if (refTotal >= totalMin) {
+    targetPx = Math.max(colMin, Math.min(width, refTotal - otherMinsTotal));
+  } else {
+    const scale = refTotal / totalMin;
+    targetPx = Math.max(1, Math.min(width, refTotal - otherMinsTotal * scale));
+  }
+
+  const targetRatio = Math.max(0.01, Math.min(0.95, targetPx / refTotal));
+  const remainingRatio = Math.max(0.01, 1 - targetRatio);
+  const otherBaseSum = otherCols.reduce((acc, c) => acc + (baseWidths[c] || 0), 0);
+
+  for (const key of Object.keys(_idealColumnWidths)) {
+    delete _idealColumnWidths[key];
+  }
+  _idealColumnWidths[col] = Number(targetRatio.toFixed(6));
+  for (const c of otherCols) {
+    const share = otherBaseSum > 0 ? (baseWidths[c] / otherBaseSum) : (1 / Math.max(1, otherCols.length));
+    _idealColumnWidths[c] = Number((share * remainingRatio).toFixed(6));
+  }
+
   _hasCustomColumnWidths = true;
   try { localStorage.setItem(QUEUE_COL_WIDTHS_KEY, JSON.stringify(_idealColumnWidths)); } catch {}
   _applyFittedColumnWidths();
@@ -12777,7 +13116,7 @@ function saveDraggedColumnWidth(col, width) {
 function _applyFittedColumnWidths() {
   const container = document.getElementById('queueContainer');
   if (!container) return;
-  const ths = document.querySelectorAll('#queueTable th[data-col]');
+  const ths = Array.from(document.querySelectorAll('#queueTable th[data-col]'));
   if (!ths.length) return;
 
   _hasCustomColumnWidths = Object.keys(_idealColumnWidths).length > 0;
@@ -12792,49 +13131,72 @@ function _applyFittedColumnWidths() {
   const available = Math.floor(container.clientWidth);
   if (available <= 0) return;
   _lastFittedQueueWidth = available;
-  const MIN = 40;
-  const effectiveMin = Math.max(1, Math.min(MIN, Math.floor(available / ths.length)));
 
-  const entries = [];
-  let total = 0;
-  ths.forEach(th => {
+  const hasLegacyPx = ths.some(th => {
+    const saved = _idealColumnWidths[th.dataset.col];
+    return typeof saved === 'number' && Number.isFinite(saved) && saved > 1;
+  });
+  const legacyRefPx = Math.max(available, 1280);
+
+  const rawEntries = ths.map(th => {
     const col = th.dataset.col;
     const saved = _idealColumnWidths[col];
     const fallbackRatio = _DEFAULT_QUEUE_COL_RATIOS[col] ?? (1 / ths.length);
-    const ideal = typeof saved === 'number' && Number.isFinite(saved) && saved > 0
-      ? saved
-      : fallbackRatio * available;
-    entries.push({ th, col, ideal });
-    total += ideal;
+    let weight;
+    if (hasLegacyPx) {
+      if (typeof saved === 'number' && Number.isFinite(saved) && saved > 1) weight = saved;
+      else if (typeof saved === 'number' && Number.isFinite(saved) && saved > 0) weight = saved * legacyRefPx;
+      else weight = fallbackRatio * legacyRefPx;
+    } else if (typeof saved === 'number' && Number.isFinite(saved) && saved > 0) {
+      weight = saved;
+    } else {
+      weight = fallbackRatio;
+    }
+    return { th, col, weight, minWidth: _getQueueColMinWidth(col) };
   });
-  if (total <= 0) return;
 
-  if (total <= available) {
-    const floored = entries.map(entry => Math.max(effectiveMin, Math.floor(entry.ideal)));
-    const sum = floored.reduce((acc, value) => acc + value, 0);
-    if (sum <= available) {
-      entries.forEach(({ th }, index) => { th.style.width = floored[index] + 'px'; });
-      return;
+  const totalBaseMin = rawEntries.reduce((acc, entry) => acc + entry.minWidth, 0);
+  if (totalBaseMin > available && totalBaseMin > 0) {
+    const minScale = available / totalBaseMin;
+    let scaledMinSum = 0;
+    for (const entry of rawEntries) {
+      entry.minWidth = Math.max(1, Math.floor(entry.minWidth * minScale));
+      scaledMinSum += entry.minWidth;
+    }
+    while (scaledMinSum > available) {
+      let reduced = false;
+      for (const entry of rawEntries) {
+        if (scaledMinSum <= available) break;
+        if (entry.minWidth > 1) {
+          entry.minWidth--;
+          scaledMinSum--;
+          reduced = true;
+        }
+      }
+      if (!reduced) break;
     }
   }
 
-  const widths = new Array(entries.length).fill(0);
-  const locked = new Array(entries.length).fill(false);
-  let lockedSum = 0;
-  let unlockedTotal = total;
+  const totalWeight = rawEntries.reduce((acc, entry) => acc + entry.weight, 0);
+  if (totalWeight <= 0) return;
 
-  while (true) {
+  const widths = new Array(rawEntries.length).fill(0);
+  const locked = new Array(rawEntries.length).fill(false);
+  let lockedSum = 0;
+  let unlockedWeight = totalWeight;
+
+  for (let pass = 0; pass <= rawEntries.length; pass++) {
     const remainingBudget = available - lockedSum;
-    if (remainingBudget <= 0 || unlockedTotal <= 0) break;
+    if (remainingBudget <= 0 || unlockedWeight <= 0) break;
     let newlyLocked = false;
-    for (let i = 0; i < entries.length; i++) {
+    for (let i = 0; i < rawEntries.length; i++) {
       if (locked[i]) continue;
-      const scaled = (entries[i].ideal / unlockedTotal) * remainingBudget;
-      if (scaled <= effectiveMin) {
+      const scaled = (rawEntries[i].weight / unlockedWeight) * remainingBudget;
+      if (scaled <= rawEntries[i].minWidth) {
         locked[i] = true;
-        widths[i] = effectiveMin;
-        lockedSum += effectiveMin;
-        unlockedTotal -= entries[i].ideal;
+        widths[i] = rawEntries[i].minWidth;
+        lockedSum += rawEntries[i].minWidth;
+        unlockedWeight -= rawEntries[i].weight;
         newlyLocked = true;
       }
     }
@@ -12842,14 +13204,14 @@ function _applyFittedColumnWidths() {
       let distributed = 0;
       let targetIndex = -1;
       let maxUnlockedWidth = -1;
-      for (let i = 0; i < entries.length; i++) {
+      for (let i = 0; i < rawEntries.length; i++) {
         if (locked[i]) continue;
-        const width = Math.floor((entries[i].ideal / unlockedTotal) * remainingBudget);
+        const width = Math.max(rawEntries[i].minWidth, Math.floor((rawEntries[i].weight / unlockedWeight) * remainingBudget));
         widths[i] = width;
         distributed += width;
-        if (entries[i].col === 'filename') {
+        if (rawEntries[i].col === 'filename') {
           targetIndex = i;
-        } else if (targetIndex === -1 || (entries[targetIndex].col !== 'filename' && width > maxUnlockedWidth)) {
+        } else if (targetIndex === -1 || (rawEntries[targetIndex].col !== 'filename' && width > maxUnlockedWidth)) {
           maxUnlockedWidth = width;
           targetIndex = i;
         }
@@ -12860,25 +13222,38 @@ function _applyFittedColumnWidths() {
     }
   }
 
-  const finalSum = widths.reduce((acc, value) => acc + value, 0);
-  if (finalSum > available && entries.length > 0) {
-    const scaleDown = available / finalSum;
-    let adjustedSum = 0;
-    for (let i = 0; i < widths.length; i++) {
-      widths[i] = Math.floor(widths[i] * scaleDown);
-      adjustedSum += widths[i];
+  let finalSum = widths.reduce((acc, value) => acc + value, 0);
+  if (finalSum < available && rawEntries.length > 0) {
+    const filenameIdx = rawEntries.findIndex(entry => entry.col === 'filename');
+    widths[filenameIdx >= 0 ? filenameIdx : 0] += available - finalSum;
+    finalSum = available;
+  } else if (finalSum > available && rawEntries.length > 0) {
+    let excess = finalSum - available;
+    for (let i = 0; i < widths.length && excess > 0; i++) {
+      const slack = widths[i] - rawEntries[i].minWidth;
+      if (slack > 0) {
+        const take = Math.min(slack, excess);
+        widths[i] -= take;
+        excess -= take;
+      }
     }
-    const extra = available - adjustedSum;
-    if (extra > 0) widths[0] += extra;
+    if (excess > 0) {
+      const scaleDown = available / (available + excess);
+      let adjustedSum = 0;
+      for (let i = 0; i < widths.length; i++) {
+        widths[i] = Math.max(1, Math.floor(widths[i] * scaleDown));
+        adjustedSum += widths[i];
+      }
+      const extra = available - adjustedSum;
+      if (extra > 0) widths[0] += extra;
+    }
   }
 
-  entries.forEach(({ th }, index) => {
+  rawEntries.forEach(({ th }, index) => {
     th.style.width = widths[index] + 'px';
   });
 }
 
-// to the new viewport so the user never has to drag the window wider just to
-// see a hidden column.
 let _columnRefitTimer = null;
 window.addEventListener('resize', () => {
   clearTimeout(_columnRefitTimer);
@@ -12896,14 +13271,21 @@ function setupColumnResizing() {
       e.stopPropagation();
 
       const startX = e.clientX;
-      const startWidth = th.getBoundingClientRect().width;
+      const startWidths = {};
+      headers.forEach(h => {
+        const rectW = h.getBoundingClientRect().width;
+        if (rectW > 0) startWidths[h.dataset.col] = rectW;
+      });
+      const startWidth = startWidths[th.dataset.col] || th.getBoundingClientRect().width;
+      const minDragWidth = _getQueueColMinWidth(th.dataset.col);
+      let draggedWidth = startWidth;
       resizer.classList.add('dragging');
       document.body.classList.add('col-resizing');
 
       const onMove = (ev) => {
         const delta = ev.clientX - startX;
-        const newWidth = Math.max(40, startWidth + delta);
-        th.style.width = newWidth + 'px';
+        draggedWidth = Math.max(minDragWidth, startWidth + delta);
+        th.style.width = draggedWidth + 'px';
       };
 
       const onUp = () => {
@@ -12912,7 +13294,7 @@ function setupColumnResizing() {
         window.removeEventListener('blur', onUp);
         resizer.classList.remove('dragging');
         document.body.classList.remove('col-resizing');
-        saveDraggedColumnWidth(th.dataset.col, th.getBoundingClientRect().width);
+        saveDraggedColumnWidth(th.dataset.col, draggedWidth, startWidths);
       };
 
       document.addEventListener('mousemove', onMove);

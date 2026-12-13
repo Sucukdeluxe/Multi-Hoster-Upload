@@ -1069,6 +1069,8 @@
     ['Proxy-Auth/Whitelist fehlt - bitte die Server-IP beim Proxy-Anbieter freischalten oder Zugangsdaten (user:pass@ip:port) angeben.', 'Proxy auth/whitelist missing - please whitelist the server IP at your proxy provider or provide credentials (user:pass@ip:port).'],
     ['Importiere…', 'Importing…'],
     ['Keine gültigen Proxys gefunden.', 'No valid proxies found.'],
+    ['Keine gültigen Proxy-Einträge erkannt. Gespeicherte Proxy-Liste wurde nicht überschrieben.', 'No valid proxy entries detected. Saved proxy list was not overwritten.'],
+    ['Ungültige Einstellungen', 'Invalid settings'],
     ['MDD-Proxy-Liste nicht gefunden.', 'MDD proxy list not found.'],
     ['Mega Proxy-Schwarm (prüfe Proxys…)', 'Mega Proxy Swarm (testing proxies…)'],
     ['Download-Modus, Proxys und CloudDrop-Bridge', 'Download mode, proxies and CloudDrop Bridge'],

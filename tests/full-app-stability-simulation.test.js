@@ -904,3 +904,329 @@ test('updater.parseLatestYml respects external AbortSignal and internal timeout 
   t.mock.timers.tick(15_001);
   await assert.rejects(() => timeoutPromise, /Zeitüberschreitung/);
 });
+
+test('CloudLogSync _configure() and start() auto-schedule pre-existing pending documents', async (t) => {
+  const createFixtureDir = async (prefix, docId, text) => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), prefix));
+    t.after(() => fsp.rm(dir, { recursive: true, force: true }));
+    const sourceHash = crypto.createHash('sha256').update(`src-${docId}`).digest('hex');
+    const contentHash = crypto.createHash('sha256').update(text).digest('hex');
+    await fsp.writeFile(path.join(dir, `${docId}.json`), JSON.stringify({
+      id: docId,
+      accountId: 'acc_auto',
+      folderId: 'fld_auto',
+      source: sourceHash,
+      filename: 'pending-upload.txt',
+      content: text,
+      contentHash,
+      remoteId: null,
+      syncedHash: null,
+      lastSyncedAt: 0,
+      createdAt: 1000
+    }));
+    return { dir, contentHash };
+  };
+
+  const makeMockApi = (writes) => {
+    let seq = 0;
+    return {
+      async identify() {
+        return { accountId: 'acc_auto', folderName: 'logs', ip: '198.51.100.10' };
+      },
+      async ensureFolder() {
+        return 'fld_auto';
+      },
+      async createFile(_folderId, filename) {
+        seq += 1;
+        return `rem_${seq}_${filename.startsWith('fileuploader-connection') ? 'probe' : 'doc'}`;
+      },
+      async writeFile(remoteId, content) {
+        writes.push({ remoteId, content });
+      },
+      async readFile() {
+        return { content: '' };
+      }
+    };
+  };
+
+  const waitUntil = async (predicate, timeoutMs = 1500) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (predicate()) return;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.fail('Timed out waiting for scheduled CloudLogSync flush');
+  };
+
+  const docId1 = '44444444-4444-4444-8444-444444444444';
+  const fix1 = await createFixtureDir('mhu-cloudsync-cfg-', docId1, 'pending-via-configure\n');
+  const writes1 = [];
+  let saved1 = { enabled: false };
+  const sync1 = new CloudLogSync({
+    directory: fix1.dir,
+    delayMs: 10,
+    loadSettings: () => saved1,
+    saveSettings: async (next) => { saved1 = { ...saved1, ...next }; },
+    apiFactory: () => makeMockApi(writes1)
+  });
+  t.after(() => sync1.close());
+
+  await sync1.configure({ apiKey: 'cd_test_configure_key', enabled: true });
+  await waitUntil(() => sync1.documents.get(docId1)?.syncedHash === fix1.contentHash);
+  assert.equal(writes1.some((w) => w.content === 'pending-via-configure\n'), true);
+
+  const docId2 = '55555555-5555-4555-8555-555555555555';
+  const fix2 = await createFixtureDir('mhu-cloudsync-start-', docId2, 'pending-via-start\n');
+  const writes2 = [];
+  let saved2 = { enabled: true, apiKey: 'cd_test_start_key' };
+  const sync2 = new CloudLogSync({
+    directory: fix2.dir,
+    delayMs: 10,
+    loadSettings: () => saved2,
+    saveSettings: async (next) => { saved2 = { ...saved2, ...next }; },
+    apiFactory: () => makeMockApi(writes2)
+  });
+  t.after(() => sync2.close());
+
+  await sync2.start();
+  await waitUntil(() => sync2.documents.get(docId2)?.syncedHash === fix2.contentHash);
+  assert.equal(writes2.some((w) => w.content === 'pending-via-start\n'), true);
+});
+
+test('ConfigStore raw-byte splice appendHistory roundtrips cleanly and _loadImpl falls back to .bak on non-object JSON', async (t) => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-cfgstore-v108-'));
+  t.after(() => fsp.rm(tmpDir, { recursive: true, force: true }));
+
+  const store = new ConfigStore({ isPackaged: true, getPath: () => tmpDir });
+  await store.init();
+  assert.equal(store._historyMigrated, true);
+
+  const entry1 = { id: 'h-1', timestamp: '2026-12-13T10:00:00.000Z', files: [{ name: 'clip-1.mkv' }] };
+  const entry2 = { id: 'h-2', timestamp: '2026-12-13T10:01:00.000Z', files: [{ name: 'Straße & Über-Äpfel.mkv' }] };
+  const entry3 = { id: 'h-3', timestamp: '2026-12-13T10:02:00.000Z', files: [{ name: 'final.mp4' }] };
+
+  await store.appendHistory(entry1);
+  await store.appendHistory(entry2);
+  await store.appendHistory(entry3);
+
+  const rawHistory = JSON.parse(await fsp.readFile(store.historyPath, 'utf8'));
+  assert.deepEqual(rawHistory, [entry1, entry2, entry3]);
+  assert.deepEqual(await store.loadHistory(), [entry1, entry2, entry3]);
+
+  await fsp.writeFile(store.historyPath, '  [  ]  \n', 'utf8');
+  await store.appendHistory(entry1);
+  await store.appendHistory(entry2);
+  assert.deepEqual(JSON.parse(await fsp.readFile(store.historyPath, 'utf8')), [entry1, entry2]);
+
+  const tmpDir2 = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-cfgstore-nonobj-'));
+  t.after(() => fsp.rm(tmpDir2, { recursive: true, force: true }));
+
+  const validBak = {
+    hosters: { 'byse.sx': [{ id: 'bak-id-1', enabled: true, authType: 'api', apiKey: 'bak-key-1' }] },
+    hosterSettings: {},
+    globalSettings: { language: 'en' },
+    history: [],
+    rotationCursors: {}
+  };
+
+  for (const badPayload of ['null', '[]', '"string-only"', '42']) {
+    const store2 = new ConfigStore({ isPackaged: true, getPath: () => tmpDir2 });
+    await fsp.writeFile(store2.filePath, badPayload, 'utf8');
+    await fsp.writeFile(`${store2.filePath}.bak`, JSON.stringify(validBak), 'utf8');
+    const loaded = store2.load();
+    assert.equal(loaded.globalSettings.language, 'en');
+    assert.equal(loaded.hosters['byse.sx'][0].id, 'bak-id-1');
+  }
+});
+
+test('log-rotation preserves .3 backup when .1 is locked during staging', async (t) => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-logrot-lock1-'));
+  t.after(() => fsp.rm(tmpDir, { recursive: true, force: true }));
+
+  const logPath = path.join(tmpDir, 'app.log');
+  const b1 = getRotatedLogPath(logPath, 1);
+  const b2 = getRotatedLogPath(logPath, 2);
+  const b3 = getRotatedLogPath(logPath, 3);
+
+  await fsp.writeFile(logPath, 'L'.repeat(200));
+  await fsp.writeFile(b1, 'backup-one');
+  await fsp.writeFile(b2, 'backup-two');
+  await fsp.writeFile(b3, 'backup-three');
+
+  const originalRenameSync = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (path.resolve(String(from)) === path.resolve(b1)) {
+      const err = new Error('EBUSY: .1 locked');
+      err.code = 'EBUSY';
+      throw err;
+    }
+    return originalRenameSync.call(fs, from, to);
+  };
+  try {
+    assert.equal(maybeRotateLogFile(logPath, 50, 3), false);
+  } finally {
+    fs.renameSync = originalRenameSync;
+  }
+
+  assert.equal(await fsp.readFile(logPath, 'utf8'), 'L'.repeat(200));
+  assert.equal(await fsp.readFile(b1, 'utf8'), 'backup-one');
+  assert.equal(await fsp.readFile(b2, 'utf8'), 'backup-two');
+  assert.equal(await fsp.readFile(b3, 'utf8'), 'backup-three');
+});
+
+test('SourceFileCleanup restores file on mid-rename TOCTOU lease activation', async (t) => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-toctou-'));
+  t.after(() => fsp.rm(tmpDir, { recursive: true, force: true }));
+
+  const sourcePath = path.join(tmpDir, 'episode.mkv');
+  await fsp.writeFile(sourcePath, Buffer.from('original-video-bytes'));
+
+  let cleanupRef = null;
+  let injectedLease = false;
+  const wrappedFs = {
+    promises: {
+      ...fs.promises,
+      rename: async (from, to) => {
+        await fs.promises.rename(from, to);
+        if (!injectedLease && path.resolve(String(from)) === path.resolve(sourcePath)) {
+          injectedLease = true;
+          await cleanupRef.registerGroups([{
+            token: 'tok-concurrent',
+            file: sourcePath,
+            requiredHosters: ['voe.sx'],
+            jobs: [{ jobId: 'j-2', hoster: 'voe.sx', status: 'pending' }]
+          }]);
+        }
+      }
+    }
+  };
+
+  const journalEntries = new Map();
+  const audits = [];
+  const cleanup = createSourceFileCleanup({
+    fs: wrappedFs,
+    path,
+    isEnabled: () => true,
+    audit: (ev) => { audits.push(ev); return true; },
+    journal: {
+      async plan(entry) { journalEntries.set(entry.token, entry); },
+      async clear(token) { journalEntries.delete(token); }
+    }
+  });
+  cleanupRef = cleanup;
+
+  await cleanup.registerGroups([{
+    token: 'tok-toctou',
+    file: sourcePath,
+    requiredHosters: ['byse.sx'],
+    jobs: [{ jobId: 'j-1', hoster: 'byse.sx', status: 'pending' }]
+  }]);
+  cleanup.settle({ token: 'tok-toctou', jobId: 'j-1', hoster: 'byse.sx', file: sourcePath, status: 'done' });
+  await cleanup.finishBatch({ historyPersisted: true, queuePersisted: true });
+
+  assert.equal(injectedLease, true);
+  assert.equal(fs.existsSync(sourcePath), true);
+  assert.equal(await fsp.readFile(sourcePath, 'utf8'), 'original-video-bytes');
+  assert.equal(journalEntries.size, 0);
+  assert.equal(audits.some((a) => a.outcome === 'blocked' && a.trigger === 'active-source-lease'), true);
+});
+
+test('MegaSmartProxy supports private gateway >64 ports, O(1) cached getStats, and sibling-abort non-ban', async (t) => {
+  const gatewayLines = [];
+  for (let p = 10001; p <= 10100; p += 1) {
+    gatewayLines.push(`http://10.20.30.40:${p}`);
+  }
+  const gwManager = new MegaSmartProxyManager({
+    rawProxyConfig: gatewayLines.join('\n'),
+    useDefaultProxyLists: false,
+    usePublicProxyFallback: false
+  });
+  t.after(() => gwManager.close());
+
+  assert.equal(gwManager.proxies.size, 100);
+  const firstKey = Array.from(gwManager.proxies.keys())[0];
+  gwManager.markSuccess(firstKey, { bytes: 50 * 1024 * 1024, elapsedMs: 1000, ttfbMs: 40 });
+  const snap1 = gwManager.getStats();
+  const snap2 = gwManager.getStats();
+  assert.equal(snap1, snap2);
+  assert.equal(snap1.total, 100);
+  assert.equal(snap1.verifiedHealthy, 1);
+  assert.ok(snap1.aggregateBps > 0);
+
+  gwManager.blockProxy(firstKey, 'http_509');
+  const snap3 = gwManager.getStats();
+  assert.notEqual(snap3, snap1);
+  assert.equal(snap3.blocked, 1);
+  assert.equal(snap3.banned509, 1);
+  assert.equal(snap3.verifiedHealthy, 0);
+
+  let resolveHeldArrived;
+  const heldArrived = new Promise((resolve) => { resolveHeldArrived = resolve; });
+  let resolveSiblingRelease;
+  const siblingRelease = new Promise((resolve) => { resolveSiblingRelease = resolve; });
+  const heldResList = [];
+
+  const proxyServer = createTrackedHttpServer((req, res) => {
+    const reqUrl = String(req.url || '');
+    if (reqUrl.includes('/slow-abort')) {
+      heldResList.push(res);
+      resolveHeldArrived();
+      return;
+    }
+    if (reqUrl.includes('/sibling-ok')) {
+      siblingRelease.then(() => {
+        if (!res.destroyed) {
+          res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': '10' });
+          res.end('SIBLING_OK');
+        }
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const proxyPort = await proxyServer.listen();
+  t.after(() => proxyServer.close());
+  t.after(() => {
+    for (const r of heldResList) {
+      try { r.destroy(); } catch {}
+    }
+  });
+
+  const sibManager = new MegaSmartProxyManager({
+    rawProxyConfig: `http://127.0.0.1:${proxyPort}`,
+    useDefaultProxyLists: false,
+    usePublicProxyFallback: false,
+    maxInFlightPerProxy: 2
+  });
+  t.after(() => sibManager.close());
+
+  const p1 = sibManager.acquireProxy();
+  const p2 = sibManager.acquireProxy();
+  assert.ok(p1 && p2);
+  assert.equal(p1.key, p2.key);
+  assert.equal(sibManager.inFlightCounts.get(p1.key), 2);
+
+  const ac1 = new AbortController();
+  const req1Promise = sibManager.openProxyChunkStream('http://cdn.test/slow-abort', p1, { signal: ac1.signal });
+  const req2Promise = sibManager.openProxyChunkStream('http://cdn.test/sibling-ok', p2);
+
+  await heldArrived;
+  await new Promise((r) => setTimeout(r, 25));
+  ac1.abort();
+
+  await assert.rejects(() => req1Promise, (err) => err && (err.name === 'AbortError' || /abort/i.test(String(err.message))));
+  resolveSiblingRelease();
+
+  const res2 = await req2Promise;
+  const chunks = [];
+  for await (const chunk of res2.body) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  res2.release(true);
+
+  assert.equal(Buffer.concat(chunks).toString('utf8'), 'SIBLING_OK');
+  assert.equal(sibManager.blockedUntil.size, 0);
+  assert.equal(sibManager.softExcludedUntil.size, 0);
+  assert.equal(sibManager.inFlightCounts.get(p1.key) || 0, 0);
+});

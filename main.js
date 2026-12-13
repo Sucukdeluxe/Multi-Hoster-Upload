@@ -35,7 +35,7 @@ const ClouddropUploader = require('./lib/clouddrop-upload');
 const { CloudLogSync } = require('./lib/cloud-log-sync');
 const { checkForUpdate, prepareUpdate, verifyPreparedUpdate, launchVerifiedUpdate, launchPreparedUpdate, cleanupPreparedUpdate, sweepStaleUpdateDirs, abortUpdate, createUpdateAnnouncementState } = require('./lib/updater');
 const backupCrypto = require('./lib/backup-crypto');
-const { downloadOnlineBackup, downloadRecoveryPublicKey, normalizeOnlineBackupRetention } = require('./lib/online-backup');
+const { createOnlineBackupAsync, downloadOnlineBackup, downloadRecoveryPublicKey, normalizeOnlineBackupRetention } = require('./lib/online-backup');
 const { createOnlineBackupKeyring } = require('./lib/online-backup-keyring');
 const { createOnlineBackupManager } = require('./lib/online-backup-manager');
 const { createPortableSettingsSnapshot, prepareImportedSettings } = require('./lib/settings-backup');
@@ -47,7 +47,7 @@ const { hosterLogToFileEnabled } = require('./lib/log-policy');
 const { formatUploadLogLine, iterateUploadLogEntries, summarizeBatchPlan, formatUploadPlanLogLine } = require('./lib/upload-log');
 const { createInternalLogPathResolver, createInternalLogWriter, createUploadAuditWriter, createBufferedInternalLogFlusher, getLogOpenDirectory } = require('./lib/upload-audit');
 const { selectOrphanTmps } = require('./lib/orphan-tmp');
-const { sanitizeConfig, buildSupportBundleText, collectSecretValues, redactLogText, scrubProxyCredentials, valueScrub, collectFile, collectFileSnapshot, REDACTED } = require('./lib/support-bundle');
+const { sanitizeConfig, buildSupportBundleText, collectSecretValues, compileRedactor, applyPatternRedaction, redactLogText, scrubProxyCredentials, valueScrub, collectFile, collectFileSnapshot, REDACTED } = require('./lib/support-bundle');
 const webhookNotify = require('./lib/webhook-notify');
 const { buildWebhookRequest, isAllAborted } = webhookNotify;
 const stats = require('./lib/stats');
@@ -273,6 +273,34 @@ function redactBridgeMessage(value) {
 }
 
 let _cachedRedactionProxyUrlInput = { url: '', proxies: '', legacy: '', urls: [] };
+let _cachedMainRedactorConfig = null;
+let _cachedMainRedactor = null;
+
+function getCachedMainSecretRedactor() {
+  try {
+    const cfg = configStore?._cache;
+    if (!cfg || typeof cfg !== 'object') return null;
+    if (cfg === _cachedMainRedactorConfig && _cachedMainRedactor) {
+      return _cachedMainRedactor;
+    }
+    const redactionConfig = {
+      hosters: cfg.hosters,
+      globalSettings: cfg.globalSettings
+        ? {
+            ...cfg.globalSettings,
+            pendingQueue: null,
+            uploadRecovery: null
+          }
+        : undefined
+    };
+    const secrets = collectSecretValues(redactionConfig);
+    _cachedMainRedactor = compileRedactor(secrets, { keepUsername: false, redactPaths: false });
+    _cachedMainRedactorConfig = cfg;
+    return _cachedMainRedactor;
+  } catch {
+    return null;
+  }
+}
 
 function getConfiguredProxyUrlsForRedaction() {
   try {
@@ -326,6 +354,10 @@ function redactUploadManagerLogMessage(value, extraProxyUrls) {
     raw = String(value);
   }
   if (!raw) return '';
+  const redactor = getCachedMainSecretRedactor();
+  let text = redactor && typeof redactor.replaceSecrets === 'function'
+    ? redactor.replaceSecrets(raw, REDACTED)
+    : raw;
   const configuredUrls = getConfiguredProxyUrlsForRedaction();
   let proxyUrls = configuredUrls;
   if (Array.isArray(extraProxyUrls) && extraProxyUrls.length > 0) {
@@ -333,15 +365,16 @@ function redactUploadManagerLogMessage(value, extraProxyUrls) {
   } else if (typeof extraProxyUrls === 'string' && extraProxyUrls.trim()) {
     proxyUrls = [...configuredUrls, extraProxyUrls.trim()];
   }
-  const base = redactBridgeMessage(raw)
-    .replace(/(mega:\/\/[^\s#]+)#[^\s"'`<>]+/gi, '$1#[redacted]')
-    .replace(/(https?:\/\/mega\.(?:nz|co\.nz)\/[^\s#]+)#[^\s"'`<>]+/gi, '$1#[redacted]')
-    .replace(/#!(?:F!)?([A-Za-z0-9_-]+)![A-Za-z0-9_-]+/g, '#!$1![redacted]');
-  return scrubProxyCredentials(base, {
+  text = scrubProxyCredentials(text, {
     keepUsername: false,
     authReplacement: '[redacted]',
     proxyUrls
   });
+  text = redactBridgeMessage(text)
+    .replace(/(mega:\/\/[^\s#]+)#[^\s"'`<>]+/gi, '$1#[redacted]')
+    .replace(/(https?:\/\/mega\.(?:nz|co\.nz)\/[^\s#]+)#[^\s"'`<>]+/gi, '$1#[redacted]')
+    .replace(/#!(?:F!)?([A-Za-z0-9_-]+)![A-Za-z0-9_-]+/g, '#!$1![redacted]');
+  return applyPatternRedaction(text, { keepUsername: false, redactPaths: false });
 }
 
 function logCloudDropBridge(level, message, err) {
@@ -678,7 +711,28 @@ function prepareIncomingMegaBridgeSettings(incomingMega, existingMega) {
   };
 }
 
-function prepareIncomingMegaSettings(incomingMega, existingMega) {
+function validateIncomingMegaProxyReplacement(incomingMega) {
+  if (!incomingMega || typeof incomingMega !== 'object') return { ok: true };
+  const proxiesAction = normalizeProxyAction(incomingMega.customProxiesAction);
+  if (proxiesAction !== 'replace') return { ok: true };
+  const rawReplacement = typeof incomingMega.customProxiesInput === 'string'
+    ? incomingMega.customProxiesInput
+    : (typeof incomingMega.customProxiesEnc === 'string' ? incomingMega.customProxiesEnc : '');
+  const normalized = normalizeIncomingProxyText(rawReplacement);
+  if (!normalized) return { ok: true };
+  const summary = summarizeProxyText(normalized);
+  if (summary.validCount === 0 && summary.listUrlCount === 0 && summary.invalidCount > 0) {
+    return {
+      ok: false,
+      code: 'INVALID_PROXY_LIST',
+      invalidCount: summary.invalidCount,
+      error: 'Keine gültigen Proxy-Einträge erkannt. Gespeicherte Proxy-Liste wurde nicht überschrieben.'
+    };
+  }
+  return { ok: true };
+}
+
+function prepareIncomingMegaSettings(incomingMega, existingMega, options = {}) {
   const existing = existingMega && typeof existingMega === 'object' ? existingMega : {};
   const basePrepared = prepareIncomingMegaBridgeSettings(incomingMega, existing);
   if (!basePrepared || typeof basePrepared !== 'object') return basePrepared;
@@ -697,6 +751,15 @@ function prepareIncomingMegaSettings(incomingMega, existingMega) {
     clearCustomProxies = true;
     proxiesChangedExplicitly = true;
   } else if (proxiesAction === 'replace') {
+    if (options.allowInvalidProxyReplacement !== true) {
+      const check = validateIncomingMegaProxyReplacement(src);
+      if (!check.ok) {
+        const err = new Error(check.error);
+        err.code = check.code;
+        err.invalidCount = check.invalidCount;
+        throw err;
+      }
+    }
     const rawReplacement = typeof src.customProxiesInput === 'string'
       ? src.customProxiesInput
       : (typeof src.customProxiesEnc === 'string' ? src.customProxiesEnc : '');
@@ -1397,6 +1460,7 @@ const onlineBackupKeyring = createOnlineBackupKeyring({
 });
 const onlineBackupManager = createOnlineBackupManager({
   loadRecoveryPublicKey: downloadRecoveryPublicKey,
+  createBackup: createOnlineBackupAsync,
   keyring: onlineBackupKeyring,
   loadSettings: async () => {
     await waitForConfigStoreWrites();
@@ -2045,20 +2109,32 @@ function _validateWebhookTargetUrl(url) {
     return webhookNotify.validateWebhookUrl(url);
   }
   const trimmed = String(url || '').trim();
-  if (!trimmed) throw new Error('Ungültige Webhook-URL');
+  if (!trimmed) return { ok: false, error: 'Webhook-URL fehlt', isDiscord: false };
   let parsed;
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error('Ungültige Webhook-URL');
+    return { ok: false, error: 'Ungültige Webhook-URL', isDiscord: false };
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('Ungültige Webhook-URL (nur http/https erlaubt)');
+    return { ok: false, error: 'Ungültige Webhook-URL (nur http/https erlaubt)', isDiscord: false };
   }
   if (parsed.username || parsed.password) {
-    throw new Error('Webhook-URL darf keine Zugangsdaten enthalten');
+    return { ok: false, error: 'Webhook-URL darf keine Zugangsdaten enthalten', isDiscord: false };
   }
-  return parsed.toString();
+  return { ok: true, url: parsed.toString(), isDiscord: false };
+}
+
+function validateIncomingWebhookUrl(globalSettings) {
+  if (!globalSettings || typeof globalSettings !== 'object') return { ok: true };
+  if (!Object.prototype.hasOwnProperty.call(globalSettings, 'webhookUrl')) return { ok: true };
+  const raw = typeof globalSettings.webhookUrl === 'string' ? globalSettings.webhookUrl.trim() : '';
+  if (!raw) return { ok: true };
+  const validated = _validateWebhookTargetUrl(raw);
+  if (!validated || !validated.ok || typeof validated.url !== 'string') {
+    return { ok: false, error: (validated && validated.error) || 'Ungültige Webhook-URL' };
+  }
+  return { ok: true, url: validated.url };
 }
 
 async function _postWebhookWithRetry(req, maxAttempts) {
@@ -2101,9 +2177,14 @@ async function sendBatchWebhook(summary, durationSec, extra) {
   try {
     const gs = configStore.load().globalSettings || {};
     const url = String(gs.webhookUrl || '').trim();
-    if (!url || !/^https?:\/\//i.test(url)) return { ok: false, skipped: true };
-    const validatedUrl = _validateWebhookTargetUrl(url);
-    const req = buildWebhookRequest(validatedUrl, summary, {
+    if (!url) return { ok: false, skipped: true };
+    const validated = _validateWebhookTargetUrl(url);
+    if (!validated || !validated.ok || typeof validated.url !== 'string') {
+      const errMsg = _scrubWebhookErrorText((validated && validated.error) || 'Ungültige Webhook-URL');
+      debugLog(`webhook: blocked invalid target: ${errMsg}`);
+      return { ok: false, error: errMsg };
+    }
+    const req = buildWebhookRequest(validated.url, summary, {
       durationSec: Math.max(0, Number(durationSec) || 0),
       appVersion: app.getVersion(),
       machineName: require('os').hostname() || 'unknown-host',
@@ -3536,7 +3617,7 @@ function createTray() {
     const candidates = [
       path.join(process.resourcesPath || __dirname, 'assets', 'app_icon.ico'),
       path.join(__dirname, 'assets', 'app_icon.ico'),
-      path.join(__dirname, 'assets', 'icon.png')
+      path.join(__dirname, 'assets', 'app_icon.png')
     ];
     let icon = null;
     for (const p of candidates) {
@@ -3648,7 +3729,7 @@ app.whenReady().then(async () => {
   await configStore.init().catch(error => logError(`config load failed: ${error?.code || error?.message || error}`));
   void _refreshMddProxyInfoAsync();
   void sweepStaleUpdateDirs();
-  statisticsReady = configStore.loadHistory().then(history => uploadStatistics.init(history));
+  statisticsReady = uploadStatistics.init(() => configStore.loadHistory());
   await statisticsReady.catch(error => debugLog(`statistics init failed: ${error.message}`));
   statisticsTimer = setInterval(() => { void uploadStatistics.flush().catch(error => debugLog(`statistics save failed: ${error.message}`)); }, 30000);
   statisticsTimer.unref();
@@ -3917,6 +3998,16 @@ ipcMain.on('clouddrop-bridge:enqueue-reply', (event, payload) => {
 
 ipcMain.handle('save-config', async (_event, config) => {
   assertConfigWriteAllowed();
+  if (config?.globalSettings && typeof config.globalSettings === 'object') {
+    const webhookCheck = validateIncomingWebhookUrl(config.globalSettings);
+    if (!webhookCheck.ok) {
+      return { ok: false, error: webhookCheck.error };
+    }
+    const proxyCheck = validateIncomingMegaProxyReplacement(config.globalSettings.mega);
+    if (!proxyCheck.ok) {
+      return { ok: false, error: proxyCheck.error, code: proxyCheck.code, invalidCount: proxyCheck.invalidCount };
+    }
+  }
   let prevMega = null;
   await configStore.save((current) => {
     const existingGlobal = current.globalSettings || {};
@@ -4014,7 +4105,9 @@ ipcMain.handle('prune-history', async (_event, payload) => {
   const retention = payload && payload.retention;
   const dryRun = !!(payload && payload.dryRun);
   if (!dryRun) assertConfigWriteAllowed();
-  return configStore.pruneHistory(retention, { dryRun });
+  const result = await configStore.pruneHistory(retention, { dryRun });
+  if (!dryRun) _invalidateMegaHistoryDupMap();
+  return result;
 });
 
 ipcMain.handle('save-text-file', async (_event, defaultName, content, filters) => {
@@ -4462,7 +4555,7 @@ ipcMain.handle('start-upload', async (_event, payload) => {
       skipped: 0,
       files: []
     }, skippedJobs);
-    try { await configStore.appendHistory(skippedSummary); _megaDuplicateMapCache = null; } catch (error) {
+    try { await configStore.appendHistory(skippedSummary); _recordMegaDuplicatesFromBatch(skippedSummary); } catch (error) {
       debugLog(`appendHistory for skipped jobs failed: ${error.message}`);
     }
     setImmediate(() => safeSend('upload-batch-done', skippedSummary));
@@ -4646,7 +4739,9 @@ ipcMain.handle('start-upload', async (_event, payload) => {
       });
     }
     if (data.status === 'done' && data.result) {
-      _invalidateUploadLogEvidenceCache();
+      _uploadLogEvidenceCache = null;
+      _uploadLogEvidenceGeneration++;
+      _recordMegaDuplicateJobDone(data.fileName, data.hoster);
       const link = data.result.download_url || data.result.embed_url || data.result.file_code || '';
       if (link) {
         if (shouldLogHosterToFile(data.hoster)) {
@@ -4799,7 +4894,7 @@ ipcMain.handle('start-upload', async (_event, payload) => {
       ? Math.round((Date.now() - _thisManager.startTime) / 1000)
       : 0;
     let historyPersisted = true;
-    try { await configStore.appendHistory(summary); _megaDuplicateMapCache = null; } catch (err) {
+    try { await configStore.appendHistory(summary); _recordMegaDuplicatesFromBatch(summary); } catch (err) {
       historyPersisted = false;
       debugLog(`appendHistory failed: ${err.message}`);
     }
@@ -5084,10 +5179,12 @@ ipcMain.handle('test-webhook', async (event, payload) => {
   }
   const target = (typeof payload === 'string' ? payload : (payload && payload.url) || '').trim();
   const mention = (payload && typeof payload === 'object' && payload.mention) || '';
-  if (!target || !/^https?:\/\//i.test(target)) return { ok: false, error: 'Ungültige URL (muss mit http(s):// beginnen)' };
+  const validated = _validateWebhookTargetUrl(target);
+  if (!validated || !validated.ok || typeof validated.url !== 'string') {
+    return { ok: false, error: (validated && validated.error) || 'Ungültige Webhook-URL' };
+  }
   try {
-    const validatedTarget = _validateWebhookTargetUrl(target);
-    const req = buildWebhookRequest(validatedTarget, {
+    const req = buildWebhookRequest(validated.url, {
       total: 3, succeeded: 2, failed: 1,
       files: [{ name: 'test.mkv', results: [
         { hoster: 'voe.sx', status: 'done' },
@@ -5209,6 +5306,7 @@ ipcMain.handle('open-log-folder', async () => {
 ipcMain.handle('clear-history', async () => {
   assertConfigWriteAllowed();
   await configStore.clearHistory();
+  _invalidateMegaHistoryDupMap();
   return true;
 });
 
@@ -5217,6 +5315,7 @@ async function syncImportedRuntime(config, prevMega = null) {
   clearByseStorageCache();
   clearVoeStorageCache();
   _invalidateUploadLogEvidenceCache();
+  _invalidateMegaHistoryDupMap();
   try {
     await cloudLogSync.configure({
       enabled: config.globalSettings?.cloudLogSync?.enabled === true,
@@ -5373,10 +5472,14 @@ ipcMain.handle('import-backup', async (_event, legacyPassword) => {
       imported = await backupCrypto.decryptAsync(buffer, legacyPassword);
     } catch (err) {
       if (err && err.needsPassword) {
-        return { ok: false, needsPassword: true, hint: 'Falls dieses Backup mit der aktuellen Version erzeugt wurde, ist die Datei vermutlich beim Transfer beschädigt worden (z. B. FTP-Text-Modus). Versuch es mit einem Klartext-JSON-Export.' };
+        if (err.passwordProtected) {
+          const message = 'Dieses Backup ist passwortgeschützt. Bitte Backup-Passwort eingeben.';
+          return { ok: false, needsPassword: true, passwordProtected: true, error: message, hint: message };
+        }
+        return { ok: false, needsPassword: true, passwordProtected: false, hint: 'Falls dieses Backup mit der aktuellen Version erzeugt wurde, ist die Datei vermutlich beim Transfer beschädigt worden (z. B. FTP-Text-Modus). Versuch es mit einem Klartext-JSON-Export.' };
       }
       if (legacyPassword) {
-        return { ok: false, needsPassword: true, hint: err && err.message ? err.message : 'Falsches Passwort oder beschädigte Datei' };
+        return { ok: false, needsPassword: true, passwordProtected: Boolean(err && err.passwordProtected), hint: err && err.message ? err.message : 'Falsches Passwort oder beschädigte Datei' };
       }
       _lastImportPath = null;
       return { ok: false, error: err && err.message ? err.message : String(err) };
@@ -5443,6 +5546,52 @@ let _uploadLogEvidenceCache = null;
 let _uploadLogEvidenceInFlight = null;
 let _uploadLogEvidenceGeneration = 0;
 let _megaDuplicateMapCache = null;
+let _megaHistoryDupMap = null;
+let _megaHistoryDupInFlight = null;
+let _megaHistoryDupGeneration = 0;
+
+function _addMegaDuplicateEntry(map, fileName, hoster) {
+  if (!map) return;
+  const key = String(fileName || '').trim().toLowerCase();
+  if (!key) return;
+  const normalizedHoster = String(hoster || '').trim().toLowerCase();
+  if (!normalizedHoster || normalizedHoster === 'clouddrop.cc') return;
+  let hosters = map.get(key);
+  if (!hosters) {
+    hosters = new Set();
+    map.set(key, hosters);
+  }
+  hosters.add(normalizedHoster);
+}
+
+function _recordMegaDuplicateJobDone(fileName, hoster) {
+  if (!fileName || !hoster) return;
+  _addMegaDuplicateEntry(_megaHistoryDupMap, fileName, hoster);
+  if (_megaHistoryDupInFlight) {
+    _megaHistoryDupInFlight.pendingEntries.push({ fileName, hoster });
+  }
+  if (_megaDuplicateMapCache?.map) {
+    _addMegaDuplicateEntry(_megaDuplicateMapCache.map, fileName, hoster);
+  }
+}
+
+function _recordMegaDuplicatesFromBatch(summary) {
+  if (!summary || !Array.isArray(summary.files)) return;
+  for (const file of summary.files) {
+    const name = String(file?.name || '').trim();
+    if (!name) continue;
+    for (const res of Array.isArray(file?.results) ? file.results : []) {
+      if (res?.status !== 'done' || !res.hoster) continue;
+      _recordMegaDuplicateJobDone(name, res.hoster);
+    }
+  }
+}
+
+function _invalidateMegaHistoryDupMap() {
+  _megaHistoryDupMap = null;
+  _megaHistoryDupGeneration++;
+  _megaDuplicateMapCache = null;
+}
 
 function _invalidateUploadLogEvidenceCache() {
   _uploadLogEvidenceCache = null;
@@ -5539,41 +5688,62 @@ async function _getCachedOwnUploadLog() {
   }
 }
 
+async function _getIncrementalMegaHistoryDupMap() {
+  if (_megaHistoryDupMap) return _megaHistoryDupMap;
+  const generation = _megaHistoryDupGeneration;
+  if (_megaHistoryDupInFlight?.generation === generation) return _megaHistoryDupInFlight.promise;
+  const pendingEntries = [];
+  const pending = (async () => {
+    const map = new Map();
+    try {
+      const history = await configStore.loadHistory();
+      for (const batch of Array.isArray(history) ? history : []) {
+        for (const file of Array.isArray(batch?.files) ? batch.files : []) {
+          const name = String(file?.name || '').trim();
+          if (!name) continue;
+          for (const res of Array.isArray(file?.results) ? file.results : []) {
+            if (res?.status !== 'done' || !res.hoster) continue;
+            _addMegaDuplicateEntry(map, name, res.hoster);
+          }
+        }
+      }
+    } catch {}
+    for (const item of pendingEntries) {
+      _addMegaDuplicateEntry(map, item.fileName, item.hoster);
+    }
+    if (generation === _megaHistoryDupGeneration) {
+      _megaHistoryDupMap = map;
+    }
+    return map;
+  })();
+  const inFlight = { generation, promise: pending, pendingEntries };
+  _megaHistoryDupInFlight = inFlight;
+  try {
+    return await pending;
+  } finally {
+    if (_megaHistoryDupInFlight === inFlight) _megaHistoryDupInFlight = null;
+  }
+}
+
 async function _getCachedMegaDuplicateMap() {
   const now = Date.now();
   if (_megaDuplicateMapCache?.expiresAt > now) return _megaDuplicateMapCache.map;
   const generation = _uploadLogEvidenceGeneration;
+  const historyGeneration = _megaHistoryDupGeneration;
+  const historyMap = await _getIncrementalMegaHistoryDupMap();
   const dupMap = new Map();
+  for (const [name, hosters] of historyMap.entries()) {
+    dupMap.set(name, new Set(hosters));
+  }
   try {
     const logEntries = await _getCachedOwnUploadLog();
     for (const entry of logEntries) {
       if (!entry || !entry.fileName) continue;
-      const key = String(entry.fileName).trim().toLowerCase();
-      if (!key) continue;
-      const hoster = String(entry.hoster || '').trim().toLowerCase();
-      if (!hoster || hoster === 'clouddrop.cc') continue;
-      if (!dupMap.has(key)) dupMap.set(key, new Set());
-      dupMap.get(key).add(hoster);
+      _addMegaDuplicateEntry(dupMap, entry.fileName, entry.hoster);
     }
   } catch {}
-  try {
-    const history = await configStore.loadHistory();
-    for (const batch of Array.isArray(history) ? history : []) {
-      for (const file of Array.isArray(batch?.files) ? batch.files : []) {
-        const name = String(file?.name || '').trim().toLowerCase();
-        if (!name) continue;
-        for (const res of Array.isArray(file?.results) ? file.results : []) {
-          if (res?.status !== 'done' || !res.hoster) continue;
-          const hoster = String(res.hoster).trim().toLowerCase();
-          if (!hoster || hoster === 'clouddrop.cc') continue;
-          if (!dupMap.has(name)) dupMap.set(name, new Set());
-          dupMap.get(name).add(hoster);
-        }
-      }
-    }
-  } catch {}
-  if (generation === _uploadLogEvidenceGeneration) {
-    _megaDuplicateMapCache = { map: dupMap, expiresAt: Date.now() + 5000 };
+  if (generation === _uploadLogEvidenceGeneration && historyGeneration === _megaHistoryDupGeneration) {
+    _megaDuplicateMapCache = { map: dupMap, expiresAt: Date.now() + 30000 };
   }
   return dupMap;
 }
@@ -5815,6 +5985,10 @@ ipcMain.handle('get-mega-settings', () => {
 
 ipcMain.handle('save-mega-settings', async (_event, megaSettings) => {
   assertConfigWriteAllowed();
+  const proxyCheck = validateIncomingMegaProxyReplacement(megaSettings);
+  if (!proxyCheck.ok) {
+    return { ok: false, error: proxyCheck.error, code: proxyCheck.code, invalidCount: proxyCheck.invalidCount };
+  }
   let prevMega = null;
   await configStore.saveMegaSettings((existingMega) => {
     prevMega = existingMega ? { ...existingMega } : null;
@@ -6004,7 +6178,7 @@ ipcMain.handle('test-mega-proxies', async (event, opts = {}) => {
   const startedAt = Date.now();
   const reqOpts = opts && typeof opts === 'object' ? opts : {};
   const existingMega = configStore.load().globalSettings?.mega;
-  const effectiveMega = prepareIncomingMegaSettings(reqOpts, existingMega) || {};
+  const effectiveMega = prepareIncomingMegaSettings(reqOpts, existingMega, { allowInvalidProxyReplacement: true }) || {};
   const effectiveSlots = clampMegaInt(effectiveMega.proxyMaxParallelSlots, 32, 4, 64);
   const sampleSize = clampMegaInt(reqOpts.sampleSize ?? reqOpts.maxProbeCount, 40, 4, 100);
   const publicIpPromise = resolveServerPublicIp(controller.signal).catch(() => null);
@@ -6253,12 +6427,20 @@ async function validateUploadLogPath(filePath) {
 
 ipcMain.handle('save-global-settings', async (_event, globalSettings) => {
   assertConfigWriteAllowed();
+  const incomingSnapshot = globalSettings && typeof globalSettings === 'object' ? globalSettings : {};
+  const webhookCheck = validateIncomingWebhookUrl(incomingSnapshot);
+  if (!webhookCheck.ok) {
+    return { ok: false, error: webhookCheck.error };
+  }
+  const proxyCheck = validateIncomingMegaProxyReplacement(incomingSnapshot.mega);
+  if (!proxyCheck.ok) {
+    return { ok: false, error: proxyCheck.error, code: proxyCheck.code, invalidCount: proxyCheck.invalidCount };
+  }
   const initialLogPath = String(configStore.getGlobalSetting('logFilePath') || '').trim();
   if (String(globalSettings?.logFilePath || '').trim() !== initialLogPath) {
     await validateUploadLogPath(globalSettings?.logFilePath);
   }
   let prevMega = null;
-  const incomingSnapshot = globalSettings && typeof globalSettings === 'object' ? globalSettings : {};
   await configStore.updateGlobalSettings((currentGlobalSettings) => {
     prevMega = currentGlobalSettings.mega ? { ...currentGlobalSettings.mega } : null;
     const currentFolderMonitor = currentGlobalSettings.folderMonitor || {};
@@ -6661,7 +6843,7 @@ function _diagAgentInfo() {
 function createAppCollectors() {
   return createCollectors({
     loadConfig: () => configStore.load(), loadHistory: () => configStore.loadHistory(), getAllLogPaths,
-    support: { sanitizeConfig, collectSecretValues, redactLogText, valueScrub, collectFile, collectFileSnapshot, REDACTED },
+    support: { sanitizeConfig, collectSecretValues, compileRedactor, redactLogText, valueScrub, collectFile, collectFileSnapshot, REDACTED },
     stats, appInfo: _diagAppInfo, systemInfo: _diagSystemInfo, agentInfo: _diagAgentInfo
   });
 }
@@ -6705,6 +6887,7 @@ async function startMcpService() {
     assertMcpRequestLive(event);
     return mcpLocalHandlers.get(channel)(event, ...args);
   };
+  const getProtectedPaths = () => [app.getPath('userData'), configStore.filePath, configStore.historyPath, configStore.automationCompletionPath, configStore.automationDismissalPath].filter(Boolean);
   const handlers = createMcpApp({ loadConfig: () => configStore.load(), invoke, invokeGuarded, renderer: mcpRendererAction, collectors: createAppCollectors(),
     updates: mcpUpdate,
     getPerformance: () => runtimePerformance.snapshot(),
@@ -6713,7 +6896,7 @@ async function startMcpService() {
     getGrants: () => mcpService?.store.value.grants || [], trashFile: file => require('electron').shell.trashItem(file), canWrite: assertConfigWriteAllowed,
     getCapabilities: () => mcpService?.capabilities() || [],
     grantDirectory: (directory, options) => mcpService.grantDirectory(directory, options),
-    getProtectedPaths: () => [app.getPath('userData'), configStore.filePath, configStore.historyPath, configStore.automationCompletionPath],
+    getProtectedPaths,
     getInstallationId: () => mcpService?.store.value.identity?.installationId,
     getRuntimeDiagnostics: () => ({
       uploads: uploadManager ? { ...uploadManager.getDiagnostics(), running: uploadManager.running, stoppingAfterActive: uploadManager.isStoppingAfterActive(), admissionPending: uploadManager.queueAdmissionPending } : null,
@@ -6726,7 +6909,7 @@ async function startMcpService() {
       ...(nativeStartupLog ? [...await nativeStartupLog.filesAsync(), ...await nativeStartupLog.reportsAsync()].map(file => ({ ...file, directory: nativeStartupLog.logDirectory })) : [])
     ] });
   mcpService = new McpService({ directory: app.getPath('userData'), encrypt: secretStore.encryptField, decrypt: secretStore.decryptField,
-    handlers, version: app.getVersion(), loadConfig: () => configStore.load(), dialog, getWindow: () => mainWindow,
+    handlers, version: app.getVersion(), loadConfig: () => configStore.load(), dialog, getWindow: () => mainWindow, getProtectedPaths,
     onStatus: status => {
       safeSend('mcp:status', status);
       void mcpUpdate.recover({ rendererReady: closeHandshakeReady, connected: status.connection === 'online' });
@@ -6840,7 +7023,7 @@ function createDropTargetWindow() {
       preload: path.join(__dirname, 'preload-drop-target.js')
     }
   });
-  dropTargetWindow.loadFile('renderer/drop-target.html');
+  dropTargetWindow.loadFile(path.join(__dirname, 'renderer', 'drop-target.html'));
   dropTargetWindow.on('closed', () => { dropTargetWindow = null; });
 }
 
