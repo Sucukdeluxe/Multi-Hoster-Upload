@@ -501,6 +501,8 @@ let historySidebarFilter = 'all';
 let _knownUpdateInfo = null;
 let _updateCheckBusy = false;
 let _updateInstallBusy = false;
+let _updateDownloadAttempt = 0;
+let _updateProgressHighWater = 0;
 let _updateDownloadCancelable = false;
 let _updateCancelBusy = false;
 let _updateDialogReturnFocus = null;
@@ -1833,7 +1835,10 @@ function _isHistoryTabActive() {
     tab.tabIndex = 0;
     const nextView = viewsById[`${tab.dataset.view}-view`];
     if (nextView) nextView.classList.add('active');
-    if (tab.dataset.view === 'upload') requestAnimationFrame(clampRecentPanelHeight);
+    if (tab.dataset.view === 'upload') {
+      _applyFittedColumnWidths();
+      requestAnimationFrame(clampRecentPanelHeight);
+    }
     if (tab.dataset.view !== 'history') closeHistoryRetentionMenu();
     activeTab = tab;
     syncTabIndicator(tab);
@@ -2965,6 +2970,7 @@ function updateUploadView(options = {}) {
     } else {
       renderQueueTable();
     }
+    _applyFittedColumnWidths();
   }
   updateQueueActionButtons();
 }
@@ -3330,7 +3336,7 @@ function buildRowHtml(job) {
     <td class="col-progress">
       <div class="progress-cell">
         <div class="progress-bar-bg">
-          <div class="progress-bar-fill ${statusClass}" style="transform:scaleX(${progress})"></div>
+          <div class="progress-bar-fill ${statusClass}" data-last-pct="${progress}" style="transform:scaleX(${progress})"></div>
         </div>
         <span class="progress-pct">${job.status === 'preview' ? '' : pct + '%'}</span>
       </div>
@@ -3378,10 +3384,24 @@ function _updateRowInPlace(tr, job) {
 
   const fill = cells[7].querySelector('.progress-bar-fill');
   if (fill) {
+    let prevProgress = Number(fill.dataset.lastPct);
+    if (!Number.isFinite(prevProgress) && fill.style.transform) {
+      const match = fill.style.transform.match(/scaleX\(\s*([0-9.]+)\s*\)/);
+      if (match) prevProgress = Number(match[1]);
+    }
+    const resetToZero = progress === 0 && Number.isFinite(prevProgress) && prevProgress > 0;
     const progressTransform = `scaleX(${progress})`;
-    if (fill.style.transform !== progressTransform) fill.style.transform = progressTransform;
     const fillClass = `progress-bar-fill ${statusClass}`;
-    if (fill.className !== fillClass) fill.className = fillClass;
+    if (resetToZero) {
+      fill.className = `${fillClass} no-transition`;
+      fill.style.transform = progressTransform;
+      void fill.offsetWidth;
+      fill.className = fillClass;
+    } else {
+      if (fill.style.transform !== progressTransform) fill.style.transform = progressTransform;
+      if (fill.className !== fillClass) fill.className = fillClass;
+    }
+    fill.dataset.lastPct = String(progress);
   }
   const pctSpan = cells[7].querySelector('.progress-pct');
   if (pctSpan) {
@@ -3492,6 +3512,13 @@ function renderQueueTable() {
   } else {
     // Virtual scrolling for large queues — in-place update when range unchanged
     _renderVirtualRows(tbody);
+  }
+
+  if (queueContainer && Object.keys(_idealColumnWidths).length > 0) {
+    const currentWidth = Math.floor(queueContainer.clientWidth);
+    if (currentWidth > 0 && currentWidth !== _lastFittedQueueWidth) {
+      _applyFittedColumnWidths();
+    }
   }
 
   // Bind event delegation once
@@ -10361,7 +10388,15 @@ function setupListeners() {
   const queueContainer = document.getElementById('queueContainer');
   if (queueContainer) queueContainer.addEventListener('scroll', _onQueueScroll, { passive: true });
   if (queueContainer && typeof window.ResizeObserver !== 'undefined') {
-    new window.ResizeObserver(_onQueueScroll).observe(queueContainer);
+    let lastObservedWidth = queueContainer.clientWidth;
+    new window.ResizeObserver(() => {
+      const width = queueContainer.clientWidth;
+      if (width > 0 && width !== lastObservedWidth) {
+        lastObservedWidth = width;
+        _applyFittedColumnWidths();
+      }
+      _onQueueScroll();
+    }).observe(queueContainer);
   }
 
   // Queue table sorting
@@ -10545,7 +10580,9 @@ function showUpdateBanner(info) {
     installButton.disabled = false;
     installButton.textContent = 'Jetzt installieren';
   }
-  _setUpdateProgress(0, 'Bereit zum Download', 'ready');
+  _updateDownloadAttempt = 0;
+  _updateProgressHighWater = 0;
+  _setUpdateProgress(0, 'Bereit zum Download', 'ready', { instant: true });
   _setUpdateProgressDetails(null);
   _setUpdateDialogBusy(false);
   _syncHeaderUpdateState();
@@ -10559,35 +10596,66 @@ function handleUpdateProgress(data) {
   if (message) message.hidden = false;
   if (progress.stage === 'starting') {
     _updateInstallBusy = true;
+    _updateDownloadAttempt = Math.max(1, Number(progress.attempt) || 1);
+    _updateProgressHighWater = 0;
     _setUpdateDialogBusy(true, true);
-    _setUpdateProgress(0, 'Download 0%', 'downloading');
+    _setUpdateProgress(0, 'Download 0%', 'downloading', { instant: true });
+    _setUpdateProgressDetails(null);
     if (button) button.textContent = 'Download 0%';
+  } else if (progress.stage === 'retrying') {
+    const attempt = Math.max(2, Number(progress.attempt) || (_updateDownloadAttempt + 1));
+    const maxAttempts = Math.max(attempt, Number(progress.maxAttempts) || 3);
+    const retryText = `Neuer Versuch ${attempt}/${maxAttempts}...`;
+    _updateInstallBusy = true;
+    _updateDownloadAttempt = attempt;
+    _updateProgressHighWater = 0;
+    _setUpdateDialogBusy(true, true);
+    _setUpdateProgress(0, retryText, 'downloading', { instant: true });
+    _setUpdateProgressDetails(null);
+    if (button) button.textContent = retryText;
   } else if (progress.stage === 'downloading') {
-    const percent = Math.max(0, Math.min(100, Math.round(Number(progress.percent) || 0)));
+    const attempt = Math.max(1, Number(progress.attempt) || _updateDownloadAttempt || 1);
+    const attemptChanged = attempt !== _updateDownloadAttempt;
+    const rawPercent = Math.max(0, Math.min(100, Number(progress.percent) || 0));
+    if (attemptChanged) {
+      _updateDownloadAttempt = attempt;
+      _updateProgressHighWater = rawPercent;
+    } else {
+      _updateProgressHighWater = Math.max(_updateProgressHighWater, rawPercent);
+    }
+    const percent = _updateProgressHighWater;
+    const displayPercent = Math.round(percent);
+    const maxAttempts = Math.max(attempt, Number(progress.maxAttempts) || 3);
+    const label = attemptChanged && attempt > 1 && rawPercent === 0
+      ? `Neuer Versuch ${attempt}/${maxAttempts}...`
+      : `Download ${displayPercent}%`;
     _updateInstallBusy = true;
     _setUpdateDialogBusy(true, true);
-    _setUpdateProgress(percent, `Download ${percent}%`, 'downloading');
+    _setUpdateProgress(percent, label, 'downloading', { instant: attemptChanged });
     _setUpdateProgressDetails(progress);
-    if (button) button.textContent = `Download ${percent}%`;
+    if (button) button.textContent = label;
   } else if (progress.stage === 'verifying') {
     _updateInstallBusy = true;
+    _updateProgressHighWater = 100;
     _setUpdateDialogBusy(true, false);
     _setUpdateProgress(100, 'Prüfen…', 'verifying');
     if (button) button.textContent = 'Prüfen…';
   } else if (progress.stage === 'prepared') {
     _updateInstallBusy = true;
+    _updateProgressHighWater = 100;
     _setUpdateDialogBusy(true, false);
     _setUpdateProgress(100, 'Neustart…', 'prepared');
     if (button) button.textContent = 'Neustart…';
   } else if (progress.stage === 'launching' || progress.stage === 'done') {
     _updateInstallBusy = true;
+    _updateProgressHighWater = 100;
     _setUpdateDialogBusy(true, false);
     _setUpdateProgress(100, 'Neustart…', 'prepared');
     if (button) button.textContent = 'Neustart…';
   } else if (progress.stage === 'aborted') {
     _updateInstallBusy = false;
     _setUpdateDialogBusy(false);
-    const currentProgress = Number(document.getElementById('updateProgressBar')?.getAttribute('aria-valuenow')) || 0;
+    const currentProgress = _updateProgressHighWater || Number(document.getElementById('updateProgressBar')?.getAttribute('aria-valuenow')) || 0;
     _setUpdateProgress(currentProgress, 'Download abgebrochen', 'aborted');
     _setUpdateProgressDetails(null);
     if (button) {
@@ -10598,7 +10666,7 @@ function handleUpdateProgress(data) {
   } else if (progress.stage === 'error') {
     _updateInstallBusy = false;
     _setUpdateDialogBusy(false);
-    const currentProgress = Number(document.getElementById('updateProgressBar')?.getAttribute('aria-valuenow')) || 0;
+    const currentProgress = _updateProgressHighWater || Number(document.getElementById('updateProgressBar')?.getAttribute('aria-valuenow')) || 0;
     const errorText = `Update fehlgeschlagen: ${String(progress.error || 'Unbekannter Fehler').slice(0, 400)}`;
     _setUpdateProgress(currentProgress, errorText, 'error');
     if (button) {
@@ -10721,7 +10789,8 @@ async function handleUpdateDismiss() {
   if (!_updateDownloadCancelable || _updateCancelBusy) return false;
   _updateCancelBusy = true;
   _setUpdateDialogBusy(true, true);
-  _setUpdateProgress(Number(document.getElementById('updateProgressBar')?.getAttribute('aria-valuenow')) || 0, 'Abbrechen…', 'aborted');
+  const currentProgress = _updateProgressHighWater || Number(document.getElementById('updateProgressBar')?.getAttribute('aria-valuenow')) || 0;
+  _setUpdateProgress(currentProgress, 'Abbrechen…', 'aborted');
   try {
     const canceled = await window.api.abortUpdate();
     if (!canceled) handleUpdateProgress({ stage: 'error', error: 'Update konnte nicht abgebrochen werden' });
@@ -10751,17 +10820,25 @@ function _setUpdateDialogBusy(busy, cancelable = false) {
   if (busy && dialog && (!dialog.contains(document.activeElement) || document.activeElement.matches?.(':disabled'))) dialog.focus();
 }
 
-function _setUpdateProgress(percent, text, state = 'ready') {
-  const value = Math.max(0, Math.min(100, Math.round(Number(percent) || 0)));
+function _setUpdateProgress(percent, text, state = 'ready', options = {}) {
+  const { instant = false } = options || {};
+  const clamped = Math.max(0, Math.min(100, Number(percent) || 0));
+  const rounded = Math.round(clamped);
+  const ratio = clamped / 100;
   const progressText = document.getElementById('updateProgressText');
   const progressBar = document.getElementById('updateProgressBar');
   if (progressText) progressText.textContent = text;
   if (progressBar) {
-    progressBar.setAttribute('aria-valuenow', String(value));
-    progressBar.setAttribute('aria-valuetext', String(text || `${value}%`));
+    if (instant) progressBar.classList.add('no-transition');
+    progressBar.setAttribute('aria-valuenow', String(rounded));
+    progressBar.setAttribute('aria-valuetext', String(text || `${rounded}%`));
     progressBar.dataset.state = state;
-    if ('value' in progressBar) progressBar.value = value;
-    progressBar.style.width = `${value}%`;
+    if ('value' in progressBar) progressBar.value = rounded;
+    progressBar.style.transform = `scaleX(${ratio})`;
+    if (instant) {
+      void progressBar.offsetWidth;
+      progressBar.classList.remove('no-transition');
+    }
   }
 }
 
@@ -10795,12 +10872,12 @@ async function installKnownUpdate() {
     return;
   }
   _updateInstallBusy = true;
+  _updateDownloadAttempt = 1;
+  _updateProgressHighWater = 0;
   _setUpdateDialogBusy(true, true);
-  _setUpdateProgress(0, 'Download 0%', 'downloading');
+  _setUpdateProgress(0, 'Download 0%', 'downloading', { instant: true });
   _setUpdateProgressDetails(null);
-  const message = document.getElementById('updateMessage');
   const button = document.getElementById('installUpdateBtn');
-  if (message) message.hidden = true;
   if (button) button.textContent = 'Download 0%';
   try {
     await persistQueueStateNow();
@@ -11083,6 +11160,17 @@ function loadAutoCheckPreference() {
 // all ideals (fullscreen → windowed). We never overwrite ideals just because
 // the window shrunk — only an explicit drag updates the ideal for that column.
 const _idealColumnWidths = {};
+let _lastFittedQueueWidth = 0;
+const _DEFAULT_QUEUE_COL_RATIOS = {
+  filename: 0.30,
+  size: 0.12,
+  host: 0.12,
+  status: 0.10,
+  elapsed: 0.07,
+  remaining: 0.07,
+  speed: 0.08,
+  progress: 0.14
+};
 
 function restoreQueueColumnWidths() {
   try {
@@ -11115,29 +11203,99 @@ function _applyFittedColumnWidths() {
   const ths = document.querySelectorAll('#queueTable th[data-col]');
   if (!ths.length) return;
 
+  if (Object.keys(_idealColumnWidths).length === 0) {
+    _lastFittedQueueWidth = 0;
+    ths.forEach(th => {
+      if (th.style.width) th.style.width = '';
+    });
+    return;
+  }
+
+  const available = Math.floor(container.clientWidth);
+  if (available <= 0) return;
+  _lastFittedQueueWidth = available;
+  const MIN = 40;
+  const effectiveMin = Math.max(1, Math.min(MIN, Math.floor(available / ths.length)));
+
   const entries = [];
   let total = 0;
   ths.forEach(th => {
-    // Fall back to the column's currently-measured width if no ideal exists
-    // yet (first render before the user ever dragged).
-    const ideal = _idealColumnWidths[th.dataset.col] || th.getBoundingClientRect().width || 0;
-    entries.push({ th, ideal });
+    const col = th.dataset.col;
+    const saved = _idealColumnWidths[col];
+    const fallbackRatio = _DEFAULT_QUEUE_COL_RATIOS[col] ?? (1 / ths.length);
+    const ideal = typeof saved === 'number' && Number.isFinite(saved) && saved > 0
+      ? saved
+      : fallbackRatio * available;
+    entries.push({ th, col, ideal });
     total += ideal;
   });
   if (total <= 0) return;
 
-  const available = container.clientWidth;
-  if (available <= 0) return;
-  const MIN = 40;
-
   if (total <= available) {
-    entries.forEach(({ th, ideal }) => { th.style.width = ideal + 'px'; });
-    return;
+    const floored = entries.map(entry => Math.max(effectiveMin, Math.floor(entry.ideal)));
+    const sum = floored.reduce((acc, value) => acc + value, 0);
+    if (sum <= available) {
+      entries.forEach(({ th }, index) => { th.style.width = floored[index] + 'px'; });
+      return;
+    }
   }
-  // Scale all columns proportionally so they exactly fit the available width.
-  const scale = available / total;
-  entries.forEach(({ th, ideal }) => {
-    th.style.width = Math.max(MIN, Math.round(ideal * scale)) + 'px';
+
+  const widths = new Array(entries.length).fill(0);
+  const locked = new Array(entries.length).fill(false);
+  let lockedSum = 0;
+  let unlockedTotal = total;
+
+  while (true) {
+    const remainingBudget = available - lockedSum;
+    if (remainingBudget <= 0 || unlockedTotal <= 0) break;
+    let newlyLocked = false;
+    for (let i = 0; i < entries.length; i++) {
+      if (locked[i]) continue;
+      const scaled = (entries[i].ideal / unlockedTotal) * remainingBudget;
+      if (scaled <= effectiveMin) {
+        locked[i] = true;
+        widths[i] = effectiveMin;
+        lockedSum += effectiveMin;
+        unlockedTotal -= entries[i].ideal;
+        newlyLocked = true;
+      }
+    }
+    if (!newlyLocked) {
+      let distributed = 0;
+      let targetIndex = -1;
+      let maxUnlockedWidth = -1;
+      for (let i = 0; i < entries.length; i++) {
+        if (locked[i]) continue;
+        const width = Math.floor((entries[i].ideal / unlockedTotal) * remainingBudget);
+        widths[i] = width;
+        distributed += width;
+        if (entries[i].col === 'filename') {
+          targetIndex = i;
+        } else if (targetIndex === -1 || (entries[targetIndex].col !== 'filename' && width > maxUnlockedWidth)) {
+          maxUnlockedWidth = width;
+          targetIndex = i;
+        }
+      }
+      const remainder = remainingBudget - distributed;
+      if (remainder > 0 && targetIndex >= 0) widths[targetIndex] += remainder;
+      break;
+    }
+  }
+
+  const finalSum = widths.reduce((acc, value) => acc + value, 0);
+  if (finalSum > available && entries.length > 0) {
+    const scaleDown = available / finalSum;
+    let adjustedSum = 0;
+    for (let i = 0; i < widths.length; i++) {
+      widths[i] = Math.floor(widths[i] * scaleDown);
+      adjustedSum += widths[i];
+    }
+    const extra = available - adjustedSum;
+    if (extra > 0) widths[0] += extra;
+  }
+
+  entries.forEach(({ th }, index) => {
+    th.style.width = widths[index] + 'px';
   });
 }
 

@@ -146,6 +146,7 @@ const sourceFiles = [
   'tests/mega-account-failover.test.js',
   'tests/mega-metadata-resilience.test.js',
   'tests/mega-upload-parity.test.js',
+  'tests/updater-progress-smooth.test.js',
 ];
 const screenshotFiles = [
   'assets/product-overview.png',
