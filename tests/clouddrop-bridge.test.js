@@ -90,9 +90,20 @@ test('settings defaults, token/url validation and normalization', () => {
     token: '',
     clientName: '',
     autoStart: true,
-    skipDuplicates: true,
+    skipDuplicates: false,
     hosters: []
   });
+
+  assert.equal(normalizeCloudDropBridgeSettings({}).skipDuplicates, false);
+  assert.equal(normalizeCloudDropBridgeSettings({ skipDuplicates: true }).skipDuplicates, true);
+  assert.equal(
+    normalizeCloudDropBridgeSettings({ enabled: true }, { skipDuplicates: true }).skipDuplicates,
+    true
+  );
+  assert.equal(
+    normalizeCloudDropBridgeSettings({ skipDuplicates: false }, { skipDuplicates: true }).skipDuplicates,
+    false
+  );
 
   assert.equal(validateCloudDropBridgeToken(VALID_TOKEN), true);
   assert.equal(validateCloudDropBridgeToken(`  ${VALID_TOKEN}  `), true);
@@ -883,6 +894,407 @@ test('reconfigure clears stale client identity on token rotation and preserves s
     assert.equal(client.getStatus().clientId, null);
     assert.equal(client.getStatus().accountUsername, null);
     assert.equal(client.getStatus().lastSeenAt, null);
+  } finally {
+    await client.stop();
+    await server.close();
+  }
+});
+
+test('unchanged reconfigure keeps active poll uninterrupted and hoster-only change sends lightweight heartbeat', async () => {
+  const heartbeats = [];
+  let pollStarts = 0;
+  let pollAborts = 0;
+  let releasePoll = null;
+  let currentSettings = {
+    enabled: true,
+    baseUrl: '',
+    token: VALID_TOKEN,
+    clientName: 'node-stable',
+    hosters: ['voe.sx']
+  };
+  let runtimeHosters = ['voe.sx', 'byse.sx'];
+
+  const server = await startMockServer(async (req, res, url, body) => {
+    if (req.method === 'POST' && url.pathname === '/api/cloud/mhu-bridge/heartbeat') {
+      heartbeats.push(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        client: { id: 'cli-stable', name: body.clientName, accountUsername: 'MEGA' },
+        serverTime: '2026-12-13T01:30:00.000Z'
+      }));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/cloud/mhu-bridge/poll') {
+      pollStarts += 1;
+      await new Promise(resolve => {
+        const done = () => {
+          releasePoll = null;
+          resolve();
+        };
+        releasePoll = done;
+        req.on('close', () => {
+          if (!res.writableEnded) {
+            pollAborts += 1;
+          }
+          done();
+        });
+      });
+      if (!res.writableEnded) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, jobs: [] }));
+      }
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  currentSettings.baseUrl = server.baseUrl;
+  const client = new CloudDropBridgeClient({
+    getSettings: () => currentSettings,
+    getRuntimeInfo: () => ({
+      appVersion: '2.1.99',
+      availableHosters: runtimeHosters,
+      defaultHosters: runtimeHosters
+    }),
+    pollTimeoutSeconds: 5,
+    heartbeatIntervalMs: 30000
+  });
+
+  try {
+    client.start();
+    await waitForCondition(() => pollStarts === 1 && heartbeats.length === 1);
+
+    client.reconfigure();
+    await new Promise(resolve => setTimeout(resolve, 80));
+    assert.equal(pollStarts, 1);
+    assert.equal(pollAborts, 0);
+    assert.equal(heartbeats.length, 1);
+
+    currentSettings = {
+      ...currentSettings,
+      hosters: ['voe.sx', 'vidmoly.me']
+    };
+    runtimeHosters = ['voe.sx', 'byse.sx', 'vidmoly.me'];
+    client.reconfigure();
+
+    await waitForCondition(() => heartbeats.length === 2);
+    assert.equal(pollStarts, 1);
+    assert.equal(pollAborts, 0);
+    assert.deepEqual(heartbeats[1].availableHosters, ['voe.sx', 'byse.sx', 'vidmoly.me']);
+    assert.deepEqual(heartbeats[1].defaultHosters, ['voe.sx', 'vidmoly.me']);
+  } finally {
+    if (releasePoll) releasePoll();
+    await client.stop();
+    await server.close();
+  }
+});
+
+test('reconfigure mid-job delivers completed job ack and inFlightJobIds blocks duplicate execution', async () => {
+  const acks = [];
+  let pollCount = 0;
+  let currentSettings = {
+    enabled: true,
+    baseUrl: '',
+    token: VALID_TOKEN,
+    clientName: 'node-a'
+  };
+  const midJob = {
+    jobId: 'job-mid-1',
+    sourceLabel: 'Staffel 1 (2 Dateien)',
+    files: [
+      { cloudFileId: 'f1', filename: 'E01.mkv', size: 100, megaUrl: 'https://mega.nz/file/AAAA1111#SecretKey111111' },
+      { cloudFileId: 'f2', filename: 'E02.mkv', size: 200, megaUrl: 'https://mega.nz/file/BBBB2222#SecretKey222222' }
+    ]
+  };
+
+  const server = await startMockServer(async (req, res, url, body) => {
+    if (req.method === 'POST' && url.pathname === '/api/cloud/mhu-bridge/heartbeat') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        client: { id: 'cli-mid', name: body.clientName, accountUsername: 'MEGA' },
+        serverTime: '2026-12-13T01:35:00.000Z'
+      }));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/cloud/mhu-bridge/poll') {
+      pollCount += 1;
+      if (pollCount <= 2) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, jobs: [midJob] }));
+        return;
+      }
+      await new Promise(resolve => {
+        const t = setTimeout(resolve, 400);
+        req.on('close', () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+      if (!res.writableEnded) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, jobs: [] }));
+      }
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/cloud/mhu-bridge/jobs/job-mid-1/ack') {
+      acks.push({ auth: req.headers.authorization, body });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  currentSettings.baseUrl = server.baseUrl;
+  let onJobCalls = 0;
+  let finishJob = null;
+  let jobStarted = false;
+
+  const client = new CloudDropBridgeClient({
+    getSettings: () => currentSettings,
+    onJob: async () => {
+      onJobCalls += 1;
+      jobStarted = true;
+      await new Promise(resolve => {
+        finishJob = resolve;
+      });
+      return {
+        status: 'completed',
+        resolvedCount: 2,
+        queuedCount: 2,
+        duplicateCount: 0,
+        skippedCount: 0,
+        started: true,
+        error: null,
+        details: []
+      };
+    },
+    pollTimeoutSeconds: 1,
+    heartbeatIntervalMs: 30000,
+    ackRetryDelaysMs: [10, 10]
+  });
+
+  try {
+    client.start();
+    await waitForCondition(() => jobStarted);
+    assert.equal(client._inFlightJobIds.has('job-mid-1'), true);
+
+    currentSettings = {
+      enabled: true,
+      baseUrl: server.baseUrl,
+      token: VALID_TOKEN,
+      clientName: 'node-b'
+    };
+    client.reconfigure();
+
+    await waitForCondition(() => pollCount >= 3);
+    assert.equal(onJobCalls, 1);
+
+    finishJob();
+    await waitForCondition(() => acks.length === 1);
+
+    assert.equal(onJobCalls, 1);
+    assert.equal(client._inFlightJobIds.has('job-mid-1'), false);
+    assert.equal(acks[0].auth, `Bearer ${VALID_TOKEN}`);
+    assert.equal(acks[0].body.status, 'completed');
+    assert.equal(acks[0].body.queuedCount, 2);
+    const status = client.getStatus();
+    assert.equal(status.lastJobSummary.jobId, 'job-mid-1');
+    assert.equal(status.lastJobSummary.queuedCount, 2);
+    assert.ok(status.lastJobAt);
+  } finally {
+    if (finishJob) finishJob();
+    await client.stop();
+    await server.close();
+  }
+});
+
+test('periodic heartbeat fires while slow onJob is running and stops on stop', async () => {
+  let heartbeatCount = 0;
+  let delivered = false;
+  let acked = false;
+
+  const server = await startMockServer(async (req, res, url) => {
+    if (req.method === 'POST' && url.pathname === '/api/cloud/mhu-bridge/heartbeat') {
+      heartbeatCount += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        client: { id: 'cli-hb', name: 'hb-worker', accountUsername: 'MEGA' },
+        serverTime: new Date().toISOString()
+      }));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/cloud/mhu-bridge/poll') {
+      if (!delivered) {
+        delivered = true;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          jobs: [{ jobId: 'job-slow-hb', sourceLabel: 'Batch 50', files: [] }]
+        }));
+        return;
+      }
+      await new Promise(resolve => {
+        const t = setTimeout(resolve, 400);
+        req.on('close', () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+      if (!res.writableEnded) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, jobs: [] }));
+      }
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/cloud/mhu-bridge/jobs/job-slow-hb/ack') {
+      acked = true;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  let heartbeatsBeforeJob = 0;
+  let heartbeatsAtJobEnd = 0;
+
+  const client = new CloudDropBridgeClient({
+    getSettings: () => ({ enabled: true, baseUrl: server.baseUrl, token: VALID_TOKEN, clientName: 'hb-worker' }),
+    onJob: async () => {
+      heartbeatsBeforeJob = heartbeatCount;
+      await waitForCondition(() => heartbeatCount >= heartbeatsBeforeJob + 2, 3000, 10);
+      heartbeatsAtJobEnd = heartbeatCount;
+      return { status: 'completed', resolvedCount: 0, queuedCount: 0, duplicateCount: 0, skippedCount: 0, started: false };
+    },
+    heartbeatIntervalMs: 50,
+    pollTimeoutSeconds: 1,
+    ackRetryDelaysMs: [10]
+  });
+
+  try {
+    client.start();
+    await waitForCondition(() => acked);
+    assert.ok(heartbeatsAtJobEnd - heartbeatsBeforeJob >= 2);
+
+    await client.stop();
+    const afterStop = heartbeatCount;
+    await new Promise(resolve => setTimeout(resolve, 160));
+    assert.equal(heartbeatCount, afterStop);
+  } finally {
+    await client.stop();
+    await server.close();
+  }
+});
+
+test('extended ack retry window defaults to 5 attempts and succeeds on attempt 4', async () => {
+  const defaultClient = new CloudDropBridgeClient();
+  assert.deepEqual(defaultClient._ackRetryDelaysMs, [500, 1500, 3000, 5000]);
+  assert.equal(defaultClient._heartbeatIntervalMs, 35000);
+
+  let delivered = false;
+  let ackAttempts = 0;
+  const ackedPayloads = [];
+  const logs = [];
+
+  const server = await startMockServer(async (req, res, url, body) => {
+    if (req.method === 'POST' && url.pathname === '/api/cloud/mhu-bridge/heartbeat') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        client: { id: 'cli-retry', name: 'retry-worker', accountUsername: 'MEGA' },
+        serverTime: '2026-12-13T01:40:00.000Z'
+      }));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/cloud/mhu-bridge/poll') {
+      if (!delivered) {
+        delivered = true;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          jobs: [{
+            jobId: 'job-ack-4',
+            sourceLabel: `Batch Bearer ${VALID_TOKEN}`,
+            files: [{ cloudFileId: '1', filename: 'clip.mkv', size: 50, megaUrl: 'https://mega.nz/file/AbCd1234#SecretKey999999' }]
+          }]
+        }));
+        return;
+      }
+      await new Promise(resolve => {
+        const t = setTimeout(resolve, 400);
+        req.on('close', () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+      if (!res.writableEnded) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, jobs: [] }));
+      }
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/cloud/mhu-bridge/jobs/job-ack-4/ack') {
+      ackAttempts += 1;
+      if (ackAttempts < 4) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: `CloudDrop restart with ${VALID_TOKEN}` }));
+        return;
+      }
+      ackedPayloads.push(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const client = new CloudDropBridgeClient({
+    getSettings: () => ({ enabled: true, baseUrl: server.baseUrl, token: VALID_TOKEN, clientName: 'retry-worker' }),
+    onJob: async () => ({
+      status: 'completed',
+      resolvedCount: 1,
+      queuedCount: 1,
+      duplicateCount: 0,
+      skippedCount: 0,
+      started: true,
+      error: null,
+      details: []
+    }),
+    logger: {
+      info: msg => logs.push(msg),
+      warn: msg => logs.push(msg),
+      error: msg => logs.push(msg)
+    },
+    ackRetryDelaysMs: [10, 10, 10, 10],
+    pollTimeoutSeconds: 1,
+    heartbeatIntervalMs: 30000
+  });
+
+  try {
+    client.start();
+    await waitForCondition(() => ackedPayloads.length === 1);
+    await client.stop();
+
+    assert.equal(ackAttempts, 4);
+    assert.equal(ackedPayloads[0].status, 'completed');
+    assert.equal(ackedPayloads[0].queuedCount, 1);
+
+    const combined = logs.join('\n');
+    assert.equal(combined.includes(VALID_TOKEN), false);
+    assert.equal(combined.includes('SecretKey999999'), false);
+    assert.match(combined, /Verbunden mit CloudDrop/);
+    assert.match(combined, /Job job-ack-4 angenommen/);
+    assert.match(combined, /Ack-Versuch 3\/5 für Job job-ack-4 fehlgeschlagen/);
+    assert.match(combined, /Ack für Job job-ack-4 bestätigt/);
+    assert.match(combined, /Verbindung zu CloudDrop getrennt/);
   } finally {
     await client.stop();
     await server.close();

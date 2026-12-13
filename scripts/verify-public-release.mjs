@@ -141,6 +141,8 @@ const sourceFiles = [
   'services/backup-api/src/server.mjs',
   'tests/build-dependency-compatibility.test.js',
   'tests/clouddrop-bridge.test.js',
+  'tests/clouddrop-bridge-stress.test.js',
+  'tests/mega-metadata-resilience.test.js',
 ];
 const screenshotFiles = [
   'assets/product-overview.png',
