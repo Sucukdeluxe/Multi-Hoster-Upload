@@ -7322,7 +7322,7 @@ function renderSettings() {
           <label for="megaPreferVoeNativeInput">VOE direkt per Mega Remote-Upload (0 Server-Traffic)</label>
           <span class="settings-option-description">Sendet Mega-Datei-Links direkt an VOE und fällt bei Mega-509 oder Fehlern automatisch auf den Temp-Cache zurück.</span>
         </div>
-        <input type="checkbox" class="settings-autosave" id="megaPreferVoeNativeInput" ${megaCfg.preferVoeNative === false ? '' : 'checked'}>
+        <input type="checkbox" class="settings-autosave" id="megaPreferVoeNativeInput" ${megaCfg.preferVoeNative === true ? 'checked' : ''}>
       </div>
       <div class="settings-option">
         <div class="settings-option-copy">
@@ -8210,7 +8210,7 @@ async function performSaveSettings(options = {}) {
       directConcurrency: elInt('megaDirectConcurrencyInput', cur.mega?.directConcurrency ?? 8, 8, 1, 16),
       proxyConcurrency: elInt('megaProxyConcurrencyInput', cur.mega?.proxyConcurrency ?? 16, 16, 4, 32),
       directChunkSizeMb: elInt('megaDirectChunkSizeMbInput', cur.mega?.directChunkSizeMb ?? 16, 16, 2, 32),
-      preferVoeNative: elChk('megaPreferVoeNativeInput', cur.mega?.preferVoeNative !== false),
+      preferVoeNative: elChk('megaPreferVoeNativeInput', cur.mega?.preferVoeNative === true),
       byseViaVoeChain: elChk('megaByseViaVoeChainInput', cur.mega?.byseViaVoeChain === true),
       realDebridApiKey: elTxt('megaRealDebridApiKeyInput', '').trim(),
       clearRealDebridApiKey: elTxt('megaClearRealDebridFlag', '0') === '1',
