@@ -60,7 +60,8 @@ const { RuntimeProfile } = require('./lib/runtime-profile');
 const runtimeProfile = new RuntimeProfile();
 const { SystemMetrics } = require('./lib/system-metrics');
 const { parseMegaUrls, resolveMegaMetadata, redactMegaUrl } = require('./lib/mega-metadata');
-const { fetchByseAccountStorage, isByseStorageFull } = require('./lib/byse-account-storage');
+const { fetchByseAccountStorage, isByseStorageFull, clearByseStorageCache } = require('./lib/byse-account-storage');
+const { isVoeStorageFull } = require('./lib/voe-account-storage');
 const { MegaStageCoordinator } = require('./lib/mega-stage-coordinator');
 const {
   CloudDropBridgeClient,
@@ -2000,7 +2001,15 @@ function buildAccountPools(config) {
 }
 
 function buildTaskFromAccount(hoster, account, extra) {
-  const task = { ...extra, hoster, accountId: account.id, ...selectUploadAuth(hoster, account) };
+  const auth = selectUploadAuth(hoster, account);
+  const task = {
+    ...extra,
+    hoster,
+    accountId: account.id,
+    accountLabel: account.label || '',
+    authType: account.authType || (auth.apiKey && !auth.username ? 'api' : (auth.username ? 'login' : '')),
+    ...auth
+  };
   return task;
 }
 
@@ -2251,6 +2260,50 @@ async function checkVidmolyHealth(hosterConfig) {
   };
 }
 
+const VOE_STORAGE_CACHE_TTL_MS = 5 * 60 * 1000;
+const _voeStorageCache = new Map();
+
+function clearVoeStorageCache(accountId) {
+  if (accountId !== undefined && accountId !== null) {
+    _voeStorageCache.delete(String(accountId));
+    return;
+  }
+  _voeStorageCache.clear();
+}
+
+async function fetchVoeAccountStorage(account, options = {}) {
+  if (!account || typeof account !== 'object') return null;
+  const username = String(account.username || account.email || '').trim();
+  const password = String(account.password || '');
+  if (!username || !password) return null;
+  const cacheKey = account.id ? String(account.id) : `user:${username}`;
+  const now = Date.now();
+  if (!options.forceRefresh) {
+    const cached = _voeStorageCache.get(cacheKey);
+    if (cached && now - cached.checkedAt < VOE_STORAGE_CACHE_TTL_MS) {
+      return cached.storage;
+    }
+    if (cached) _voeStorageCache.delete(cacheKey);
+  }
+  if (options.signal && options.signal.aborted) {
+    const abortErr = new Error('Aborted');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+  const uploader = new VoeUploader();
+  await uploader.login(username, password);
+  if (options.signal && options.signal.aborted) {
+    const abortErr = new Error('Aborted');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
+  const { storage } = await uploader._getUploadParams();
+  if (storage) {
+    _voeStorageCache.set(cacheKey, { storage, checkedAt: Date.now() });
+  }
+  return storage || null;
+}
+
 async function checkVoeHealth(hosterConfig) {
   const username = hosterConfig && hosterConfig.username
     ? String(hosterConfig.username).trim()
@@ -2260,14 +2313,12 @@ async function checkVoeHealth(hosterConfig) {
     : '';
 
   if (!username || !password) {
-    // Fall back to API key check if no login
     const apiKey = hosterConfig && hosterConfig.apiKey
       ? String(hosterConfig.apiKey).trim()
       : '';
     if (!apiKey) {
       return { status: 'error', message: 'Login oder API Key fehlt' };
     }
-    // Quick API check
     const res = await fetch(`https://voe.sx/api/upload/server?key=${encodeURIComponent(apiKey)}`, { method: 'GET' });
     const data = await res.json().catch(() => null);
     if (data && data.result && typeof data.result === 'string' && /^https?:\/\//i.test(data.result.trim())) {
@@ -2286,6 +2337,23 @@ async function checkVoeHealth(hosterConfig) {
 
   if (!csrfToken) {
     return { status: 'error', message: 'Login ok, aber Upload-Seite liefert kein CSRF-Token' };
+  }
+
+  if (storage && hosterConfig.id) {
+    _voeStorageCache.set(String(hosterConfig.id), { storage, checkedAt: Date.now() });
+  }
+  if (storage && isVoeStorageFull(storage)) {
+    if (hosterConfig.id) {
+      _accountCooldowns.markFailure({ hoster: 'voe.sx', accountId: hosterConfig.id, mode: 'storage-exhausted' });
+    }
+    return {
+      status: 'warn',
+      message: 'Speicher voll - Account pausiert',
+      storage
+    };
+  }
+  if (storage && hosterConfig.id) {
+    await _accountCooldowns.reenableIfFreeSpace('voe.sx', hosterConfig.id, () => true);
   }
 
   return {
@@ -3480,7 +3548,13 @@ ipcMain.handle('start-upload', async (_event, payload) => {
     checkByseStorage: async (account, fileSize, signal) => {
       const storage = await fetchByseAccountStorage(account, { signal });
       return { isFull: isByseStorageFull(storage, fileSize), storage };
-    }
+    },
+    clearByseStorageCache: (accountId) => clearByseStorageCache(accountId),
+    checkVoeStorage: async (account, fileSize, signal) => {
+      const storage = await fetchVoeAccountStorage(account, { signal });
+      return { isFull: isVoeStorageFull(storage, fileSize), storage };
+    },
+    clearVoeStorageCache: (accountId) => clearVoeStorageCache(accountId)
   });
   globalThis._mhuUploadManagerRef = uploadManager;
   const _thisManager = uploadManager;
@@ -3914,6 +3988,34 @@ ipcMain.handle('add-jobs-to-batch', async (_event, payload) => {
   }
 
   await registerAutomationCompletionJobs(batchManager, jobs);
+  batchManager.updateAccountPools(buildAccountPools(config));
+  _accountCooldowns.releaseExpired();
+  const addedHosters = new Set(tasks.map(t => t.hoster).filter(Boolean));
+  for (const key of _accountCooldowns.activeKeys()) {
+    const sep = key.indexOf(':');
+    if (sep <= 0) continue;
+    const hoster = key.slice(0, sep);
+    const accountId = key.slice(sep + 1);
+    if (addedHosters.has(hoster)) batchManager.primeFailedAccount(hoster, accountId);
+  }
+  for (const hoster of addedHosters) {
+    if (batchManager.getOverride(hoster)) continue;
+    const sessionOverride = _sessionAccountOverrides.get(hoster);
+    if (sessionOverride && !_accountCooldowns.isExcluded(hoster, sessionOverride.id)) {
+      batchManager.switchAccount(hoster, sessionOverride);
+      continue;
+    }
+    const accounts = config.hosters && config.hosters[hoster];
+    if (!Array.isArray(accounts) || accounts.length < 2) continue;
+    const primary = accounts.find(a => a && a.enabled !== false && hosterAccountHasCreds(hoster, a));
+    if (!primary) continue;
+    const next = getNextFallbackAccount(config, hoster, primary.id);
+    if (next) {
+      _sessionAccountOverrides.set(hoster, next);
+      batchManager.switchAccount(hoster, next);
+      rotLog(`main: pre-resolved fallback for ${hoster} (add-jobs-to-batch) -> ${next.id}`);
+    }
+  }
   const addResult = batchManager.addJobs(tasks);
   if (addResult && addResult.rejected === 'batch-ending') {
     debugLog('add-jobs-to-batch: rejected (batch-ending)');
@@ -3953,12 +4055,16 @@ ipcMain.handle('reset-session-failed-account', (_event, payload) => {
   if (!hoster || !accountId) return { ok: false };
   const key = `${hoster}:${accountId}`;
   const removed = _accountCooldowns.reset(hoster, accountId);
+  if (hoster === 'byse.sx') clearByseStorageCache(accountId);
+  if (hoster === 'voe.sx') clearVoeStorageCache(accountId);
   rotLog(`session-failed: manual reset ${key} (was set: ${removed})`);
   return { ok: true, removed };
 });
 
 ipcMain.handle('reset-all-session-failed-accounts', () => {
   const count = _accountCooldowns.clear();
+  clearByseStorageCache();
+  clearVoeStorageCache();
   rotLog(`session-failed: cleared all (${count})`);
   return { ok: true, count };
 });
