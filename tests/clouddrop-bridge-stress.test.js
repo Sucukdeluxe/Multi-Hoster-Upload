@@ -742,7 +742,7 @@ test('stress 3: mixed valid + dead (-9) + transient (-3 and 503) Mega links reco
   }
 });
 
-test('stress 4: mid-job reconfigure() plus 503 ACK storm (3 failures then 4th attempt succeeds) delivers ACK and updates lastJobSummary', async () => {
+test('stress 4: mid-job token reconfigure() aborts old-token ACK and clears lastJobSummary while new token survives 503 ACK storm', async () => {
   let currentSettings = {
     enabled: true,
     baseUrl: '',
@@ -772,6 +772,15 @@ test('stress 4: mid-job reconfigure() plus 503 ACK storm (3 failures then 4th at
     ]
   };
 
+  const tokenBJobPayload = {
+    jobId: 'reconf-ack-storm-2',
+    sourceLabel: 'Staffel.Reconf.B (1 Datei)',
+    files: [
+      { cloudFileId: 'r2', filename: 'R2.mkv', megaUrl: `https://mega.nz/file/RECONF02#${makeFileKey(402).b64}` }
+    ]
+  };
+  let releaseSecondPoll = false;
+
   const server = await startMockServer(async (req, res, url, body) => {
     const auth = req.headers.authorization;
     if (req.method === 'POST' && url.pathname === '/api/cloud/mhu-bridge/heartbeat') {
@@ -790,25 +799,39 @@ test('stress 4: mid-job reconfigure() plus 503 ACK storm (3 failures then 4th at
       return;
     }
     if (req.method === 'GET' && url.pathname === '/api/cloud/mhu-bridge/poll') {
-      if (auth === `Bearer ${TOKEN_A}`) {
+      const bearerHeader = String(auth || '');
+      if (bearerHeader.endsWith(TOKEN_A)) {
         tokenAPollCount += 1;
         if (tokenAPollCount === 1) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true, jobs: [jobPayload] }));
           return;
         }
-      } else if (auth === `Bearer ${TOKEN_B}`) {
+      } else if (bearerHeader.endsWith(TOKEN_B)) {
         tokenBPollCount += 1;
         if (tokenBPollCount === 1) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true, jobs: [jobPayload] }));
           return;
         }
+        if (releaseSecondPoll) {
+          releaseSecondPoll = false;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, jobs: [tokenBJobPayload] }));
+          return;
+        }
       }
-      await holdPollRequest(req, res, 300);
+      await holdPollRequest(req, res, 100);
       return;
     }
     if (req.method === 'POST' && url.pathname === '/api/cloud/mhu-bridge/jobs/reconf-ack-storm-1/ack') {
+      ackAttempts += 1;
+      ackTokensSeen.push(auth);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/cloud/mhu-bridge/jobs/reconf-ack-storm-2/ack') {
       ackAttempts += 1;
       ackTokensSeen.push(auth);
       if (ackAttempts <= 3) {
@@ -832,8 +855,10 @@ test('stress 4: mid-job reconfigure() plus 503 ACK storm (3 failures then 4th at
     getSettings: () => currentSettings,
     onJob: async job => {
       onJobExecutions += 1;
-      releaseJob.notifyStarted();
-      await jobGate;
+      if (job.jobId === 'reconf-ack-storm-1') {
+        releaseJob.notifyStarted();
+        await jobGate;
+      }
       return {
         status: 'completed',
         resolvedCount: 1,
@@ -873,23 +898,33 @@ test('stress 4: mid-job reconfigure() plus 503 ACK storm (3 failures then 4th at
     assert.equal(onJobExecutions, 1);
 
     releaseJob.release();
+    await waitForCondition(() => !client._inFlightJobIds.has('reconf-ack-storm-1'), 4000);
+    await sleep(50);
 
+    assert.equal(ackAttempts, 0);
+    assert.deepEqual(ackTokensSeen, []);
+    const statusAfterTokenSwitch = client.getStatus();
+    assert.equal(statusAfterTokenSwitch.state, 'connected');
+    assert.equal(statusAfterTokenSwitch.clientId, 'cli-beta');
+    assert.equal(statusAfterTokenSwitch.lastJobSummary, null);
+    assert.equal(statusAfterTokenSwitch.lastJobAt, null);
+
+    releaseSecondPoll = true;
     await waitForCondition(() => ackedPayloads.length === 1, 6000);
-    await waitForCondition(() => client.getStatus().state === 'connected' && client.getStatus().clientId === 'cli-beta', 4000);
 
-    assert.equal(onJobExecutions, 1);
+    assert.equal(onJobExecutions, 2);
     assert.equal(ackAttempts, 4);
     assert.deepEqual(ackTokensSeen, [
-      `Bearer ${TOKEN_A}`,
-      `Bearer ${TOKEN_A}`,
-      `Bearer ${TOKEN_A}`,
-      `Bearer ${TOKEN_A}`
+      `Bearer ${TOKEN_B}`,
+      `Bearer ${TOKEN_B}`,
+      `Bearer ${TOKEN_B}`,
+      `Bearer ${TOKEN_B}`
     ]);
     assert.equal(ackedPayloads[0].status, 'completed');
     assert.equal(ackedPayloads[0].queuedCount, 1);
 
     const status = client.getStatus();
-    assert.equal(status.lastJobSummary.jobId, 'reconf-ack-storm-1');
+    assert.equal(status.lastJobSummary.jobId, 'reconf-ack-storm-2');
     assert.equal(status.lastJobSummary.status, 'completed');
     assert.equal(status.lastJobSummary.queuedCount, 1);
     assert.ok(status.lastJobAt);
@@ -1086,6 +1121,15 @@ test('stress 5: explicit re-upload (skipDuplicates: false default) vs opt-in dup
         baseUrl: server.baseUrl
       }
     });
+    assert.equal(store.load().globalSettings.mega.cloudDropBridge.token, '');
+
+    await store.saveMegaSettings({
+      cloudDropBridge: {
+        baseUrl: server.baseUrl,
+        token: TOKEN_A
+      }
+    });
+    assert.equal(store.load().globalSettings.mega.cloudDropBridge.token, TOKEN_A);
 
     client = new CloudDropBridgeClient({
       getSettings: () => store.load().globalSettings.mega.cloudDropBridge,

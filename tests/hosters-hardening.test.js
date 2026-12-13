@@ -14,7 +14,21 @@ const { MockAgent, request: realUndiciRequest } = require('undici');
 
 const hosters = require('../lib/hosters');
 const VoeUploader = require('../lib/voe-upload');
-const { extractVoeApiKeyFromHtml } = require('../lib/voe-remote-upload');
+const {
+  extractVoeApiKeyFromHtml,
+  deriveVoeApiKey,
+  clearVoeApiKeyCache,
+  submitVoeRemoteUpload,
+  fetchVoeFileInfo
+} = require('../lib/voe-remote-upload');
+const {
+  fetchByseAccountStorage,
+  clearByseStorageCache
+} = require('../lib/byse-account-storage');
+const {
+  submitByseRemoteUpload,
+  fetchByseFileInfo
+} = require('../lib/byse-remote-upload');
 const VidmolyUploader = require('../lib/vidmoly-upload');
 const DoodstreamUploader = require('../lib/doodstream-upload');
 const UploadManager = require('../lib/upload-manager');
@@ -22,6 +36,14 @@ const ClouddropUploader = require('../lib/clouddrop-upload');
 const { uploadViaLease, shutdownLeasePool } = require('../lib/clouddrop-lease');
 const { e64 } = require('../lib/clouddrop-lease-crypto');
 const { createDoodstreamOtpCoordinator } = require('../lib/account-auth');
+const {
+  classifyAccountFailure,
+  createAccountCooldownController,
+  createAccountPicker
+} = require('../lib/account-rotation');
+const Stats = require('../lib/stats');
+const Throttle = require('../lib/throttle');
+const { createUploadFileReader } = require('../lib/upload-file-io');
 const {
   isHttpParserError,
   isContentLengthMismatchError,
@@ -1373,4 +1395,679 @@ test('hosters, VoeUploader, and VidmolyUploader run baseline recovery or mark tr
       return true;
     }
   );
+});
+
+test('ClouddropUploader /complete rejects 401/500/network errors, 507 fails immediately as storageFull, waitForJob retries CF 403, and HTTP 200 HTML is rejected', async (t) => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-cd-complete-'));
+  t.after(() => fsp.rm(tmpDir, { recursive: true, force: true }));
+  const sampleFile = path.join(tmpDir, 'part.bin');
+  await fsp.writeFile(sampleFile, Buffer.alloc(1024, 0x11));
+
+  const mockAgent = new MockAgent();
+  mockAgent.disableNetConnect();
+  t.after(() => mockAgent.close());
+
+  const apiPool = mockAgent.get('https://clouddrop.cc');
+  const chunkPool = mockAgent.get('https://upload.clouddrop.cc');
+  const expressPool = mockAgent.get('https://express.clouddrop.cc');
+
+  let clock = 1000;
+  let sleepCalls = 0;
+  const uploader = new ClouddropUploader('cd_0123456789abcdef0123456789abcdef', {
+    dispatcher: mockAgent,
+    now: () => clock,
+    sleep: async (ms) => {
+      sleepCalls += 1;
+      clock += ms;
+    }
+  });
+
+  chunkPool.intercept({ path: '/api/cloud/upload/sess-401/chunk/0', method: 'PUT' }).reply(200, JSON.stringify({ ok: true }));
+  apiPool.intercept({ path: '/api/cloud/upload/sess-401/complete', method: 'POST' }).reply(401, JSON.stringify({ error: 'Invalid API key' }), {
+    headers: { 'content-type': 'application/json' }
+  });
+  await assert.rejects(
+    () => uploader._uploadChunksToOvh({ sessionId: 'sess-401', chunkSize: 65536 }, sampleFile, 1024),
+    (err) => {
+      assert.equal(err.status, 401);
+      assert.equal(err.accountError, true);
+      return true;
+    }
+  );
+
+  chunkPool.intercept({ path: '/api/cloud/upload/sess-500/chunk/0', method: 'PUT' }).reply(200, JSON.stringify({ ok: true }));
+  apiPool.intercept({ path: '/api/cloud/upload/sess-500/complete', method: 'POST' }).reply(500, JSON.stringify({ error: 'Server failed' }), {
+    headers: { 'content-type': 'application/json' }
+  });
+  await assert.rejects(
+    () => uploader._uploadChunksToOvh({ sessionId: 'sess-500', chunkSize: 65536 }, sampleFile, 1024),
+    (err) => {
+      assert.equal(err.status, 500);
+      assert.equal(err.transientNetwork, true);
+      return true;
+    }
+  );
+
+  chunkPool.intercept({ path: '/api/cloud/upload/sess-net/chunk/0', method: 'PUT' }).reply(200, JSON.stringify({ ok: true }));
+  apiPool.intercept({ path: '/api/cloud/upload/sess-net/complete', method: 'POST' }).replyWithError(new Error('socket reset')).times(3);
+  await assert.rejects(
+    () => uploader._uploadChunksToOvh({ sessionId: 'sess-net', chunkSize: 65536 }, sampleFile, 1024),
+    (err) => {
+      assert.equal(err.transientNetwork, true);
+      return true;
+    }
+  );
+
+  chunkPool.intercept({ path: '/api/cloud/upload/sess-ok/chunk/0', method: 'PUT' }).reply(200, JSON.stringify({ ok: true }));
+  apiPool.intercept({ path: '/api/cloud/upload/sess-ok/complete', method: 'POST' }).reply(200, JSON.stringify({}), {
+    headers: { 'content-type': 'application/json' }
+  });
+  const okId = await uploader._uploadChunksToOvh({ sessionId: 'sess-ok', chunkSize: 65536 }, sampleFile, 1024);
+  assert.equal(okId, 'sess-ok');
+
+  sleepCalls = 0;
+  apiPool.intercept({ path: '/api/cloud/upload?mode=rename', method: 'POST' }).reply(507, JSON.stringify({ error: 'Storage quota exceeded' }), {
+    headers: { 'content-type': 'application/json' }
+  });
+  await assert.rejects(
+    () => uploader._uploadSimple(sampleFile, 'part.bin', 1024),
+    (err) => {
+      assert.equal(err.status, 507);
+      assert.equal(err.storageFull, true);
+      assert.equal(err.accountError, true);
+      assert.notEqual(err.transientNetwork, true);
+      return true;
+    }
+  );
+  assert.equal(sleepCalls, 0);
+
+  sleepCalls = 0;
+  apiPool.intercept({ path: '/api/cloud/upload/init', method: 'POST' }).reply(507, JSON.stringify({ error: 'Insufficient storage' }), {
+    headers: { 'content-type': 'application/json' }
+  });
+  await assert.rejects(
+    () => uploader._initSession('part.bin', 1024, false),
+    (err) => {
+      assert.equal(err.status, 507);
+      assert.equal(err.storageFull, true);
+      assert.equal(err.accountError, true);
+      return true;
+    }
+  );
+  assert.equal(sleepCalls, 0);
+
+  let jobPollCalls = 0;
+  apiPool.intercept({ path: '/api/cloud/upload/jobs/job-cf-403', method: 'GET' }).reply(() => {
+    jobPollCalls += 1;
+    if (jobPollCalls === 1) {
+      return {
+        statusCode: 403,
+        data: '<!doctype html><html><head><title>Just a moment...</title></head><body>Cloudflare challenge-platform</body></html>',
+        responseOptions: { headers: { 'content-type': 'text/html', server: 'cloudflare', 'cf-ray': 'abc-FRA' } }
+      };
+    }
+    return {
+      statusCode: 200,
+      data: JSON.stringify({ status: 'done', terminal: true, result: { fileId: 'file-cf-ok' } }),
+      responseOptions: { headers: { 'content-type': 'application/json' } }
+    };
+  }).times(2);
+  const jobResult = await uploader.waitForJob('job-cf-403');
+  assert.equal(jobResult.file_code, 'file-cf-ok');
+  assert.equal(jobPollCalls, 2);
+
+  const htmlUploader = new ClouddropUploader('cd_0123456789abcdef0123456789abcdef', {
+    dispatcher: mockAgent,
+    now: () => clock,
+    sleep: async () => { clock += 600_000; }
+  });
+  expressPool.intercept({ path: '/upload/sess-exp/chunk/0', method: 'PUT' }).reply(200, '<html>proxy error</html>', {
+    headers: { 'content-type': 'text/html' }
+  }).times(2);
+  await assert.rejects(
+    () => htmlUploader._putExpressChunk(
+      { sessionId: 'sess-exp', baseUrl: 'https://express.clouddrop.cc', ticket: 't1' },
+      0,
+      Buffer.alloc(16, 0xaa)
+    ),
+    (err) => {
+      assert.equal(err.status, 200);
+      assert.equal(err.transientNetwork, true);
+      return true;
+    }
+  );
+
+  expressPool.intercept({ path: '/upload/sess-exp/chunk/0', method: 'PUT' }).reply(204, '');
+  const stored204 = await htmlUploader._putExpressChunk(
+    { sessionId: 'sess-exp', baseUrl: 'https://express.clouddrop.cc', ticket: 't1' },
+    0,
+    Buffer.alloc(16, 0xaa)
+  );
+  assert.equal(stored204, 'stored');
+
+  expressPool.intercept({ path: '/upload/sess-exp2/chunk/0', method: 'PUT' }).reply(200, JSON.stringify({ ok: true }), {
+    headers: { 'content-type': 'application/json' }
+  });
+  apiPool.intercept({ path: '/api/cloud/upload/sess-exp2/complete', method: 'POST' }).reply(200, '{truncated-json', {
+    headers: { 'content-type': 'application/json' }
+  }).times(2);
+  await assert.rejects(
+    () => htmlUploader._uploadExpress(
+      { sessionId: 'sess-exp2', uploadBaseUrl: 'https://express.clouddrop.cc', uploadTicket: 't1', chunkSize: 65536 },
+      sampleFile,
+      1024
+    ),
+    (err) => {
+      assert.equal(err.status, 200);
+      assert.equal(err.transientNetwork, true);
+      return true;
+    }
+  );
+});
+
+test('account-rotation clamps backward clock jumps and 32-bit timer overflow, expires getState, clamps picker cursors, and classifies session-missing as cooldown', () => {
+  let clock = 1_700_000_000_000;
+  const scheduled = [];
+  const controller = createAccountCooldownController({
+    now: () => clock,
+    setTimer: (fn, delayMs) => {
+      const entry = { fn, delayMs, cleared: false };
+      scheduled.push(entry);
+      return entry;
+    },
+    clearTimer: (entry) => {
+      if (entry) entry.cleared = true;
+    }
+  });
+
+  controller.markFailure({ hoster: 'byse.sx', accountId: 'acc1', mode: 'cooldown' });
+  assert.equal(scheduled.length, 1);
+  assert.equal(scheduled[0].delayMs, 15 * 60_000);
+
+  clock -= 30 * 24 * 60 * 60 * 1000;
+  scheduled[0].fn();
+  assert.equal(scheduled.length, 2);
+  assert.ok(scheduled[1].delayMs <= 15 * 60_000);
+  assert.ok(scheduled[1].delayMs <= 2_147_483_647);
+  const clampedState = controller.getState('byse.sx', 'acc1');
+  assert.ok(clampedState);
+  assert.ok(clampedState.pausedUntil - clock <= 15 * 60_000);
+
+  clock += 16 * 60_000;
+  assert.equal(controller.isExcluded('byse.sx', 'acc1'), false);
+  assert.deepEqual(controller.list(), []);
+  assert.equal(controller.getState('byse.sx', 'acc1'), null);
+  controller.dispose();
+
+  const largeDelays = [];
+  const longController = createAccountCooldownController({
+    now: () => 1000,
+    maxCooldownMs: 3_000_000_000,
+    setTimer: (_fn, delayMs) => {
+      largeDelays.push(delayMs);
+      return {};
+    },
+    clearTimer: () => {}
+  });
+  longController.markFailure({ hoster: 'voe.sx', accountId: 'a1', mode: 'cooldown' });
+  assert.ok(largeDelays.every((d) => d <= 2_147_483_647));
+  longController.dispose();
+
+  assert.equal(classifyAccountFailure(new Error('VOE Login fehlgeschlagen: Keine Session erhalten')), 'cooldown');
+  assert.equal(classifyAccountFailure(new Error('Vidmoly Login fehlgeschlagen: Keine Session erhalten (vidmoly_session fehlt)')), 'cooldown');
+  assert.equal(classifyAccountFailure(new Error('VOE Login fehlgeschlagen: Falscher Username oder Passwort')), 'manual');
+  assert.equal(classifyAccountFailure(new Error('VOE Login fehlgeschlagen (HTTP 401)')), 'manual');
+  assert.equal(classifyAccountFailure(new Error('Vidmoly Login fehlgeschlagen: OTP erforderlich')), 'manual');
+
+  const picker = createAccountPicker({
+    hosters: {
+      'byse.sx': [
+        { id: 'acc-1', enabled: true, apiKey: 'k1' },
+        { id: 'acc-2', enabled: true, apiKey: 'k2' }
+      ]
+    },
+    hosterSettings: { 'byse.sx': { rotateAccounts: true } },
+    hasCreds: () => true,
+    indices: { 'byse.sx': -1 }
+  });
+  const firstPick = picker('byse.sx');
+  assert.equal(firstPick.id, 'acc-1');
+
+  const floatPicker = createAccountPicker({
+    hosters: {
+      'byse.sx': [
+        { id: 'acc-1', enabled: true, apiKey: 'k1' },
+        { id: 'acc-2', enabled: true, apiKey: 'k2' }
+      ]
+    },
+    hosterSettings: { 'byse.sx': { rotateAccounts: true } },
+    hasCreds: () => true,
+    indices: { 'byse.sx': 1.8 }
+  });
+  const secondPick = floatPicker('byse.sx');
+  assert.equal(secondPick.id, 'acc-2');
+});
+
+test('stats classifies stall/timeout as network, German account errors as account-error, escapes Markdown/BBCode, and excludes aborted from fail', () => {
+  assert.equal(Stats.classifyErrorCategory('Upload zu byse.sx abgebrochen (keine Datenübertragung seit 120s)'), 'network');
+  assert.equal(Stats.classifyErrorCategory('VOE Upload abgebrochen (keine Datenübertragung seit 120s)'), 'network');
+  assert.equal(Stats.classifyErrorCategory('The operation was aborted due to timeout'), 'network');
+  assert.equal(Stats.classifyErrorCategory('VOE Upload-Fehler: Cloudflare-Schutzseite (HTTP 403)'), 'network');
+  assert.equal(Stats.classifyErrorCategory('Vom Benutzer abgebrochen'), 'aborted');
+
+  const accountErrors = [
+    'Alle Accounts für byse.sx sind pausiert (Cooldown)',
+    'BYSE Account-Speicher voll',
+    'VOE Account-Speicher voll',
+    'Falscher Username oder Passwort',
+    'Upload für diesen Account deaktiviert',
+    'HTTP 401',
+    'BYSE Konto nicht verfügbar',
+    'Vidmoly Login fehlgeschlagen: OTP erforderlich'
+  ];
+  for (const msg of accountErrors) {
+    assert.equal(Stats.classifyErrorCategory(msg), 'account-error', msg);
+    assert.equal(Stats.isRetryableCategory(Stats.classifyErrorCategory(msg)), false, msg);
+  }
+
+  const md = Stats.formatLinks([
+    { fileName: '[SubGroup] Movie (2026) [1080p]\\clip.mkv', hoster: 'voe.sx', url: 'https://voe.sx/v/(1) a' }
+  ], 'markdown');
+  assert.equal(md, '- [\\[SubGroup\\] Movie (2026) \\[1080p\\]\\\\clip.mkv](https://voe.sx/v/%281%29%20a)');
+
+  const bb = Stats.formatLinks([
+    { fileName: 'Movie [/url][url=https://evil]x[/url]', hoster: 'voe.sx', url: 'https://voe.sx/v/a]b[c' }
+  ], 'bbcode');
+  assert.equal(bb, '[url=https://voe.sx/v/a%5Db%5Bc]Movie (/url)(url=https://evil)x(/url)[/url]');
+
+  const perHoster = Stats.summarizePerHoster([
+    {
+      timestamp: new Date().toISOString(),
+      files: [
+        {
+          name: 'a.mkv',
+          results: [
+            { hoster: 'voe.sx', status: 'done' },
+            { hoster: 'voe.sx', status: 'aborted' },
+            { hoster: 'voe.sx', status: 'skipped' },
+            { hoster: 'byse.sx', status: 'aborted' },
+            { hoster: 'byse.sx', status: 'skipped' }
+          ]
+        }
+      ]
+    }
+  ]);
+  assert.equal(perHoster['voe.sx'].ok, 1);
+  assert.equal(perHoster['voe.sx'].fail, 0);
+  assert.equal(perHoster['voe.sx'].skipped, 1);
+  assert.equal(perHoster['voe.sx'].aborted, 1);
+  assert.equal(perHoster['voe.sx'].rate, 1);
+  assert.equal(perHoster['byse.sx'].fail, 0);
+  assert.equal(perHoster['byse.sx'].rate, null);
+});
+
+test('Throttle ignores non-finite bytes and upload-file-io retries transient EPERM locks', async (t) => {
+  const throttle = new Throttle(1000, { now: () => 5000 });
+  await throttle.consume(Infinity);
+  await throttle.consume(NaN);
+  await throttle.consume(-10);
+  assert.equal(Number.isFinite(throttle.nextFreeAt), true);
+  await throttle.consume(500);
+  assert.equal(Number.isFinite(throttle.nextFreeAt), true);
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-eperm-retry-'));
+  t.after(() => fsp.rm(tmpDir, { recursive: true, force: true }));
+  const sampleFile = path.join(tmpDir, 'locked.bin');
+  await fsp.writeFile(sampleFile, Buffer.from('eperm-ok-payload'));
+
+  let openCalls = 0;
+  const reader = createUploadFileReader({
+    open: async (file) => {
+      openCalls += 1;
+      if (openCalls <= 2) {
+        const err = new Error('operation not permitted');
+        err.code = 'EPERM';
+        throw err;
+      }
+      return fsp.open(file, 'r');
+    }
+  });
+  const chunks = [];
+  for await (const chunk of reader.read(sampleFile)) {
+    chunks.push(Buffer.from(chunk));
+  }
+  assert.equal(openCalls, 3);
+  assert.equal(Buffer.concat(chunks).toString('utf8'), 'eperm-ok-payload');
+});
+
+test('hosters fixes parseDoodstreamResult URL synthesis, apiGet non-200 status, payloadStatus 400 throw, UND_ERR_SOCKET recovery, and recovery abort', async (t) => {
+  const doodParsed = hosters.__test.parseDoodstreamResult({ status: 200, result: [{ filecode: 'abc123def456' }] });
+  assert.deepEqual(doodParsed, {
+    download_url: 'https://doodstream.com/d/abc123def456',
+    embed_url: 'https://doodstream.com/e/abc123def456',
+    file_code: 'abc123def456'
+  });
+
+  const originalFetch = global.fetch;
+  t.after(() => { global.fetch = originalFetch; });
+
+  global.fetch = async () => makeFetchResponse({ status: 1, msg: 'Denied' }, 403, { 'content-type': 'application/json' });
+  await assert.rejects(() => hosters.__test.apiGet('https://api.byse.sx/upload/server?key=k1'), (err) => {
+    assert.equal(err.httpStatus, 403);
+    assert.equal(err.accountError, true);
+    return true;
+  });
+
+  global.fetch = async () => makeFetchResponse({ status: true, msg: 'Crash' }, 500, { 'content-type': 'application/json' });
+  await assert.rejects(() => hosters.__test.apiGet('https://api.byse.sx/upload/server?key=k1'), (err) => {
+    assert.equal(err.httpStatus, 500);
+    assert.equal(err.transientNetwork, true);
+    return true;
+  });
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-hosters-fix-'));
+  t.after(() => fsp.rm(tmpDir, { recursive: true, force: true }));
+  const sampleFile = path.join(tmpDir, 'SocketRecovery.mkv');
+  await fsp.writeFile(sampleFile, Buffer.alloc(1024, 0x55));
+
+  let uploadMode = 'status400';
+  const rawSockets = new Set();
+  const rawServer = net.createServer((sock) => {
+    rawSockets.add(sock);
+    sock.once('close', () => rawSockets.delete(sock));
+    let headerBuf = Buffer.alloc(0);
+    let headerParsed = false;
+    let contentLength = 0;
+    let bodyBytes = 0;
+    let responded = false;
+
+    const respond = () => {
+      if (responded) return;
+      responded = true;
+      if (uploadMode === 'status400') {
+        const body = JSON.stringify({ status: 400, msg: 'Bad request' });
+        sock.end(`HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`);
+      } else {
+        sock.write('HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: keep-alive\r\n\r\n{"partial":');
+        sock.destroy();
+      }
+    };
+
+    sock.on('data', (chunk) => {
+      if (!headerParsed) {
+        headerBuf = Buffer.concat([headerBuf, chunk]);
+        const idx = headerBuf.indexOf('\r\n\r\n');
+        if (idx === -1) return;
+        headerParsed = true;
+        const headerStr = headerBuf.subarray(0, idx).toString('latin1');
+        const clMatch = /content-length:\s*(\d+)/i.exec(headerStr);
+        contentLength = clMatch ? Number(clMatch[1]) : 0;
+        bodyBytes = headerBuf.length - (idx + 4);
+      } else {
+        bodyBytes += chunk.length;
+      }
+      if (bodyBytes >= contentLength) respond();
+    });
+  });
+  const rawPort = await new Promise((resolve, reject) => {
+    rawServer.once('error', reject);
+    rawServer.listen(0, '127.0.0.1', () => {
+      rawServer.off('error', reject);
+      resolve(rawServer.address().port);
+    });
+  });
+
+  let listCalls = 0;
+  let abortControllerToTrigger = null;
+  const apiServer = createTrackedHttpServer((req, res) => {
+    listCalls += 1;
+    if (abortControllerToTrigger) {
+      abortControllerToTrigger.abort();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 200, result: { files: [] } }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      status: 200,
+      result: { files: [{ file_code: 'sockRec99', title: 'SocketRecovery' }] }
+    }));
+  });
+  const apiPort = await apiServer.listen();
+  t.after(async () => {
+    await apiServer.close();
+    for (const s of rawSockets) s.destroy();
+    rawSockets.clear();
+    await new Promise((r) => rawServer.close(() => r()));
+  });
+
+  global.fetch = async () => makeFetchResponse({ status: 200, result: `http://127.0.0.1:${rawPort}/upload` }, 200, { 'content-type': 'application/json' });
+
+  const rewrittenHosters = loadHostersWithUrlRewrite((url) => {
+    if (url.includes('/file/list')) return `http://127.0.0.1:${apiPort}/file/list`;
+    return url;
+  });
+  rewrittenHosters.__test.BYSE_POLL.delayMs = 5;
+  rewrittenHosters.__test.BYSE_POLL.attempts = 2;
+
+  listCalls = 0;
+  await assert.rejects(
+    () => rewrittenHosters.uploadFile('byse.sx', sampleFile, 'byse-key-400', null, null, null, { byseBaseline: new Set() }),
+    (err) => {
+      assert.equal(err.httpStatus, 400);
+      return true;
+    }
+  );
+  assert.equal(listCalls, 0);
+
+  uploadMode = 'socketClose';
+  const sharedBaseline = new Set();
+  const recovered = await rewrittenHosters.uploadFile('byse.sx', sampleFile, 'byse-key-sock', null, null, null, { byseBaseline: sharedBaseline });
+  assert.equal(recovered.file_code, 'sockRec99');
+  assert.equal(sharedBaseline.has('sockRec99'), true);
+
+  abortControllerToTrigger = new AbortController();
+  await assert.rejects(
+    () => rewrittenHosters.uploadFile('byse.sx', sampleFile, 'byse-key-abort', null, abortControllerToTrigger.signal, null, { byseBaseline: new Set() }),
+    (err) => err && err.name === 'AbortError'
+  );
+  abortControllerToTrigger = null;
+});
+
+test('VOE, Vidmoly, Doodstream, and remote/storage helpers classify JSON/HTTP status, TimeoutError, HTTP 524, and concurrent deriveVoeApiKey cleanly', async (t) => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-multi-hoster-'));
+  t.after(() => fsp.rm(tmpDir, { recursive: true, force: true }));
+  const sampleFile = path.join(tmpDir, 'ClipItem.mkv');
+  await fsp.writeFile(sampleFile, Buffer.alloc(512, 0x33));
+
+  const mockServer = createTrackedHttpServer((req, res) => {
+    req.resume();
+    req.once('end', () => {
+      const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+      if (pathname === '/voe-ok-msg') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ success: true, message: 'Upload successful' }));
+      } else if (pathname === '/voe-403-json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 403, msg: 'Forbidden' }));
+      } else if (pathname === '/vm-200-ok') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 200, msg: 'OK' }));
+      } else if (pathname === '/vm-401-json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 401, msg: 'Invalid session' }));
+      } else if (pathname === '/vm-524') {
+        res.writeHead(524, { 'Content-Type': 'text/html' });
+        res.end('<html>524 A timeout occurred</html>');
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+  });
+  const port = await mockServer.listen();
+  t.after(() => mockServer.close());
+
+  const originalFetch = global.fetch;
+  t.after(() => { global.fetch = originalFetch; });
+
+  global.fetch = async () => makeFetchResponse('Not Found', 404, { 'content-type': 'text/html' });
+  const voe404 = new VoeUploader({ cookies: [['voe_session', 's1']] });
+  await assert.rejects(() => voe404._getUploadParams(), (err) => {
+    assert.equal(err.hosterTransient, true);
+    assert.notEqual(err.accountError, true);
+    return true;
+  });
+
+  let voePollCalls = 0;
+  const makeVoe = (route) => {
+    const v = new VoeUploader({ cookies: [['voe_session', 's1']] });
+    v._captureFileCodes = async () => new Set();
+    v._getUploadParams = async () => ({ csrfToken: 'tok', storage: null });
+    v._getDeliveryNode = async () => ({ uploadServer: `http://127.0.0.1:${port}${route}`, sessionId: 's1' });
+    v._resolveUploadedFile = async () => {
+      voePollCalls += 1;
+      return { file_code: 'voeRec200', download_url: 'https://voe.sx/voeRec200', embed_url: 'https://voe.sx/e/voeRec200' };
+    };
+    return v;
+  };
+  const voeRes = await makeVoe('/voe-ok-msg').upload(sampleFile);
+  assert.equal(voeRes.file_code, 'voeRec200');
+  assert.equal(voePollCalls, 1);
+
+  voePollCalls = 0;
+  await assert.rejects(() => makeVoe('/voe-403-json').upload(sampleFile), (err) => {
+    assert.equal(err.httpStatus, 403);
+    assert.equal(err.accountError, true);
+    return true;
+  });
+  assert.equal(voePollCalls, 0);
+
+  let vmPollCalls = 0;
+  const makeVm = (route) => {
+    const vm = new VidmolyUploader({ cookies: [['vidmoly_session', 's1']], csrfToken: 'c1', userId: '1' });
+    vm.getUploadParams = async () => ({ uploadUrl: `http://127.0.0.1:${port}${route}`, params: { sess_id: 's1' }, fileFieldName: 'file' });
+    vm._captureVmFileCodes = async () => new Set();
+    vm._resolveUploadedFileFromVmApi = async () => {
+      vmPollCalls += 1;
+      return { file_code: 'vmRec200', download_url: 'https://vidmoly.me/w/vmRec200', embed_url: 'https://vidmoly.me/embed-vmRec200.html' };
+    };
+    return vm;
+  };
+
+  const vmOk = await makeVm('/vm-200-ok').upload(sampleFile);
+  assert.equal(vmOk.file_code, 'vmRec200');
+  assert.equal(vmPollCalls, 1);
+
+  vmPollCalls = 0;
+  await assert.rejects(() => makeVm('/vm-401-json').upload(sampleFile), (err) => {
+    assert.equal(err.httpStatus, 401);
+    assert.equal(err.accountError, true);
+    assert.notEqual(err.fileRejected, true);
+    return true;
+  });
+  assert.equal(vmPollCalls, 0);
+
+  vmPollCalls = 0;
+  const vm524 = await makeVm('/vm-524').upload(sampleFile);
+  assert.equal(vm524.file_code, 'vmRec200');
+  assert.equal(vmPollCalls, 1);
+
+  global.fetch = async () => {
+    const err = new Error('The operation was aborted due to timeout');
+    err.name = 'TimeoutError';
+    throw err;
+  };
+  const vmTimeout = new VidmolyUploader({ cookies: [['vidmoly_session', 's1']] });
+  await assert.rejects(() => vmTimeout._fetch('https://vidmoly.me/api/upload/config'), (err) => {
+    assert.equal(err.transientNetwork, true);
+    return true;
+  });
+
+  const doodTimeout = new DoodstreamUploader({ cookies: [['xfsts', 's1']], sessId: 's1' });
+  doodTimeout._sleep = async () => {};
+  await assert.rejects(() => doodTimeout._fetch('https://doodstream.com/?op=upload_get_srv'), (err) => {
+    assert.equal(err.transientNetwork, true);
+    return true;
+  });
+
+  const dood = new DoodstreamUploader({ cookies: [['xfsts', 's1']], sessId: 's1' });
+  const doodOk = dood._extractFromJson({ status: 'OK', msg: 'OK', result: [{ filecode: 'doodOk1234' }] });
+  assert.equal(doodOk.file_code, 'doodOk1234');
+  assert.throws(
+    () => dood._extractFromJson({ status: 401, message: 'Unauthorized' }),
+    (err) => err.httpStatus === 401 && err.accountError === true
+  );
+  dood._fetch = async () => makeFetchResponse('<html>no link</html>', 200, { 'content-type': 'text/html' });
+  await assert.rejects(
+    () => dood._parseUploadResponse('<form><input type="hidden" name="op" value="upload_result"><input type="hidden" name="st" value="Invalid session"></form>'),
+    (err) => {
+      assert.equal(err.accountError, true);
+      assert.notEqual(err.fileRejected, true);
+      return true;
+    }
+  );
+  assert.match(DoodstreamUploader.getDoodstreamLogPath(), /doodstream-debug\.log$/);
+
+  clearByseStorageCache();
+  await assert.rejects(
+    () => fetchByseAccountStorage('byse-key-401', {
+      forceRefresh: true,
+      fetchImpl: async () => makeFetchResponse({ status: 200, msg: 'Denied' }, 401, { 'content-type': 'application/json' })
+    }),
+    (err) => err.accountError === true
+  );
+  await assert.rejects(
+    () => submitByseRemoteUpload('byse-key-500', 'https://example.com/a.mp4', {
+      fetchImpl: async () => makeFetchResponse({ status: 1, msg: 'Crash' }, 500, { 'content-type': 'application/json' })
+    }),
+    (err) => err.transientNetwork === true
+  );
+  await assert.rejects(
+    () => fetchByseFileInfo('byse-key-401', 'code1234', {
+      fetchImpl: async () => makeFetchResponse({ status: 200, msg: 'Bad key' }, 401, { 'content-type': 'application/json' })
+    }),
+    (err) => err.accountError === true
+  );
+  await assert.rejects(
+    () => submitVoeRemoteUpload({ id: 'v1', apiKey: 'voe-key-401-123456' }, 'https://example.com/a.mp4', {
+      fetchImpl: async () => makeFetchResponse({ status: 200, msg: 'Bad key' }, 401, { 'content-type': 'application/json' })
+    }),
+    (err) => err.accountError === true
+  );
+  await assert.rejects(
+    () => fetchVoeFileInfo('voe-key-500-123456', 'code1234', {
+      fetchImpl: async () => makeFetchResponse({ status: 1, msg: 'Crash' }, 500, { 'content-type': 'application/json' })
+    }),
+    (err) => err.transientNetwork === true
+  );
+
+  clearVoeApiKeyCache('voe-shared-1');
+  let releaseSettings;
+  const settingsGate = new Promise((resolve) => { releaseSettings = resolve; });
+  const sharedSettingsHtml = `
+    <nav id="sidebarMenu"><small>Storage<span>10.00 GB</span><span class="float-end">12.00 GB</span></small></nav>
+    <input type="text" name="api_key" value="SharedDerivedVoeApiKey12345678">
+  `;
+  const origLogin = VoeUploader.prototype.login;
+  VoeUploader.prototype.login = async function fakeLogin() {
+    this.cookies.set('voe_session', 'shared-sess');
+  };
+  t.after(() => {
+    VoeUploader.prototype.login = origLogin;
+    clearVoeApiKeyCache('voe-shared-1');
+  });
+
+  const sharedAccount = { id: 'voe-shared-1', email: 'u@example.com', password: 'pw' };
+  const sharedFetch = async () => {
+    await settingsGate;
+    return makeFetchResponse(sharedSettingsHtml, 200, { 'content-type': 'text/html' });
+  };
+
+  const largeCaller = deriveVoeApiKey(sharedAccount, { fileSize: 5 * 1024 ** 3, fetchImpl: sharedFetch });
+  const smallCaller = deriveVoeApiKey(sharedAccount, { fileSize: 500 * 1024 ** 2, fetchImpl: sharedFetch });
+  releaseSettings();
+
+  await assert.rejects(() => largeCaller, (err) => err.storageFull === true && err.accountError === true);
+  assert.equal(await smallCaller, 'SharedDerivedVoeApiKey12345678');
 });

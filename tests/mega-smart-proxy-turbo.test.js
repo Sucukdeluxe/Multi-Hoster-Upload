@@ -2,8 +2,15 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const http = require('node:http');
 const net = require('node:net');
+const tls = require('node:tls');
+
+const {
+  clearLenientHttpHosts,
+  isLenientHttpHost,
+} = require('../lib/http-error-utils');
 
 const {
   BAN_509_DURATION_MS,
@@ -11,7 +18,6 @@ const {
   parseProxyLine,
   parseProxyConfig,
   fetchChunkViaProxy,
-  openProxyChunkStream,
   resolvePublicIp,
   getProxySpeedTier,
   getRecommendedChunkSize,
@@ -1314,5 +1320,292 @@ test('mid-chunk TCP crash, silent freeze, and mid-stream hedge abort tear down c
   } finally {
     await manager.close();
     await mockProxy.destroyAll();
+  }
+});
+
+function createSelfSignedTlsCredentials() {
+  const asnLen = (n) => {
+    if (n < 128) return Buffer.from([n]);
+    const bytes = [];
+    let rem = n;
+    while (rem > 0) {
+      bytes.unshift(rem & 0xff);
+      rem >>= 8;
+    }
+    return Buffer.from([0x80 | bytes.length, ...bytes]);
+  };
+  const tlv = (tag, val) => Buffer.concat([Buffer.from([tag]), asnLen(val.length), val]);
+  const seq = (...parts) => tlv(0x30, Buffer.concat(parts));
+  const oid = (bytes) => tlv(0x06, Buffer.from(bytes));
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const spki = publicKey.export({ type: 'spki', format: 'der' });
+  const sha256Rsa = seq(oid([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b]), Buffer.from([0x05, 0x00]));
+  const cn = seq(tlv(0x31, seq(oid([0x55, 0x04, 0x03]), tlv(0x13, Buffer.from('127.0.0.1')))));
+  const validity = seq(tlv(0x17, Buffer.from('240101000000Z')), tlv(0x17, Buffer.from('350101000000Z')));
+  const tbs = seq(tlv(0x02, Buffer.from([0x01])), sha256Rsa, cn, validity, cn, spki);
+  const sig = crypto.sign('sha256', tbs, privateKey);
+  const certDer = seq(tbs, sha256Rsa, tlv(0x03, Buffer.concat([Buffer.from([0x00]), sig])));
+  const cert = `-----BEGIN CERTIFICATE-----\n${certDer.toString('base64').match(/.{1,64}/g).join('\n')}\n-----END CERTIFICATE-----\n`;
+  const key = privateKey.export({ type: 'pkcs8', format: 'pem' });
+  return { key, cert };
+}
+
+test('lenient HTTPS CONNECT routes strictly through proxy tunnel with 0 direct bypasses and 0 leaked sockets', async () => {
+  clearLenientHttpHosts();
+  const { key, cert } = createSelfSignedTlsCredentials();
+  const originSockets = new Set();
+  let originConnections = 0;
+  let proxyConnectCount = 0;
+  let proxyForwardedBytes = 0;
+  const proxySockets = new Set();
+
+  const tlsOrigin = tls.createServer({ key, cert }, (sock) => {
+    originConnections += 1;
+    originSockets.add(sock);
+    sock.once('close', () => originSockets.delete(sock));
+    let raw = '';
+    sock.on('data', (chunk) => {
+      raw += chunk.toString('latin1');
+      if (!raw.includes('\r\n\r\n')) return;
+      const body = Buffer.from('lenient-https-via-connect-ok');
+      const header =
+        'HTTP/1.1 200 OK\r\n' +
+        `Content-Length: ${body.length}\r\n` +
+        'X-Bare-LF: yes\n' +
+        'Connection: close\r\n' +
+        '\r\n';
+      sock.write(header);
+      sock.end(body);
+    });
+    sock.on('error', () => {});
+  });
+
+  const connectProxy = http.createServer((_req, res) => {
+    res.writeHead(405);
+    res.end();
+  });
+  connectProxy.on('connection', (sock) => {
+    proxySockets.add(sock);
+    sock.once('close', () => proxySockets.delete(sock));
+  });
+  connectProxy.on('connect', (req, clientSock, head) => {
+    proxyConnectCount += 1;
+    const [host, rawPort] = String(req.url || '').split(':');
+    const upstream = net.connect(Number(rawPort || 443), host, () => {
+      clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head && head.length > 0) {
+        proxyForwardedBytes += head.length;
+        upstream.write(head);
+      }
+      clientSock.on('data', (chunk) => {
+        proxyForwardedBytes += chunk.length;
+      });
+      upstream.pipe(clientSock);
+      clientSock.pipe(upstream);
+    });
+    proxySockets.add(upstream);
+    upstream.once('close', () => {
+      proxySockets.delete(upstream);
+      if (!clientSock.destroyed) clientSock.resume();
+    });
+    upstream.on('error', () => {
+      if (!clientSock.destroyed) clientSock.destroy();
+    });
+    clientSock.on('error', () => {
+      if (!upstream.destroyed) upstream.destroy();
+    });
+  });
+
+  const originPort = await listenServer(tlsOrigin);
+  const proxyPort = await listenServer(connectProxy);
+  const proxyEntry = parseProxyLine(`http://127.0.0.1:${proxyPort}`);
+
+  try {
+    const res = await fetchChunkViaProxy(`https://127.0.0.1:${originPort}/dl/tls-lenient`, proxyEntry, {
+      insecureHTTPParser: true,
+      connectTimeoutMs: 2000,
+      idleTimeoutMs: 2000,
+      totalTimeoutMs: 5000,
+      requestTls: { rejectUnauthorized: false },
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.toString('utf8'), 'lenient-https-via-connect-ok');
+    assert.equal(proxyConnectCount, 1);
+    assert.equal(originConnections, 1);
+    assert.ok(proxyForwardedBytes > 0);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(proxySockets.size, 0);
+    assert.equal(originSockets.size, 0);
+  } finally {
+    clearLenientHttpHosts();
+    for (const s of proxySockets) s.destroy();
+    for (const s of originSockets) s.destroy();
+    await closeServer(connectProxy);
+    await closeServer(tlsOrigin);
+  }
+});
+
+test('retire() keeps active retained downloads alive and closes once final user releases', async () => {
+  let releaseResponse = null;
+  const mockProxy = createMockHttpProxyServer((_req, res) => {
+    releaseResponse = () => {
+      res.writeHead(200, { 'Content-Length': '5' });
+      res.end('alive');
+    };
+  });
+  const port = await listenServer(mockProxy.server);
+  const manager = new MegaSmartProxyManager({
+    customProxies: `http://127.0.0.1:${port}`,
+    usePublicProxyFallback: false,
+  });
+
+  try {
+    assert.equal(manager.retain(), 1);
+    const proxy = manager.acquireProxy();
+    assert.ok(proxy);
+
+    const inflightPromise = manager.fetchChunkViaProxy('http://mega.test/retire-inflight', proxy, {
+      connectTimeoutMs: 2000,
+      idleTimeoutMs: 2000,
+      totalTimeoutMs: 5000,
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    await manager.retire();
+    assert.equal(manager._retired, true);
+    assert.equal(manager._closed, false);
+
+    assert.equal(typeof releaseResponse, 'function');
+    releaseResponse();
+
+    const res = await inflightPromise;
+    assert.equal(res.status, 200);
+    assert.equal(res.body.toString('utf8'), 'alive');
+    assert.equal(manager._closed, false);
+
+    await manager.releaseUse();
+    assert.equal(manager._closed, true);
+
+    const idleMgr = new MegaSmartProxyManager({
+      customProxies: `http://127.0.0.1:${port}`,
+      usePublicProxyFallback: false,
+    });
+    await idleMgr.retire();
+    assert.equal(idleMgr._closed, true);
+  } finally {
+    await manager.close();
+    await mockProxy.destroyAll();
+  }
+});
+
+test('parseProxyLine accepts @ in ip:port:user:pass and rejects malformed @ lines', () => {
+  const emailUser = parseProxyLine('1.2.3.4:8080:user@example.com:secret123');
+  assert.ok(emailUser);
+  assert.equal(emailUser.host, '1.2.3.4');
+  assert.equal(emailUser.port, 8080);
+  assert.equal(emailUser.username, 'user@example.com');
+  assert.equal(emailUser.password, 'secret123');
+
+  const atPass = parseProxyLine('1.2.3.4:8080:myuser:p@ssword');
+  assert.ok(atPass);
+  assert.equal(atPass.host, '1.2.3.4');
+  assert.equal(atPass.port, 8080);
+  assert.equal(atPass.username, 'myuser');
+  assert.equal(atPass.password, 'p@ssword');
+
+  assert.equal(parseProxyLine('1.2.3.4:8080@bad'), null);
+});
+
+test('broken proxy HTTP 502 with bare-LF headers does not poison markLenientHttpHost', async () => {
+  clearLenientHttpHosts();
+  const sockets = new Set();
+  const brokenProxy = net.createServer((sock) => {
+    sockets.add(sock);
+    sock.once('close', () => sockets.delete(sock));
+    sock.on('data', () => {
+      sock.end(
+        'HTTP/1.1 502 Bad Gateway\r\n' +
+        'X-Proxy-Error: broken\n' +
+        'Content-Length: 0\r\n' +
+        '\r\n'
+      );
+    });
+  });
+  const port = await listenServer(brokenProxy);
+  const proxyEntry = parseProxyLine(`http://127.0.0.1:${port}`);
+  const targetUrl = 'http://cdn-502-guard.test/dl/chunk/0-1023';
+
+  try {
+    const res = await fetchChunkViaProxy(targetUrl, proxyEntry, {
+      connectTimeoutMs: 1500,
+      idleTimeoutMs: 1500,
+      totalTimeoutMs: 3000,
+    });
+    assert.equal(res.status, 502);
+    assert.equal(isLenientHttpHost(targetUrl), false);
+  } finally {
+    clearLenientHttpHosts();
+    for (const s of sockets) s.destroy();
+    await closeServer(brokenProxy);
+  }
+});
+
+test('trickle softExclude never escalates consecutiveFailures, rotating refreshes reconcile Maps, purgeExpired sweeps _singleConnLockedUntil, and prewarm respects abort/cancelPrewarm', async () => {
+  let wave = 0;
+  const mockFetch = async () => {
+    wave += 1;
+    const startIdx = (wave - 1) * 5;
+    const lines = Array.from({ length: 10 }, (_, i) => `u:p@10.90.${wave}.${startIdx + i + 1}:3129`).join('\n');
+    return { ok: true, text: async () => lines };
+  };
+
+  const manager = new MegaSmartProxyManager({
+    customProxies: 'u:p@10.99.0.1:3129',
+    customProxyUrl: 'https://rotating.test/list.txt',
+    usePublicProxyFallback: false,
+    autoRefresh: false,
+    fetchImpl: mockFetch,
+  });
+
+  try {
+    const inlineKey = 'http://u@10.99.0.1:3129';
+    manager.markSuccess(inlineKey, { bytes: 500000, elapsedMs: 1000 });
+    manager.softExclude(inlineKey, 20, { reason: 'trickle' });
+    manager.softExclude(inlineKey, 20, { reason: 'trickle' });
+    manager.softExclude(inlineKey, 20, { reason: 'trickle' });
+    assert.equal(manager.blockedUntil.has(inlineKey), false);
+    assert.equal(manager.healthyPool.has(inlineKey), true);
+
+    for (let i = 0; i < 8; i += 1) {
+      await manager.refreshCustomProxyUrl();
+    }
+    assert.equal(manager.proxies.size, 11);
+    assert.equal(manager.proxyMeta.size, 11);
+    assert.equal(manager._ipCounts.size, 11);
+    assert.equal(manager.proxies.has(inlineKey), true);
+
+    const now = Date.now();
+    manager._singleConnLockedUntil.set('http://stale-1:8080', now - 1000);
+    manager._singleConnLockedUntil.set('http://stale-2:8080', now - 500);
+    manager._nextSingleConnExpiryAt = now - 1000;
+    manager.purgeExpired(now, true);
+    assert.equal(manager._singleConnLockedUntil.size, 0);
+
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('already cancelled'));
+    const prewarmRes = await manager.prewarm('http://mega.test/dl/file', preAborted.signal, {
+      targetHealthy: 8,
+      probeConcurrency: 4,
+    });
+    assert.equal(prewarmRes.aborted, true);
+    assert.equal(prewarmRes.probed, 0);
+
+    manager._lastPrewarmUrl = 'http://mega.test/dl/stale';
+    manager._lastPrewarmProbeUrls = ['http://mega.test/dl/stale'];
+    manager.cancelPrewarm();
+    assert.equal(manager._lastPrewarmUrl, null);
+    assert.equal(manager._lastPrewarmProbeUrls, null);
+  } finally {
+    await manager.close();
   }
 });

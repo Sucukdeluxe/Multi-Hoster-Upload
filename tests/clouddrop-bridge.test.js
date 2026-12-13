@@ -7,6 +7,7 @@ const Module = require('node:module');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
+const { Response } = globalThis;
 
 const {
   CloudDropBridgeClient,
@@ -723,7 +724,7 @@ test('secret-store, config-store, and settings-backup roundtrip protects bridge 
   try {
     delete require.cache[secretStorePath];
     delete require.cache[configStorePath];
-    Module._load = function mockedLoad(request, parent, isMain) {
+    Module._load = function mockedLoad(request, _parent, _isMain) {
       if (request === 'electron') {
         return { safeStorage: fakeSafeStorage };
       }
@@ -1980,4 +1981,320 @@ test('unchanged reconfigure wakes backoff, fatal loop error self-restarts, and d
   assert.ok(agent);
   await defaultClient.stop();
   assert.equal(defaultClient._dispatcher, null);
+});
+
+test('normalizeCloudDropBridgeSettings clears token on cross-origin baseUrl change unless explicit new token is supplied', () => {
+  const existing = normalizeCloudDropBridgeSettings({
+    enabled: true,
+    baseUrl: 'https://clouddrop.cc',
+    token: VALID_TOKEN
+  });
+  const changedOriginBlankToken = normalizeCloudDropBridgeSettings({
+    baseUrl: 'https://staging.example.com',
+    token: ''
+  }, existing);
+  assert.equal(changedOriginBlankToken.baseUrl, 'https://staging.example.com');
+  assert.equal(changedOriginBlankToken.token, '');
+
+  const changedOriginOmittedToken = normalizeCloudDropBridgeSettings({
+    baseUrl: 'http://127.0.0.1:4567'
+  }, existing);
+  assert.equal(changedOriginOmittedToken.baseUrl, 'http://127.0.0.1:4567');
+  assert.equal(changedOriginOmittedToken.token, '');
+
+  const changedOriginExplicitToken = normalizeCloudDropBridgeSettings({
+    baseUrl: 'http://127.0.0.1:4567',
+    token: OTHER_TOKEN
+  }, existing);
+  assert.equal(changedOriginExplicitToken.token, OTHER_TOKEN);
+
+  const sameOriginPathChange = normalizeCloudDropBridgeSettings({
+    baseUrl: 'https://clouddrop.cc/v2',
+    token: ''
+  }, existing);
+  assert.equal(sameOriginPathChange.token, VALID_TOKEN);
+});
+
+test('testConnection guards post-await stop race, resets ackedHostersRev for foreign target, and restarts unauthorized bridge', async () => {
+  const sentHeartbeats = [];
+  let releaseTestHb = null;
+  let blockTestHb = false;
+  let allowToken = false;
+
+  const mockFetch = async (url, init) => {
+    if (String(url).includes('/heartbeat')) {
+      const body = JSON.parse(init.body);
+      sentHeartbeats.push({ auth: init.headers.Authorization, body });
+      if (blockTestHb) {
+        await new Promise(resolve => { releaseTestHb = resolve; });
+      }
+      if (!allowToken && init.headers.Authorization === `Bearer ${VALID_TOKEN}`) {
+        return new Response(JSON.stringify({ error: 'Token gesperrt' }), {
+          status: 401,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      return new Response(JSON.stringify({
+        ok: true,
+        hostersRev: 7,
+        client: { id: 'cli-tc', name: 'tc-node', accountUsername: 'MEGA' },
+        serverTime: '2026-12-13T18:00:00.000Z'
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (String(url).includes('/poll')) {
+      await new Promise(resolve => setTimeout(resolve, 150));
+      return new Response(JSON.stringify({ ok: true, jobs: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const client = new CloudDropBridgeClient({
+    getSettings: () => ({ enabled: true, baseUrl: 'https://clouddrop.cc', token: VALID_TOKEN, clientName: 'tc-node' }),
+    fetchImpl: mockFetch,
+    backoffDelaysMs: [20],
+    jitterRatio: 0,
+    pollTimeoutSeconds: 1
+  });
+
+  try {
+    client.start();
+    await waitForCondition(() => client.getStatus().state === 'unauthorized');
+
+    allowToken = true;
+    const recovered = await client.testConnection();
+    assert.equal(recovered.ok, true);
+    await waitForCondition(() => client.getStatus().state === 'connected');
+    assert.equal(client.getStatus().hostersRev, 7);
+
+    const foreignRes = await client.testConnection({ token: OTHER_TOKEN });
+    assert.equal(foreignRes.ok, true);
+    const foreignHb = sentHeartbeats.find(entry => entry.auth === `Bearer ${OTHER_TOKEN}`);
+    assert.ok(foreignHb);
+    assert.equal(foreignHb.body.ackedHostersRev, 0);
+    assert.equal(foreignHb.body.hostersRev, 0);
+
+    blockTestHb = true;
+    const pendingTest = client.testConnection();
+    await waitForCondition(() => typeof releaseTestHb === 'function');
+    await client.stop();
+    assert.equal(client.getStatus().state, 'disabled');
+    releaseTestHb();
+    const resAfterStop = await pendingTest;
+    assert.equal(resAfterStop.ok, true);
+    assert.equal(client.getStatus().state, 'disabled');
+  } finally {
+    if (releaseTestHb) releaseTestHb();
+    await client.stop();
+  }
+});
+
+test('reconfigure on token change aborts old ack, clears lastJobSummary/lastJobAt, and ack HTTP 403 marks unauthorized', async () => {
+  let ackCount = 0;
+  let releaseJob = null;
+  let jobStarted = false;
+  let deliveredJob = false;
+  let return403OnAck = false;
+  let currentSettings = { enabled: true, baseUrl: 'https://clouddrop.cc', token: VALID_TOKEN, clientName: 'acc-a' };
+
+  const mockFetch = async (url, init) => {
+    if (String(url).includes('/heartbeat')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        client: { id: init.headers.Authorization === `Bearer ${VALID_TOKEN}` ? 'cli-a' : 'cli-b', name: currentSettings.clientName, accountUsername: 'MEGA' },
+        serverTime: '2026-12-13T18:10:00.000Z'
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (String(url).includes('/poll')) {
+      if (!deliveredJob) {
+        deliveredJob = true;
+        return new Response(JSON.stringify({
+          ok: true,
+          jobs: [{ jobId: 'job-tok-switch', sourceLabel: 'SwitchTest', files: [] }]
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      await new Promise(resolve => setTimeout(resolve, 150));
+      return new Response(JSON.stringify({ ok: true, jobs: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    if (String(url).includes('/ack')) {
+      ackCount += 1;
+      if (return403OnAck) {
+        return new Response(JSON.stringify({ error: 'Forbidden on ack' }), {
+          status: 403,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const client = new CloudDropBridgeClient({
+    getSettings: () => currentSettings,
+    fetchImpl: mockFetch,
+    onJob: async () => {
+      jobStarted = true;
+      await new Promise(resolve => { releaseJob = resolve; });
+      return { status: 'completed', resolvedCount: 1, queuedCount: 1, duplicateCount: 0, skippedCount: 0, started: true };
+    },
+    pollTimeoutSeconds: 1,
+    ackRetryDelaysMs: [10],
+    jitterRatio: 0
+  });
+
+  try {
+    client.start();
+    await waitForCondition(() => jobStarted);
+    currentSettings = { enabled: true, baseUrl: 'https://clouddrop.cc', token: OTHER_TOKEN, clientName: 'acc-b' };
+    client.reconfigure();
+    await waitForCondition(() => client.getStatus().state === 'connected' && client.getStatus().clientId === 'cli-b');
+    releaseJob();
+    await new Promise(resolve => setTimeout(resolve, 80));
+    assert.equal(ackCount, 0);
+    assert.equal(client.getStatus().lastJobSummary, null);
+    assert.equal(client.getStatus().lastJobAt, null);
+  } finally {
+    if (releaseJob) releaseJob();
+    await client.stop();
+  }
+
+  deliveredJob = false;
+  return403OnAck = true;
+  currentSettings = { enabled: true, baseUrl: 'https://clouddrop.cc', token: VALID_TOKEN, clientName: 'acc-403' };
+  const client403 = new CloudDropBridgeClient({
+    getSettings: () => currentSettings,
+    fetchImpl: mockFetch,
+    onJob: async () => ({ status: 'completed', resolvedCount: 0, queuedCount: 0, duplicateCount: 0, skippedCount: 0, started: false }),
+    pollTimeoutSeconds: 1,
+    ackRetryDelaysMs: [10],
+    jitterRatio: 0
+  });
+  try {
+    client403.start();
+    await waitForCondition(() => client403.getStatus().state === 'unauthorized');
+    assert.equal(client403.getStatus().state, 'unauthorized');
+  } finally {
+    await client403.stop();
+  }
+});
+
+test('simultaneous hosters_rev toggle race reconciles instead of advancing ackedHostersRev into split-brain', async () => {
+  const allHosters = ['voe.sx', 'byse.sx'];
+  let currentSettings = {
+    enabled: true,
+    baseUrl: 'https://clouddrop.cc',
+    token: VALID_TOKEN,
+    clientName: 'race-node',
+    hosters: ['voe.sx', 'byse.sx'],
+    hostersUpdatedAt: null
+  };
+  let serverHosters = ['voe.sx', 'byse.sx'];
+  let serverRev = 1;
+  let forceHbCount = 0;
+  let releaseFirstForceHb = null;
+  let deliveredRemoteRev2 = false;
+
+  const mockFetch = async (url, init) => {
+    if (String(url).includes('/heartbeat')) {
+      const body = JSON.parse(init.body);
+      if (body.forceLocalHosters === true) {
+        forceHbCount += 1;
+        if (forceHbCount === 1) {
+          await new Promise(resolve => { releaseFirstForceHb = resolve; });
+        }
+        serverHosters = [...body.selectedHosters];
+        serverRev += 1;
+        return new Response(JSON.stringify({
+          ok: true,
+          hostersRev: serverRev,
+          client: { id: 'cli-race', name: 'race-node', accountUsername: 'MEGA', hostersRev: serverRev },
+          serverTime: '2026-12-13T18:20:00.000Z'
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({
+        ok: true,
+        hostersRev: serverRev,
+        client: { id: 'cli-race', name: 'race-node', accountUsername: 'MEGA', hostersRev: serverRev },
+        serverTime: '2026-12-13T18:20:00.000Z'
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (String(url).includes('/poll')) {
+      if (forceHbCount === 1 && !deliveredRemoteRev2) {
+        deliveredRemoteRev2 = true;
+        serverHosters = ['byse.sx'];
+        serverRev = 2;
+        return new Response(JSON.stringify({
+          ok: true,
+          jobs: [],
+          hostersSync: {
+            rev: 2,
+            selectedHosters: ['byse.sx'],
+            availableHosters: allHosters,
+            updatedAt: '2026-12-13T18:20:01.000Z'
+          },
+          serverTime: '2026-12-13T18:20:01.000Z'
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      await new Promise(resolve => setTimeout(resolve, 60));
+      return new Response(JSON.stringify({ ok: true, jobs: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const client = new CloudDropBridgeClient({
+    getSettings: () => currentSettings,
+    getRuntimeInfo: () => ({
+      appVersion: '2.1.109',
+      availableHosters: allHosters,
+      defaultHosters: allHosters
+    }),
+    onPreferencesUpdate: async prefs => {
+      currentSettings = {
+        ...currentSettings,
+        hosters: [...prefs.selectedHosters],
+        hostersUpdatedAt: prefs.updatedAt
+      };
+      return {
+        applied: true,
+        selectedHosters: [...prefs.selectedHosters],
+        activeHosters: allHosters,
+        hostersUpdatedAt: prefs.updatedAt
+      };
+    },
+    fetchImpl: mockFetch,
+    hostersHeartbeatDebounceMs: 10,
+    pollTimeoutSeconds: 1,
+    heartbeatIntervalMs: 30000,
+    jitterRatio: 0
+  });
+
+  try {
+    client.start();
+    await waitForCondition(() => client.getStatus().state === 'connected');
+
+    currentSettings = { ...currentSettings, hosters: ['voe.sx'] };
+    client.notifyHostersChanged({ delayMs: 0, forceLocalHosters: true });
+    await waitForCondition(() => typeof releaseFirstForceHb === 'function');
+    await waitForCondition(() => deliveredRemoteRev2 && currentSettings.hosters.join(',') === 'byse.sx');
+
+    releaseFirstForceHb();
+    await waitForCondition(() => forceHbCount >= 2 && serverHosters.join(',') === 'byse.sx', 3000);
+    assert.deepEqual(currentSettings.hosters, ['byse.sx']);
+    assert.deepEqual(serverHosters, ['byse.sx']);
+    assert.equal(client.getStatus().hostersRev, serverRev);
+  } finally {
+    if (releaseFirstForceHb) releaseFirstForceHb();
+    await client.stop();
+  }
 });
