@@ -8,6 +8,8 @@
   let pending = false;
   let resetting = false;
   let current = null;
+  let transientNotice = '';
+  let dismissedPersistenceError = '';
   const rangeCache = new Map();
   let lastSpeed = 0;
   let lastSpeedAt = 0;
@@ -28,9 +30,25 @@
     while (value >= 1000 && index < units.length - 1) { value /= 1000; index++; }
     return decimal(value) + ' ' + units[index];
   }
-  function notice(message) {
-    byId('statisticsNotice').hidden = !message;
-    byId('statisticsNoticeText').textContent = message;
+  function isRecoveryPersistenceNotice(message) {
+    return /beschädigt|neu aufgebaut|wiederhergestellt|recovered|rebuilt|corrupt/i.test(String(message || ''));
+  }
+  function renderNotice() {
+    const noticeBox = byId('statisticsNotice');
+    const noticeText = byId('statisticsNoticeText');
+    const retryBtn = byId('statisticsRetry');
+    if (!noticeBox || !noticeText) return;
+    const persistenceError = current?.persistenceError || '';
+    if (!persistenceError) dismissedPersistenceError = '';
+    const activePersistence = persistenceError && persistenceError !== dismissedPersistenceError ? persistenceError : '';
+    const rawMessage = transientNotice || activePersistence;
+    noticeBox.hidden = !rawMessage;
+    noticeText.textContent = rawMessage ? text(rawMessage) : '';
+    if (retryBtn) {
+      const dismissible = !transientNotice && Boolean(activePersistence) && isRecoveryPersistenceNotice(activePersistence);
+      retryBtn.textContent = text(dismissible ? 'Ausblenden' : 'Erneut versuchen');
+      retryBtn.dataset.mode = dismissible ? 'dismiss' : 'retry';
+    }
   }
   function controls(disabled) {
     view.querySelectorAll('[data-statistics-reset]').forEach(button => { button.disabled = disabled || (button.dataset.statisticsReset === 'errors' && !current?.failed); });
@@ -73,21 +91,27 @@
       empty.textContent = text('Keine Hoster-Daten in diesem Zeitraum.');
       byId('statisticsProviders').replaceChildren(empty);
     }
-    notice(data.persistenceError ? text(data.persistenceError) : '');
+    renderNotice();
     controls(resetting);
     draw();
   }
-  async function refresh(force = false) {
+  async function refresh(force = false, background = false) {
     if ((!force && (!view.classList.contains('active') || !view.classList.contains('statistics-mode'))) || pending || resetting) return;
     const requestedRange = range;
     const request = ++generation;
     pending = true;
     try {
       const data = await window.api.getStatistics(requestedRange);
-      if (request === generation) render(data, requestedRange);
+      if (request === generation) {
+        if (!background) transientNotice = '';
+        render(data, requestedRange);
+      }
     } catch {
       if (request === generation) {
-        notice(text('Statistiken konnten nicht geladen werden. Erneut versuchen.'));
+        if (!background || !transientNotice) {
+          transientNotice = 'Statistiken konnten nicht geladen werden. Erneut versuchen.';
+        }
+        renderNotice();
         controls(true);
       }
     } finally { if (request === generation) pending = false; }
@@ -140,14 +164,17 @@
       }
       generation++;
       pending = false;
+      transientNotice = '';
+      renderNotice();
       controls(true);
       await window.api.resetStatistics(scope);
       rangeCache.clear();
       resetting = false;
-      await refresh(true);
+      await refresh(true, false);
     } catch {
       resetting = false;
-      notice(text('Statistiken konnten nicht zurückgesetzt werden. Erneut versuchen.'));
+      transientNotice = 'Statistiken konnten nicht zurückgesetzt werden. Erneut versuchen.';
+      renderNotice();
       controls(false);
     }
   }
@@ -202,7 +229,17 @@
   }
   view.querySelectorAll('[data-statistics-range]').forEach(button => button.addEventListener('click', () => selectRange(button.dataset.statisticsRange)));
   view.querySelectorAll('[data-statistics-reset]').forEach(button => button.addEventListener('click', () => reset(button.dataset.statisticsReset)));
-  byId('statisticsRetry').addEventListener('click', () => refresh(true));
+  byId('statisticsRetry').addEventListener('click', () => {
+    const retryBtn = byId('statisticsRetry');
+    if (retryBtn?.dataset.mode === 'dismiss' && current?.persistenceError) {
+      dismissedPersistenceError = current.persistenceError;
+      renderNotice();
+      return;
+    }
+    transientNotice = '';
+    renderNotice();
+    void refresh(true, false);
+  });
   window.api.onUploadStats(data => {
     lastSpeed = data.state === 'idle' ? 0 : Math.max(0, Number(data.globalSpeedKbs) || 0) * 1000;
     lastSpeedAt = Date.now();
@@ -214,7 +251,7 @@
     points.push({ time: now, speed: lastSpeed });
     while (points.length && points[0].time < now - 60000) points.shift();
     while (points.length > MAX_POINTS) points.shift();
-    void refresh();
+    void refresh(false, true);
     draw();
   }
   function syncTickTimer() {
@@ -232,12 +269,12 @@
   document.addEventListener('visibilitychange', () => {
     syncTickTimer();
     if (!document.hidden) {
-      void refresh();
+      void refresh(false, true);
       draw();
     }
   });
   syncTickTimer();
   new window.ResizeObserver(draw).observe(byId('statisticsCanvas'));
-  window.UploadStatisticsView = { refresh, showHistory, selectRange, localize: () => { if (current) render(current); else draw(); } };
+  window.UploadStatisticsView = { refresh, showHistory, selectRange, localize: () => { if (current) render(current); else { renderNotice(); draw(); } } };
   controls(true);
 })();

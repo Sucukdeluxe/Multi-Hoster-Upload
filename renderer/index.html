@@ -72,7 +72,7 @@
           <span class="upload-speed-baseline"></span>
           <canvas id="uploadSpeedCanvas" width="232" height="44"></canvas>
         </span>
-        <strong id="uploadSpeedValue">0 B/s</strong>
+        <strong id="uploadSpeedValue" data-i18n-ignore="1">0 B/s</strong>
       </div>
       <span class="header-divider" aria-hidden="true"></span>
       <nav class="menu-bar" id="menuBar" aria-label="Anwendungsmenüs">
@@ -200,27 +200,27 @@
         <button class="view-sidebar-item active" data-upload-sidebar-target="all" aria-label="Alle Dateien anzeigen">
           <svg class="view-sidebar-icon" aria-hidden="true"><use href="#icon-files"></use></svg>
           <span class="view-sidebar-copy">Alle Dateien</span>
-          <span class="view-sidebar-badge" id="uploadSidebarAllCount">0</span>
+          <span class="view-sidebar-badge" id="uploadSidebarAllCount" data-i18n-ignore="1">0</span>
         </button>
         <button class="view-sidebar-item" data-upload-sidebar-target="active" aria-label="Aktive Uploads anzeigen">
           <svg class="view-sidebar-icon" aria-hidden="true"><use href="#icon-upload"></use></svg>
           <span class="view-sidebar-copy">Aktiv</span>
-          <span class="view-sidebar-badge" id="uploadSidebarActiveCount">0</span>
+          <span class="view-sidebar-badge" id="uploadSidebarActiveCount" data-i18n-ignore="1">0</span>
         </button>
         <button class="view-sidebar-item" data-upload-sidebar-target="waiting" aria-label="Wartende Uploads anzeigen">
           <svg class="view-sidebar-icon" aria-hidden="true"><use href="#icon-clock"></use></svg>
           <span class="view-sidebar-copy">Warteschlange</span>
-          <span class="view-sidebar-badge" id="uploadSidebarWaitingCount">0</span>
+          <span class="view-sidebar-badge" id="uploadSidebarWaitingCount" data-i18n-ignore="1">0</span>
         </button>
         <button class="view-sidebar-item" data-upload-sidebar-target="done" aria-label="Fertige Uploads anzeigen">
           <svg class="view-sidebar-icon" aria-hidden="true"><use href="#icon-check"></use></svg>
           <span class="view-sidebar-copy">Fertig</span>
-          <span class="view-sidebar-badge" id="uploadSidebarDoneCount">0</span>
+          <span class="view-sidebar-badge" id="uploadSidebarDoneCount" data-i18n-ignore="1">0</span>
         </button>
         <button class="view-sidebar-item" data-upload-sidebar-target="error" aria-label="Fehlgeschlagene Uploads anzeigen">
           <svg class="view-sidebar-icon" aria-hidden="true"><use href="#icon-alert"></use></svg>
           <span class="view-sidebar-copy">Fehler</span>
-          <span class="view-sidebar-badge" id="uploadSidebarErrorCount">0</span>
+          <span class="view-sidebar-badge" id="uploadSidebarErrorCount" data-i18n-ignore="1">0</span>
         </button>
       </nav>
       </div>
@@ -245,7 +245,7 @@
           <div class="upload-availability" id="uploadAvailability" aria-label="Verfügbarkeit">
             <div class="view-sidebar-summary upload-ready-accounts">
               <span><span class="upload-ready-dot" aria-hidden="true"></span><span class="upload-ready-accounts-text">Bereite Accounts</span></span>
-              <strong id="uploadSidebarAccountsCount">0</strong>
+              <strong id="uploadSidebarAccountsCount" data-i18n-ignore="1">0</strong>
             </div>
             <div class="view-sidebar-summary view-sidebar-summary-block hoster-summary" id="hosterSummary">Keine Upload-Ziele ausgewählt</div>
           </div>
@@ -310,14 +310,18 @@
           <div class="queue-filter-bar" aria-label="Warteschlange filtern">
             <div class="queue-filter-summary">
               <span>Filter</span>
-              <strong id="queueActiveFilterCount" aria-label="0">0</strong>
+              <strong id="queueActiveFilterCount" aria-label="0" data-i18n-ignore="1">0</strong>
             </div>
             <span class="queue-filter-divider" aria-hidden="true"></span>
             <input class="key-input" id="queueSearchInput" type="search" placeholder="Dateiname suchen" aria-label="Dateiname suchen" style="max-width:260px">
-            <select class="hs-input" id="queueHosterFilter" aria-label="Nach Hoster filtern" style="width:auto;min-width:150px"><option value="">Alle Hoster</option></select>
-            <select class="hs-input" id="queueStatusFilter" aria-label="Nach Status filtern" style="width:auto;min-width:150px">
-              <option value="">Alle Status</option><option value="error">Nur Fehler</option><option value="active">Aktiv</option><option value="waiting">Wartend</option><option value="done">Erfolgreich</option>
-            </select>
+            <span class="settings-select-control queue-filter-select">
+              <select class="hs-input" id="queueHosterFilter" aria-label="Nach Hoster filtern"><option value="">Alle Hoster</option></select>
+            </span>
+            <span class="settings-select-control queue-filter-select">
+              <select class="hs-input" id="queueStatusFilter" aria-label="Nach Status filtern">
+                <option value="">Alle Status</option><option value="error">Nur Fehler</option><option value="active">Aktiv</option><option value="waiting">Wartend</option><option value="done">Erfolgreich</option>
+              </select>
+            </span>
             <button class="btn btn-xs btn-secondary queue-filter-reset" id="queueFilterResetBtn" disabled>Filter zurücksetzen</button>
           </div>
         </div>
@@ -354,14 +358,16 @@
 
         <div class="queue-actions" id="queueActions" style="display:none">
           <button class="btn btn-xs btn-primary" id="copyAllLinksBtn">Alle Links kopieren</button>
-          <select class="hs-input" id="linkExportFormat" title="Ausgabe-Format der kopierten Links" style="max-width:none;width:auto;min-width:130px">
-            <option value="plain">Plaintext</option>
-            <option value="bbcode">BBCode</option>
-            <option value="markdown">Markdown</option>
-            <option value="html">HTML</option>
-            <option value="csv">CSV</option>
-            <option value="json">JSON</option>
-          </select>
+          <span class="settings-select-control queue-export-select">
+            <select class="hs-input" id="linkExportFormat" title="Ausgabe-Format der kopierten Links">
+              <option value="plain">Plaintext</option>
+              <option value="bbcode">BBCode</option>
+              <option value="markdown">Markdown</option>
+              <option value="html">HTML</option>
+              <option value="csv">CSV</option>
+              <option value="json">JSON</option>
+            </select>
+          </span>
           <button class="btn btn-xs btn-secondary" id="retryFailedBtn" style="display:none">Fehlgeschlagene erneut</button>
           <button class="btn btn-xs btn-secondary" id="importLogBtn" title="Log importieren - bereits hochgeladene aus Queue entfernen">Log importieren</button>
         </div>
@@ -396,23 +402,23 @@
             <div class="stats-grid">
               <div class="stats-col">
                 <h4>Dateien in der Warteschlange</h4>
-                <div class="stats-row"><span>Gesamt:</span><span id="statQueueTotal">0</span></div>
-                <div class="stats-row"><span>Fertig:</span><span id="statQueueDone">0</span></div>
-                <div class="stats-row"><span>Verbleibend:</span><span id="statQueueRemaining">0</span></div>
-                <div class="stats-row"><span>Läuft:</span><span id="statQueueInProgress">0</span></div>
-                <div class="stats-row"><span>Fehler:</span><span id="statQueueError">0</span></div>
+                <div class="stats-row"><span>Gesamt:</span><span id="statQueueTotal" data-i18n-ignore="1">0</span></div>
+                <div class="stats-row"><span>Fertig:</span><span id="statQueueDone" data-i18n-ignore="1">0</span></div>
+                <div class="stats-row"><span>Verbleibend:</span><span id="statQueueRemaining" data-i18n-ignore="1">0</span></div>
+                <div class="stats-row"><span>Läuft:</span><span id="statQueueInProgress" data-i18n-ignore="1">0</span></div>
+                <div class="stats-row"><span>Fehler:</span><span id="statQueueError" data-i18n-ignore="1">0</span></div>
               </div>
               <div class="stats-col">
                 <h4>Dateigröße in der Warteschlange</h4>
-                <div class="stats-row"><span>Gesamt:</span><span id="statSizeTotal">0 B</span></div>
-                <div class="stats-row"><span>Verbleibend:</span><span id="statSizeRemaining">0 B</span></div>
+                <div class="stats-row"><span>Gesamt:</span><span id="statSizeTotal" data-i18n-ignore="1">0 B</span></div>
+                <div class="stats-row"><span>Verbleibend:</span><span id="statSizeRemaining" data-i18n-ignore="1">0 B</span></div>
               </div>
               <div class="stats-col">
                 <h4>Sitzung</h4>
-                <div class="stats-row"><span>Upload-Geschwindigkeit:</span><span id="statSpeed">0 B/s</span></div>
-                <div class="stats-row"><span>Restzeit:</span><span id="statEta">--:--</span></div>
-                <div class="stats-row"><span>Laufzeit:</span><span id="statRunTime">00:00:00</span></div>
-                <div class="stats-row"><span>In diesem Lauf hochgeladen:</span><span id="statSessionBytes">0 B</span></div>
+                <div class="stats-row"><span>Upload-Geschwindigkeit:</span><span id="statSpeed" data-i18n-ignore="1">0 B/s</span></div>
+                <div class="stats-row"><span>Restzeit:</span><span id="statEta" data-i18n-ignore="1">--:--</span></div>
+                <div class="stats-row"><span>Laufzeit:</span><span id="statRunTime" data-i18n-ignore="1">00:00:00</span></div>
+                <div class="stats-row"><span>In diesem Lauf hochgeladen:</span><span id="statSessionBytes" data-i18n-ignore="1">0 B</span></div>
               </div>
             </div>
           </div>
@@ -434,22 +440,22 @@
         <button class="view-sidebar-item active" data-accounts-sidebar-filter="all" aria-label="Alle Accounts anzeigen">
           <svg class="view-sidebar-icon" aria-hidden="true"><use href="#icon-accounts"></use></svg>
           <span class="view-sidebar-copy">Alle Accounts</span>
-          <span class="view-sidebar-badge" id="accountsSidebarAllCount">0</span>
+          <span class="view-sidebar-badge" id="accountsSidebarAllCount" data-i18n-ignore="1">0</span>
         </button>
         <button class="view-sidebar-item" data-accounts-sidebar-filter="ready" aria-label="Bereite Accounts anzeigen">
           <svg class="view-sidebar-icon" aria-hidden="true"><use href="#icon-check"></use></svg>
           <span class="view-sidebar-copy">Bereit</span>
-          <span class="view-sidebar-badge" id="accountsSidebarReadyCount">0</span>
+          <span class="view-sidebar-badge" id="accountsSidebarReadyCount" data-i18n-ignore="1">0</span>
         </button>
         <button class="view-sidebar-item" data-accounts-sidebar-filter="warning" aria-label="Accounts mit Handlungsbedarf anzeigen">
           <svg class="view-sidebar-icon" aria-hidden="true"><use href="#icon-clock"></use></svg>
           <span class="view-sidebar-copy">Aktion nötig</span>
-          <span class="view-sidebar-badge" id="accountsSidebarWarningCount">0</span>
+          <span class="view-sidebar-badge" id="accountsSidebarWarningCount" data-i18n-ignore="1">0</span>
         </button>
         <button class="view-sidebar-item" data-accounts-sidebar-filter="error" aria-label="Fehlerhafte Accounts anzeigen">
           <svg class="view-sidebar-icon" aria-hidden="true"><use href="#icon-alert"></use></svg>
           <span class="view-sidebar-copy">Fehler</span>
-          <span class="view-sidebar-badge" id="accountsSidebarErrorCount">0</span>
+          <span class="view-sidebar-badge" id="accountsSidebarErrorCount" data-i18n-ignore="1">0</span>
         </button>
       </nav>
       </div>
@@ -494,7 +500,9 @@
       <div class="modal-body">
         <div class="settings-row" id="accountHosterRow">
           <label for="accountHosterSelect">Hoster</label>
-          <select class="key-input" id="accountHosterSelect" name="hoster" autocomplete="off" style="max-width:300px"></select>
+          <span class="settings-select-control account-hoster-select">
+            <select class="key-input" id="accountHosterSelect" name="hoster" autocomplete="off"></select>
+          </span>
         </div>
         <div class="settings-row">
           <label for="accField_label">Label (optional)</label>
@@ -603,22 +611,22 @@
         <button class="view-sidebar-item active" data-history-filter="all" aria-label="Gesamten Verlauf anzeigen">
           <svg class="view-sidebar-icon" aria-hidden="true"><use href="#icon-history"></use></svg>
           <span class="view-sidebar-copy">Alle Uploads</span>
-          <span class="view-sidebar-badge" id="historySidebarAllCount">0</span>
+          <span class="view-sidebar-badge" id="historySidebarAllCount" data-i18n-ignore="1">0</span>
         </button>
         <button class="view-sidebar-item" data-history-filter="success" aria-label="Erfolgreiche Uploads anzeigen">
           <svg class="view-sidebar-icon" aria-hidden="true"><use href="#icon-check"></use></svg>
           <span class="view-sidebar-copy">Erfolgreich</span>
-          <span class="view-sidebar-badge" id="historySidebarSuccessCount">0</span>
+          <span class="view-sidebar-badge" id="historySidebarSuccessCount" data-i18n-ignore="1">0</span>
         </button>
         <button class="view-sidebar-item" data-history-filter="error" aria-label="Fehlgeschlagene Uploads anzeigen">
           <svg class="view-sidebar-icon" aria-hidden="true"><use href="#icon-alert"></use></svg>
           <span class="view-sidebar-copy">Fehler</span>
-          <span class="view-sidebar-badge" id="historySidebarErrorCount">0</span>
+          <span class="view-sidebar-badge" id="historySidebarErrorCount" data-i18n-ignore="1">0</span>
         </button>
         <button class="view-sidebar-item" data-history-filter="skipped" aria-label="Übersprungene Uploads anzeigen">
           <svg class="view-sidebar-icon" aria-hidden="true"><use href="#icon-clock"></use></svg>
           <span class="view-sidebar-copy">Übersprungen</span>
-          <span class="view-sidebar-badge" id="historySidebarSkippedCount">0</span>
+          <span class="view-sidebar-badge" id="historySidebarSkippedCount" data-i18n-ignore="1">0</span>
         </button>
       </nav>
       </div>

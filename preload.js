@@ -66,6 +66,7 @@ contextBridge.exposeInMainWorld('api', {
   testMegaProxies: (opts) => ipcRenderer.invoke('test-mega-proxies', opts),
   cancelMegaProxyTest: () => ipcRenderer.invoke('cancel-mega-proxy-test'),
   megaResolveLinks: (payload) => ipcRenderer.invoke('mega-resolve-links', payload),
+  cancelMegaResolveLinks: () => ipcRenderer.invoke('mega-cancel-resolve-links'),
   megaSelectLinkFile: () => ipcRenderer.invoke('mega-select-link-file'),
   savePendingQueue: (pendingQueue) => ipcRenderer.invoke('save-pending-queue', pendingQueue),
   finishClosePreparation: (payload = true) => ipcRenderer.invoke('app:finish-close', payload),

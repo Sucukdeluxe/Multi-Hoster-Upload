@@ -29,7 +29,7 @@ function makeResponse(body, status = 200, headers = {}) {
   return {
     ok: status >= 200 && status < 300,
     status,
-    headers: new Headers(headers),
+    headers: new globalThis.Headers(headers),
     async text() {
       return textBody;
     }

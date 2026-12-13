@@ -509,3 +509,557 @@ test('mcp-security scrubs exact special-char @ and quote secrets before inline r
   assert.equal(redactMegaUrl('mega://file/abc#SecretKey12345'), 'mega://file/abc#<redacted>');
   assert.equal(redactMegaUrl('mega://node123#MyMegaKeyXYZ'), 'mega://node123#<redacted>');
 });
+
+function createEventTargetMock() {
+  const listeners = new Map();
+  return {
+    on(event, fn) {
+      if (!listeners.has(event)) listeners.set(event, []);
+      listeners.get(event).push(fn);
+      return this;
+    },
+    once(event, fn) {
+      const wrapped = (...args) => {
+        this.removeListener(event, wrapped);
+        return fn(...args);
+      };
+      return this.on(event, wrapped);
+    },
+    removeListener(event, fn) {
+      const arr = listeners.get(event);
+      if (!arr) return this;
+      const idx = arr.indexOf(fn);
+      if (idx >= 0) arr.splice(idx, 1);
+      return this;
+    },
+    removeAllListeners(event) {
+      if (event) listeners.delete(event);
+      else listeners.clear();
+      return this;
+    },
+    emit(event, ...args) {
+      const arr = (listeners.get(event) || []).slice();
+      for (const fn of arr) fn(...args);
+      return arr.length > 0;
+    },
+    listenerCount(event) {
+      return (listeners.get(event) || []).length;
+    }
+  };
+}
+
+test('preload.js exposes cancelMegaResolveLinks wired to mega-cancel-resolve-links IPC', () => {
+  const Module = require('node:module');
+  const preloadPath = require.resolve('../preload.js');
+  const originalLoad = Module._load;
+  const originalWindow = globalThis.window;
+  let exposedName = null;
+  let exposedApi = null;
+  const invoked = [];
+
+  delete require.cache[preloadPath];
+  globalThis.window = {
+    addEventListener() {}
+  };
+  Module._load = function mockedLoad(request) {
+    if (request === 'electron') {
+      return {
+        contextBridge: {
+          exposeInMainWorld(name, api) {
+            exposedName = name;
+            exposedApi = api;
+          }
+        },
+        ipcRenderer: {
+          on() {},
+          send() {},
+          removeListener() {},
+          removeAllListeners() {},
+          invoke(channel, ...args) {
+            invoked.push({ channel, args });
+            return Promise.resolve({ ok: true, canceled: true });
+          }
+        },
+        webUtils: {
+          getPathForFile: () => ''
+        }
+      };
+    }
+    return originalLoad.apply(this, arguments);
+  };
+
+  try {
+    require(preloadPath);
+  } finally {
+    Module._load = originalLoad;
+    globalThis.window = originalWindow;
+    delete require.cache[preloadPath];
+  }
+
+  assert.equal(exposedName, 'api');
+  assert.equal(typeof exposedApi.cancelMegaResolveLinks, 'function');
+  exposedApi.cancelMegaResolveLinks();
+  assert.deepEqual(invoked, [{ channel: 'mega-cancel-resolve-links', args: [] }]);
+});
+
+test('main.js second-instance exits immediately without initializing ConfigStore or whenReady', () => {
+  const Module = require('node:module');
+  const mainPath = require.resolve('../main.js');
+  const originalLoad = Module._load;
+  const exitCodes = [];
+  let configStoreLoaded = false;
+  let whenReadyCalled = false;
+
+  delete require.cache[mainPath];
+  Module._load = function mockedLoad(request, parent) {
+    if (request === 'electron') {
+      return {
+        app: {
+          requestSingleInstanceLock: () => false,
+          exit: (code) => exitCodes.push(code),
+          quit: () => exitCodes.push('quit'),
+          whenReady: () => {
+            whenReadyCalled = true;
+            return Promise.resolve();
+          }
+        },
+        BrowserWindow: function BrowserWindow() {},
+        ipcMain: { handle() {}, on() {} },
+        dialog: {},
+        clipboard: {},
+        nativeTheme: {},
+        Tray: function Tray() {},
+        Menu: { buildFromTemplate: () => ({}) },
+        nativeImage: { createFromPath: () => null, createEmpty: () => ({}) },
+        powerMonitor: createEventTargetMock(),
+        powerSaveBlocker: { start: () => 1, stop() {}, isStarted: () => false },
+        screen: createEventTargetMock()
+      };
+    }
+    if (request === './lib/config-store') {
+      configStoreLoaded = true;
+    }
+    return originalLoad.apply(this, [request, parent]);
+  };
+
+  try {
+    require(mainPath);
+  } finally {
+    Module._load = originalLoad;
+    delete require.cache[mainPath];
+  }
+
+  assert.deepEqual(exitCodes, [0]);
+  assert.equal(configStoreLoaded, false);
+  assert.equal(whenReadyCalled, false);
+});
+
+test('main.js enforces navigation guards, trusted-sender IPC gate, config validation, CSV neutralization, log import, drop-target restore, and quit teardown', async (t) => {
+  const Module = require('node:module');
+  const { pathToFileURL } = require('node:url');
+  const mainPath = require.resolve('../main.js');
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-main-sec-'));
+  const prevPerf = process.env.MHU_PERF;
+  process.env.MHU_PERF = '0';
+
+  const ipcHandlers = new Map();
+  const ipcOnListeners = new Map();
+  const windows = [];
+  const sentMessages = [];
+  const clipboardWrites = [];
+  const saveDialogCalls = [];
+  let nextSaveDialogPath = '';
+  let nextOpenDialogPaths = [];
+  let closedDirectAgent = 0;
+  let shutdownLeaseCount = 0;
+  let tornDownCryptoPool = 0;
+  let tornDownSparseWorker = 0;
+
+  const appEvents = createEventTargetMock();
+  const powerMonitorMock = createEventTargetMock();
+  const screenMock = Object.assign(createEventTargetMock(), {
+    getPrimaryDisplay: () => ({ workArea: { x: 100, y: 50, width: 1280, height: 720 }, workAreaSize: { width: 1280, height: 720 } }),
+    getDisplayMatching: () => ({ workArea: { x: 100, y: 50, width: 1280, height: 720 }, workAreaSize: { width: 1280, height: 720 } })
+  });
+
+  function MockBrowserWindow(opts) {
+    const winEvents = createEventTargetMock();
+    const wcEvents = createEventTargetMock();
+    let currentUrl = '';
+    let windowOpenHandler = null;
+    let destroyed = false;
+    let minimized = false;
+    let visible = true;
+    let alwaysOnTop = Boolean(opts && opts.alwaysOnTop);
+    let bounds = { x: opts?.x || 0, y: opts?.y || 0, width: opts?.width || 1100, height: opts?.height || 750 };
+    const mainFrame = {
+      get url() { return currentUrl; }
+    };
+    const webContents = Object.assign(wcEvents, {
+      mainFrame,
+      isDestroyed: () => destroyed,
+      getURL: () => currentUrl,
+      setBackgroundThrottling() {},
+      setWindowOpenHandler(fn) { windowOpenHandler = fn; },
+      getWindowOpenHandler: () => windowOpenHandler,
+      send(channel, data) { sentMessages.push({ channel, data }); },
+      getZoomFactor: () => 1,
+      executeJavaScript: async () => [bounds.width, bounds.height],
+      capturePage: async () => ({ isEmpty: () => true }),
+      reload() {}
+    });
+    const win = Object.assign(winEvents, {
+      id: windows.length + 1,
+      webContents,
+      isDestroyed: () => destroyed,
+      isMinimized: () => minimized,
+      setMinimized: (v) => { minimized = v; },
+      isMaximized: () => false,
+      isFullScreen: () => false,
+      isVisible: () => visible,
+      isResizable: () => opts?.resizable !== false,
+      show() { visible = true; this.emit('show'); },
+      hide() { visible = false; },
+      restore() { minimized = false; },
+      focus() {},
+      close() { destroyed = true; this.emit('closed'); },
+      setAlwaysOnTop(v) { alwaysOnTop = !!v; },
+      isAlwaysOnTop: () => alwaysOnTop,
+      getBounds: () => ({ ...bounds }),
+      setBounds(next) { bounds = { ...bounds, ...next }; },
+      getContentSize: () => [bounds.width, bounds.height],
+      loadFile(filePath, loadOpts) {
+        const u = pathToFileURL(filePath);
+        if (loadOpts && loadOpts.query) {
+          for (const [k, v] of Object.entries(loadOpts.query)) u.searchParams.set(k, String(v));
+        }
+        currentUrl = u.toString();
+        return Promise.resolve();
+      }
+    });
+    windows.push(win);
+    return win;
+  }
+
+  const appMock = Object.assign(appEvents, {
+    isPackaged: true,
+    requestSingleInstanceLock: () => true,
+    releaseSingleInstanceLock() {},
+    getName: () => 'Multi-Hoster-Upload',
+    getVersion: () => '2.1.109',
+    getPath: (name) => name === 'userData' ? tmpDir : tmpDir,
+    isHardwareAccelerationEnabled: () => true,
+    getGPUFeatureStatus: () => ({}),
+    getGPUInfo: async () => ({ gpuDevice: [] }),
+    commandLine: { hasSwitch: (name) => name === 'user-data-dir', appendSwitch() {} },
+    whenReady: () => Promise.resolve(),
+    exit() {},
+    quit() { appEvents.emit('will-quit'); },
+    relaunch() {}
+  });
+
+  const electronMock = {
+    app: appMock,
+    BrowserWindow: MockBrowserWindow,
+    ipcMain: {
+      handle(channel, fn) { ipcHandlers.set(channel, fn); },
+      on(channel, fn) { ipcOnListeners.set(channel, fn); }
+    },
+    dialog: {
+      showSaveDialog: async (_win, opts) => {
+        saveDialogCalls.push(opts);
+        return nextSaveDialogPath ? { canceled: false, filePath: nextSaveDialogPath } : { canceled: true, filePath: '' };
+      },
+      showOpenDialog: async () => nextOpenDialogPaths.length
+        ? { canceled: false, filePaths: nextOpenDialogPaths }
+        : { canceled: true, filePaths: [] },
+      showMessageBox: async () => ({ response: 0 })
+    },
+    clipboard: {
+      writeText: (val) => { clipboardWrites.push(val); }
+    },
+    nativeTheme: { themeSource: 'dark' },
+    Tray: function MockTray() {
+      const ev = createEventTargetMock();
+      return Object.assign(ev, {
+        isDestroyed: () => false,
+        setToolTip() {},
+        setContextMenu() {},
+        destroy() {}
+      });
+    },
+    Menu: { buildFromTemplate: () => ({}) },
+    nativeImage: { createFromPath: () => null, createEmpty: () => ({ isEmpty: () => true }) },
+    powerMonitor: powerMonitorMock,
+    powerSaveBlocker: { start: () => 42, stop() {}, isStarted: () => true },
+    screen: screenMock,
+    safeStorage: {
+      isAsyncEncryptionAvailable: async () => true,
+      encryptStringAsync: async (v) => Buffer.from(`dpapi:${v}`, 'utf8'),
+      decryptStringAsync: async (buf) => {
+        const raw = Buffer.from(buf).toString('utf8');
+        return { result: raw.startsWith('dpapi:') ? raw.slice(6) : raw, shouldReEncrypt: false };
+      }
+    }
+  };
+
+  const originalLoad = Module._load;
+  const cachedKeysToClear = [
+    mainPath,
+    require.resolve('../lib/config-store'),
+    require.resolve('../lib/secret-store')
+  ];
+  for (const key of cachedKeysToClear) delete require.cache[key];
+
+  Module._load = function mockedLoad(request, parent) {
+    if (request === 'electron') return electronMock;
+    if (request === './lib/threadpool-relaunch') return { relaunchWithThreadpoolSize: () => false };
+    if (request === './lib/updater') {
+      return {
+        checkForUpdate: async () => ({ available: false }),
+        prepareUpdate: async () => ({}),
+        verifyPreparedUpdate: async () => ({}),
+        launchVerifiedUpdate: async () => {},
+        launchPreparedUpdate: () => {},
+        cleanupPreparedUpdate: async () => {},
+        sweepStaleUpdateDirs: async () => {},
+        abortUpdate: () => false,
+        createUpdateAnnouncementState: () => ({ canAnnounce: () => false, markAnnounced() {}, reset() {} })
+      };
+    }
+    if (request === './lib/mcp-service') {
+      return {
+        McpService: class {
+          constructor() { this.active = false; this.connection = 'disabled'; this.store = { value: { grants: [] }, code: () => '' }; }
+          async start() {}
+          async stop() {}
+          state() { return { available: true, connection: 'disabled' }; }
+          capabilities() { return []; }
+          configure() { return this.state(); }
+        }
+      };
+    }
+    if (request === './lib/system-metrics') {
+      return {
+        SystemMetrics: class {
+          start() {}
+          stop() {}
+          snapshot() { return {}; }
+        }
+      };
+    }
+    if (request === './lib/mega-downloader') {
+      const actual = originalLoad.apply(this, [request, parent]);
+      return {
+        ...actual,
+        closeDirectAgent: async () => { closedDirectAgent += 1; },
+        teardownCryptoWorkerPool: async () => { tornDownCryptoPool += 1; },
+        teardownSparseWorker: async () => { tornDownSparseWorker += 1; }
+      };
+    }
+    if (request === './lib/clouddrop-lease') {
+      const actual = originalLoad.apply(this, [request, parent]);
+      return {
+        ...actual,
+        shutdownLeasePool: async () => { shutdownLeaseCount += 1; }
+      };
+    }
+    return originalLoad.apply(this, [request, parent]);
+  };
+
+  t.after(async () => {
+    try { appEvents.emit('will-quit'); } catch {}
+    Module._load = originalLoad;
+    for (const key of cachedKeysToClear) delete require.cache[key];
+    if (prevPerf === undefined) delete process.env.MHU_PERF;
+    else process.env.MHU_PERF = prevPerf;
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  require(mainPath);
+  for (let i = 0; i < 40 && windows.length === 0; i += 1) {
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+  assert.ok(windows.length >= 1);
+  const mainWin = windows[0];
+  const trustedEvent = { sender: mainWin.webContents, senderFrame: mainWin.webContents.mainFrame };
+  const untrustedEvent = { sender: { isDestroyed: () => false }, senderFrame: { url: 'file:///C:/evil.html' } };
+
+  assert.equal(typeof mainWin.webContents.getWindowOpenHandler(), 'function');
+  assert.deepEqual(mainWin.webContents.getWindowOpenHandler()({ url: 'https://evil.example' }), { action: 'deny' });
+
+  let blockedNav = false;
+  mainWin.webContents.emit('will-navigate', { preventDefault: () => { blockedNav = true; } }, 'file:///C:/evil.html');
+  assert.equal(blockedNav, true);
+
+  let blockedRedirect = false;
+  mainWin.webContents.emit('will-redirect', { preventDefault: () => { blockedRedirect = true; } }, 'https://evil.example/');
+  assert.equal(blockedRedirect, true);
+
+  let allowedSelfNav = false;
+  mainWin.webContents.emit('will-navigate', { preventDefault: () => { allowedSelfNav = true; } }, mainWin.webContents.getURL());
+  assert.equal(allowedSelfNav, false);
+
+  await assert.rejects(() => Promise.resolve().then(() => ipcHandlers.get('get-config')(untrustedEvent)), /ACCESS_DENIED/);
+  await assert.rejects(() => Promise.resolve().then(() => ipcHandlers.get('save-config')(untrustedEvent, {})), /ACCESS_DENIED/);
+  await assert.rejects(() => Promise.resolve().then(() => ipcHandlers.get('start-upload')(untrustedEvent, {})), /ACCESS_DENIED/);
+  await assert.rejects(() => Promise.resolve().then(() => ipcHandlers.get('set-shutdown-after-finish')(untrustedEvent, 'shutdown')), /ACCESS_DENIED/);
+  await assert.rejects(() => Promise.resolve().then(() => ipcHandlers.get('resolve-folder-files')(untrustedEvent, tmpDir)), /ACCESS_DENIED/);
+  assert.equal((await ipcHandlers.get('test-webhook')(untrustedEvent, { url: 'https://hooks.example.com/a' })).ok, false);
+
+  const initialCfg = await ipcHandlers.get('get-config')(trustedEvent);
+  assert.equal(typeof initialCfg, 'object');
+
+  assert.equal((await ipcHandlers.get('save-config')(trustedEvent, { hosters: [] })).ok, false);
+  assert.equal((await ipcHandlers.get('save-config')(trustedEvent, { hosters: { 'voe.sx': [null] } })).ok, false);
+  assert.equal((await ipcHandlers.get('save-config')(trustedEvent, { hosterSettings: [] })).ok, false);
+  assert.equal((await ipcHandlers.get('save-config')(trustedEvent, { globalSettings: { folderMonitor: [] } })).ok, false);
+
+  const savedValid = await ipcHandlers.get('save-config')(trustedEvent, {
+    hosters: { 'byse.sx': [{ id: 'acc-1', label: 'Primary', authType: 'api', apiKey: 'byse_key_12345', enabled: true }] },
+    globalSettings: {
+      mega: {
+        cloudDropBridge: {
+          enabled: false,
+          baseUrl: 'https://clouddrop.cc',
+          token: 'cdmhu_' + 'a'.repeat(64)
+        }
+      }
+    }
+  });
+  assert.equal(savedValid, true);
+
+  const badBridgeUrlRes = await ipcHandlers.get('save-global-settings')(trustedEvent, {
+    mega: { cloudDropBridge: { baseUrl: 'http://192.168.1.50:8080' } }
+  });
+  assert.equal(badBridgeUrlRes.ok, false);
+
+  const badLogDirRes = await ipcHandlers.get('save-global-settings')(trustedEvent, { logFilePath: tmpDir });
+  assert.equal(badLogDirRes.ok, false);
+
+  const commentProxyRes = await ipcHandlers.get('save-mega-settings')(trustedEvent, {
+    customProxiesAction: 'replace',
+    customProxiesInput: '# only comment'
+  });
+  assert.equal(commentProxyRes.ok, false);
+  assert.equal(commentProxyRes.code, 'INVALID_PROXY_LIST');
+
+  const badProxyUrlRes = await ipcHandlers.get('save-mega-settings')(trustedEvent, {
+    customProxyUrlAction: 'replace',
+    customProxyUrlInput: 'ftp://proxy.example.com/list.txt'
+  });
+  assert.equal(badProxyUrlRes.ok, false);
+  assert.equal(badProxyUrlRes.code, 'INVALID_PROXY_URL');
+
+  const originChangeSave = await ipcHandlers.get('save-global-settings')(trustedEvent, {
+    mega: {
+      cloudDropBridge: {
+        baseUrl: 'https://staging.example.com',
+        token: ''
+      }
+    }
+  });
+  assert.equal(originChangeSave, true);
+  const afterOriginCfg = await ipcHandlers.get('get-config')(trustedEvent);
+  assert.equal(afterOriginCfg.globalSettings.mega.cloudDropBridge.hasToken, false);
+
+  assert.equal(await ipcHandlers.get('save-hoster-settings')(trustedEvent, {
+    'byse.sx': { retries: -5, parallelCount: 999999, timeIntervalSec: 9999999, maxSpeedKbs: Infinity, maxSizeMb: Infinity }
+  }), true);
+  const hs = await ipcHandlers.get('get-hoster-settings')(trustedEvent);
+  assert.equal(hs['byse.sx'].retries, 0);
+  assert.equal(hs['byse.sx'].parallelCount, 100);
+  assert.equal(hs['byse.sx'].timeIntervalSec, 86400);
+  assert.equal(hs['byse.sx'].maxSpeedKbs, 0);
+  assert.equal(hs['byse.sx'].maxSizeMb, 0);
+
+  await ipcHandlers.get('set-shutdown-after-finish')(trustedEvent, 'evil-mode');
+  assert.equal(await ipcHandlers.get('get-shutdown-after-finish')(trustedEvent), 'nothing');
+  assert.deepEqual(await ipcHandlers.get('resolve-folder-files')(trustedEvent, null), []);
+  assert.equal(await ipcHandlers.get('copy-to-clipboard')(trustedEvent, 12345), true);
+  assert.equal(clipboardWrites.at(-1), '12345');
+  assert.equal((await ipcHandlers.get('test-webhook')(trustedEvent, { url: 123 })).ok, false);
+  assert.equal((await ipcHandlers.get('test-webhook')(trustedEvent, { url: 'http://discord.com./api/webhooks/123456/tok' })).ok, false);
+  await assert.rejects(() => ipcHandlers.get('mcp:configure')(trustedEvent, { enabled: true, capabilities: 'secrets' }), /INVALID_MCP_CONFIG/);
+  await assert.rejects(() => ipcHandlers.get('export-backup')(trustedEvent, { password: '        ' }), /Backup-Passwort/);
+
+  const malformedStartRes = await ipcHandlers.get('start-upload')(trustedEvent, { jobs: [null, { id: 'bad', file: 123, hoster: 'voe.sx' }] });
+  assert.equal(malformedStartRes.started, false);
+  assert.equal(malformedStartRes.taskCount, 0);
+
+  await ipcHandlers.get('prune-history')(trustedEvent, { retention: '30d', dryRun: false });
+  await ipcHandlers.get('save-config')(trustedEvent, {
+    hosters: {
+      'byse.sx': [
+        { id: 'acc-1', label: 'Primary', authType: 'api', apiKey: 'byse_key_12345', enabled: true },
+        { id: 'acc-disabled', label: 'Disabled', authType: 'api', apiKey: 'byse_key_99999', enabled: false }
+      ]
+    },
+    globalSettings: { language: 'de' }
+  });
+  const cfgAfterRetention = await ipcHandlers.get('get-config')(trustedEvent);
+  assert.equal(cfgAfterRetention.globalSettings.historyRetention, '30d');
+
+  const formulaSkippedRes = await ipcHandlers.get('start-upload')(trustedEvent, {
+    jobs: [{ id: 'j-formula', file: 'C:\\tmp\\=SUM(1,2).mp4', fileName: '=SUM(1,2).mp4', hoster: 'vidmoly.me', bytesTotal: 123 }]
+  });
+  assert.equal(formulaSkippedRes.started, false);
+  assert.equal(formulaSkippedRes.taskCount, 0);
+  const exportedCsvPath = path.join(tmpDir, 'history-export.csv');
+  nextSaveDialogPath = exportedCsvPath;
+  const exportedHistory = await ipcHandlers.get('export-history')(trustedEvent, 'csv');
+  assert.equal(exportedHistory.ok, true);
+  const exportedCsvText = await fsp.readFile(exportedCsvPath, 'utf8');
+  assert.equal(exportedCsvText.includes(`"'=SUM(1,2).mp4"`), true);
+
+  nextSaveDialogPath = '';
+  saveDialogCalls.length = 0;
+  await ipcHandlers.get('export-backup')(trustedEvent, { password: 'valid-password-123' });
+  assert.equal(saveDialogCalls.length, 1);
+  assert.deepEqual(saveDialogCalls[0].filters.map(f => f.extensions).flat(), ['mhu']);
+
+  const logImportPath = path.join(tmpDir, 'sample-import.log');
+  await fsp.writeFile(logImportPath, [
+    '2026-12-13 10:00:00|voe.sx|||unconfirmed.mp4|',
+    '2026-12-13 10:01:00|voe.sx|https://voe.sx/abc123||confirmed.mp4|'
+  ].join('\n'), 'utf8');
+  nextOpenDialogPaths = [logImportPath];
+  const importedLog = await ipcHandlers.get('import-upload-log')(trustedEvent);
+  assert.deepEqual(importedLog.entries, [{ hoster: 'voe.sx', fileName: 'confirmed.mp4' }]);
+
+  const logPaths = await ipcHandlers.get('get-log-paths')(trustedEvent);
+  assert.equal(logPaths.doodstreamDebug, path.join(tmpDir, 'doodstream-debug.log'));
+  assert.equal(logPaths.debug.startsWith(tmpDir), true);
+  assert.equal(logPaths.crashLog.startsWith(tmpDir), true);
+
+  assert.deepEqual(await ipcHandlers.get('mega-cancel-resolve-links')(trustedEvent), { ok: true, canceled: false });
+
+  await ipcHandlers.get('show-drop-target')(trustedEvent);
+  assert.equal(windows.length, 2);
+  const dtWin = windows[1];
+  assert.equal(typeof dtWin.webContents.getWindowOpenHandler(), 'function');
+  let dtBlockedNav = false;
+  dtWin.webContents.emit('will-navigate', { preventDefault: () => { dtBlockedNav = true; } }, 'file:///C:/evil.html');
+  assert.equal(dtBlockedNav, true);
+
+  dtWin.setBounds({ x: 5000, y: 5000, width: 120, height: 120 });
+  screenMock.emit('display-metrics-changed');
+  assert.ok(dtWin.getBounds().x <= 100 + 1280 - 120);
+  assert.ok(dtWin.getBounds().y <= 50 + 720 - 120);
+
+  const dropSubdir = path.join(tmpDir, 'drop-folder');
+  await fsp.mkdir(dropSubdir, { recursive: true });
+  const nestedVideo = path.join(dropSubdir, 'clip.mkv');
+  await fsp.writeFile(nestedVideo, Buffer.from('video'));
+  mainWin.setMinimized(true);
+  await ipcOnListeners.get('drop-target:files')({ sender: dtWin.webContents, senderFrame: dtWin.webContents.mainFrame }, [dropSubdir]);
+  assert.equal(mainWin.isMinimized(), false);
+  const dropSent = sentMessages.find(m => m.channel === 'drop-target:files');
+  assert.ok(dropSent && dropSent.data.includes(nestedVideo));
+
+  appEvents.emit('will-quit');
+  assert.equal(closedDirectAgent, 1);
+  assert.equal(shutdownLeaseCount, 1);
+  assert.equal(tornDownCryptoPool, 1);
+  assert.equal(tornDownSparseWorker, 1);
+});

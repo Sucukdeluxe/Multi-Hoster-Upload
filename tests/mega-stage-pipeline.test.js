@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
@@ -13,6 +14,7 @@ const {
   DEFAULT_MAX_DISK_BYTES,
   DEFAULT_MAX_ACTIVE_MEGA_DOWNLOADS
 } = require('../lib/mega-stage-coordinator');
+const { resolveMegaMetadata } = require('../lib/mega-metadata');
 const ConfigStore = require('../lib/config-store');
 const UploadManager = require('../lib/upload-manager');
 const Stats = require('../lib/stats');
@@ -1013,4 +1015,166 @@ test('UploadManager dedups mid-batch retries, preserves duplicate hoster refcoun
   assert.equal(Stats.classifyErrorCategory('Response does not match the HTTP/1.1 protocol'), 'network');
   assert.equal(Stats.classifyErrorCategory('UND_ERR_RES_CONTENT_LENGTH_MISMATCH'), 'network');
   assert.equal(Stats.classifyErrorCategory('Maximum storage space of the account used up'), 'account-error');
+});
+
+test('Windows MAX_PATH guard keeps staged path and .rd.part <= 248 chars while preserving extension', async (t) => {
+  const baseTemp = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-maxpath-'));
+  t.after(async () => {
+    await fsp.rm(baseTemp, { recursive: true, force: true });
+  });
+
+  const deepTempRoot = path.join(baseTemp, 'nested-dir-segment-one', 'nested-dir-segment-two', 'nested-dir-segment-three');
+  await fsp.mkdir(deepTempRoot, { recursive: true });
+
+  const longFileName = `${'VeryLongMegaReleaseTitleSegment_2026_1080p_BluRay_x264_'.repeat(5)}Final.mkv`;
+  assert.ok(longFileName.length > 200);
+
+  for (const tempRoot of [baseTemp, deepTempRoot]) {
+    const coordinator = new MegaStageCoordinator({
+      tempRoot,
+      batchId: `batch-${'1797164183093'.repeat(3)}`
+    });
+    coordinator.registerFilePlan(
+      'mega://file/LONGNODE000001',
+      { nodeId: 'LONGNODE000001', fileName: longFileName, fileSize: 4096 },
+      ['voe.sx'],
+      { autoPrefetch: false }
+    );
+    const entry = coordinator._plans.get('mega://file/LONGNODE000001');
+    assert.ok(entry);
+    assert.equal(entry.fileName.endsWith('.mkv'), true);
+    assert.ok(
+      entry.filePath.length + 8 <= 248,
+      `expected filePath + .rd.part <= 248, got ${entry.filePath.length + 8} (${entry.filePath})`
+    );
+
+    const staged = await coordinator.acquireStagedFile(
+      'mega://file/LONGNODE000001',
+      async (destPath) => {
+        await fsp.writeFile(`${destPath}.rd.part`, Buffer.alloc(64, 0x33));
+        await fsp.rename(`${destPath}.rd.part`, destPath);
+        return { filePath: destPath, fileSize: 64 };
+      },
+      { hoster: 'voe.sx' }
+    );
+    assert.equal(fs.existsSync(staged.filePath), true);
+    await coordinator.cleanupBatch();
+  }
+});
+
+test('MegaStageCoordinator.updateLimits wakes waiting budget and download jobs mid-batch', async (t) => {
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-stage-limits-'));
+  t.after(async () => {
+    await fsp.rm(tempRoot, { recursive: true, force: true });
+  });
+
+  const coordinator = new MegaStageCoordinator({
+    tempRoot,
+    batchId: 'batch-update-limits',
+    maxConcurrentFiles: 1,
+    maxDiskBytes: 2048,
+    maxActiveMegaDownloads: 1
+  });
+
+  const startedKeys = [];
+  const holdFirst = createDeferred();
+  const holdSecond = createDeferred();
+
+  coordinator.setDownloadFactory(async (meta, ctx) => {
+    startedKeys.push(ctx.canonicalKey);
+    if (ctx.canonicalKey === 'mega://file/LIM1') {
+      await holdFirst.promise;
+    } else {
+      await holdSecond.promise;
+    }
+    await fsp.writeFile(ctx.destPath, Buffer.alloc(1024, 0x41));
+    return { filePath: ctx.destPath, fileSize: 1024 };
+  });
+
+  coordinator.registerFilePlan('mega://file/LIM1', { nodeId: 'LIM1', fileName: 'a.bin', fileSize: 1024 }, ['voe.sx']);
+  coordinator.registerFilePlan('mega://file/LIM2', { nodeId: 'LIM2', fileName: 'b.bin', fileSize: 4096 }, ['voe.sx']);
+
+  await waitForCondition(() => startedKeys.includes('mega://file/LIM1'));
+  await new Promise((r) => setTimeout(r, 40));
+  assert.deepEqual(startedKeys, ['mega://file/LIM1']);
+
+  const updated = coordinator.updateLimits({
+    maxConcurrentFiles: 6,
+    maxDiskBytes: 1024 * 1024,
+    maxActiveMegaDownloads: 3
+  });
+  assert.equal(updated.maxConcurrentFiles, 6);
+  assert.equal(updated.maxDiskBytes, 1024 * 1024);
+  assert.equal(updated.maxActiveDownloads, 3);
+
+  await waitForCondition(() => startedKeys.includes('mega://file/LIM2'));
+  assert.deepEqual(startedKeys, ['mega://file/LIM1', 'mega://file/LIM2']);
+
+  holdFirst.resolve();
+  holdSecond.resolve();
+  await coordinator.cleanupBatch();
+});
+
+test('resolveMegaMetadata rejects wrong folder key and 32-byte file key on folder URL with MEGA_EKEY (-14)', async () => {
+  const realFolderKey = Buffer.alloc(16);
+  const wrongFolderKey = Buffer.alloc(16);
+  const fileKey32 = Buffer.alloc(32);
+  for (let i = 0; i < 16; i += 1) {
+    realFolderKey[i] = (i * 13 + 7) & 0xff;
+    wrongFolderKey[i] = (i * 29 + 11) & 0xff;
+  }
+  for (let i = 0; i < 32; i += 1) {
+    fileKey32[i] = (i * 17 + 5) & 0xff;
+  }
+  const fileKey16 = Buffer.alloc(16);
+  for (let i = 0; i < 16; i += 1) {
+    fileKey16[i] = fileKey32[i] ^ fileKey32[i + 16];
+  }
+
+  const encNodeKeyCipher = crypto.createCipheriv('aes-128-ecb', realFolderKey, null);
+  encNodeKeyCipher.setAutoPadding(false);
+  const encNodeKey = Buffer.concat([encNodeKeyCipher.update(fileKey32), encNodeKeyCipher.final()]).toString('base64url');
+
+  const rawAttr = Buffer.from('MEGA{"n":"Episode01.mkv"}', 'utf8');
+  const paddedAttr = Buffer.alloc(Math.ceil(rawAttr.length / 16) * 16);
+  rawAttr.copy(paddedAttr);
+  const attrCipher = crypto.createCipheriv('aes-128-cbc', fileKey16, Buffer.alloc(16));
+  attrCipher.setAutoPadding(false);
+  const encAttr = Buffer.concat([attrCipher.update(paddedAttr), attrCipher.final()]).toString('base64url');
+
+  const fetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    async json() {
+      return [{
+        f: [
+          { h: 'ROOT0001', p: '', t: 1 },
+          { h: 'FILE0001', p: 'ROOT0001', t: 0, s: 1024, ts: 1700000000, k: `ROOT0001:${encNodeKey}`, a: encAttr }
+        ]
+      }];
+    }
+  });
+
+  const wrongKeyUrl = `https://mega.nz/folder/FOLDKEY1#${wrongFolderKey.toString('base64url')}`;
+  await assert.rejects(
+    () => resolveMegaMetadata(wrongKeyUrl, { fetchImpl }),
+    (err) => err && err.megaErrorCode === -14 && err.code === 'MEGA_EKEY'
+  );
+
+  const fileKeyInFolderUrl = `https://mega.nz/folder/FOLDKEY2#${fileKey32.toString('base64url')}`;
+  await assert.rejects(
+    () => resolveMegaMetadata(fileKeyInFolderUrl, { fetchImpl }),
+    (err) => err && err.megaErrorCode === -14 && err.code === 'MEGA_EKEY'
+  );
+
+  const emptyFolderRes = await resolveMegaMetadata(`https://mega.nz/folder/FOLDEMP1#${realFolderKey.toString('base64url')}`, {
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return [{ f: [{ h: 'ROOT0001', p: '', t: 1 }] }];
+      }
+    })
+  });
+  assert.deepEqual(emptyFolderRes, []);
 });

@@ -156,6 +156,7 @@ const sourceFiles = [
   'tests/mega-smart-proxy-turbo.test.js',
   'tests/mega-stage-pipeline.test.js',
   'tests/mega-upload-parity.test.js',
+  'tests/qa-storage-infra.test.js',
   'tests/renderer-mega-status.test.js',
   'tests/security-boundaries.test.js',
   'tests/updater-progress-smooth.test.js',

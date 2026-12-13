@@ -2,9 +2,11 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const vm = require('node:vm');
 
 const QueueStats = require('../renderer/queue-stats.js');
 const I18n = require('../renderer/i18n.js');
+const UploadLog = require('../lib/upload-log.js');
 
 describe('QueueStats MEGA-Hybrid phase accounting', () => {
   it('counts Vorab-Queue and staged-ready rows under waiting instead of active', () => {
@@ -105,5 +107,302 @@ describe('Renderer CSS and HTML performance and UI invariants', () => {
     assert.match(css, /\.status-badge\.status-mega-ready/);
     assert.match(css, /\[data-theme="light"\]\s+\.status-badge\.status-mega-downloading/);
     assert.doesNotMatch(css, /\.status-badge[^{]*\{[^}]*border-radius:\s*999px/);
+  });
+});
+
+describe('I18n Wave-2 hoisted patterns and new runtime strings', () => {
+  const i18nSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer/i18n.js'), 'utf8');
+
+  it('hoists EN_PATTERNS and DE_PATTERNS to module scope outside translateText', () => {
+    const enIdx = i18nSrc.indexOf('const EN_PATTERNS = [');
+    const deIdx = i18nSrc.indexOf('const DE_PATTERNS = [');
+    const fnIdx = i18nSrc.indexOf('function translateText(');
+    assert.ok(enIdx > 0 && deIdx > enIdx && fnIdx > deIdx);
+    const fnBody = i18nSrc.slice(fnIdx, i18nSrc.indexOf('function isIgnoredNode('));
+    assert.match(fnBody, /target === 'en' \? EN_PATTERNS : DE_PATTERNS/);
+  });
+
+  it('translates dev title suffix, backup password prompt, partial MEGA resolve, and CloudLog codes', () => {
+    const cases = [
+      ['Entwicklerversion', 'Development build'],
+      ['Backup-Passwort eingeben', 'Enter backup password'],
+      ['Bitte Backup-Passwort eingeben.', 'Please enter the backup password.'],
+      ['Dieser Account ist bereits vorhanden.', 'This account already exists.'],
+      ['Der ausgewählte Mega-Ordner enthält keine Dateien.', 'The selected Mega folder contains no files.'],
+      ['49 Dateien erkannt · 48 Videos · 0 Duplikate · 1 Fehler', '49 files detected · 48 videos · 0 duplicates · 1 errors'],
+      ['Die lokale Synchronisierungsdatei wurde nach einem Fehler wiederhergestellt.', 'The local sync state file was recovered after an error.'],
+      ['Die Synchronisierungsanfrage wurde abgebrochen.', 'The sync request was aborted.']
+    ];
+    for (const [de, en] of cases) {
+      assert.equal(I18n.translateText(de, 'en'), en);
+      assert.equal(I18n.translateText(en, 'de'), de);
+    }
+  });
+});
+
+describe('Statistics view transient reset error and dismissible recovery notice', () => {
+  function runStatisticsSandbox({ getStatisticsImpl, resetStatisticsImpl }) {
+    const listeners = new Map();
+    const elements = new Map();
+    const makeEl = (id, dataset = {}) => {
+      const classSet = new Set(['active', 'statistics-mode']);
+      const el = {
+        id,
+        hidden: false,
+        disabled: false,
+        textContent: '',
+        dataset: { ...dataset },
+        clientWidth: 0,
+        clientHeight: 0,
+        classList: {
+          add: (...cls) => cls.forEach(c => classSet.add(c)),
+          remove: (...cls) => cls.forEach(c => classSet.delete(c)),
+          contains: (c) => classSet.has(c),
+          toggle: (c, force) => {
+            if (force === undefined ? !classSet.has(c) : Boolean(force)) classSet.add(c);
+            else classSet.delete(c);
+          }
+        },
+        setAttribute: () => {},
+        replaceChildren: () => {},
+        addEventListener: (type, fn) => {
+          const key = `${id}:${type}`;
+          const list = listeners.get(key) || [];
+          list.push(fn);
+          listeners.set(key, list);
+        },
+        querySelectorAll: (sel) => {
+          if (sel === '[data-statistics-reset]') return [elements.get('resetSessionBtn')];
+          if (sel === '[data-statistics-range]') return [];
+          return [];
+        },
+        querySelector: (sel) => {
+          if (!elements.has(sel)) elements.set(sel, makeEl(sel));
+          return elements.get(sel);
+        }
+      };
+      elements.set(id, el);
+      return el;
+    };
+
+    const view = makeEl('history-view');
+    makeEl('statisticsMessage');
+    makeEl('statisticsProviderScope');
+    makeEl('statisticsProviders');
+    const noticeBox = makeEl('statisticsNotice');
+    noticeBox.hidden = true;
+    const noticeText = makeEl('statisticsNoticeText');
+    const retryBtn = makeEl('statisticsRetry');
+    makeEl('statisticsCanvas');
+    const resetBtn = makeEl('resetSessionBtn', { statisticsReset: 'session' });
+
+    let tickCb = null;
+    const sandbox = {
+      document: {
+        hidden: false,
+        documentElement: {},
+        body: {},
+        getElementById: (id) => elements.get(id) || makeEl(id),
+        createElement: () => makeEl(`dyn-${Math.random()}`),
+        addEventListener: () => {}
+      },
+      window: {
+        localizeUiText: (v) => v,
+        getUiLocale: () => 'de-DE',
+        closeHistoryRetentionMenu: () => {},
+        _syncSidebarIndicator: () => {},
+        showAppConfirm: async () => true,
+        getComputedStyle: () => ({ getPropertyValue: () => '#fff', fontFamily: 'sans-serif' }),
+        ResizeObserver: class { observe() {} },
+        devicePixelRatio: 1,
+        api: {
+          getStatistics: getStatisticsImpl,
+          resetStatistics: resetStatisticsImpl,
+          onUploadStats: () => {}
+        }
+      },
+      Intl,
+      Map,
+      Object,
+      Array,
+      Math,
+      Date,
+      Number,
+      String,
+      Boolean,
+      setInterval: (fn) => { tickCb = fn; return 1; },
+      clearInterval: () => {}
+    };
+    sandbox.window.window = sandbox.window;
+    const code = fs.readFileSync(path.join(__dirname, '..', 'renderer/statistics.js'), 'utf8');
+    vm.runInNewContext(code, sandbox);
+    return {
+      view,
+      noticeBox,
+      noticeText,
+      retryBtn,
+      resetBtn,
+      triggerClick: (id) => {
+        const fns = listeners.get(`${id}:click`) || [];
+        return Promise.all(fns.map(fn => fn()));
+      },
+      triggerTick: () => tickCb && tickCb(),
+      api: sandbox.window.UploadStatisticsView
+    };
+  }
+
+  it('keeps reset failure notice visible across 1s background ticks and dismisses recovery notices', async () => {
+    let statsPayload = {
+      bytes: 100,
+      completed: 1,
+      failed: 0,
+      successRate: 100,
+      averageSpeedBps: 50000,
+      providers: [],
+      historyImported: false,
+      persistenceError: ''
+    };
+    const ctx = runStatisticsSandbox({
+      getStatisticsImpl: async () => statsPayload,
+      resetStatisticsImpl: async () => { throw new Error('disk busy'); }
+    });
+
+    await ctx.api.refresh(true);
+    assert.equal(ctx.noticeBox.hidden, true);
+
+    await ctx.triggerClick('resetSessionBtn');
+    assert.equal(ctx.noticeBox.hidden, false);
+    assert.match(ctx.noticeText.textContent, /nicht zurückgesetzt/);
+
+    ctx.triggerTick();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ctx.noticeBox.hidden, false);
+    assert.match(ctx.noticeText.textContent, /nicht zurückgesetzt/);
+
+    await ctx.triggerClick('statisticsRetry');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(ctx.noticeBox.hidden, true);
+
+    statsPayload = {
+      ...statsPayload,
+      persistenceError: 'Statistikdatei war beschädigt und wurde aus dem Verlauf neu aufgebaut'
+    };
+    await ctx.api.refresh(true);
+    assert.equal(ctx.noticeBox.hidden, false);
+    assert.equal(ctx.retryBtn.dataset.mode, 'dismiss');
+
+    await ctx.triggerClick('statisticsRetry');
+    assert.equal(ctx.noticeBox.hidden, true);
+  });
+});
+
+describe('Renderer app.js Wave-2 bugfix contracts', () => {
+  const appSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer/app.js'), 'utf8');
+
+  function extractFunction(name) {
+    const start = appSrc.indexOf(`function ${name}(`);
+    assert.ok(start >= 0, `Missing function ${name}`);
+    let depth = 0;
+    let opened = false;
+    for (let i = start; i < appSrc.length; i++) {
+      const ch = appSrc[i];
+      if (ch === '{') { depth++; opened = true; }
+      else if (ch === '}') {
+        depth--;
+        if (opened && depth === 0) return appSrc.slice(start, i + 1);
+      }
+    }
+    throw new Error(`Unbalanced braces for ${name}`);
+  }
+
+  it('masks credentials <= 6 chars, guards formatDateTime(null), clamps hoster inputs, and rejects deterministic config write errors', () => {
+    const helperCode = [
+      extractFunction('pad'),
+      extractFunction('_parseDecimalInput'),
+      extractFunction('maskCredential'),
+      extractFunction('_clampHosterNumericField'),
+      extractFunction('_formatCanonicalLogTimestamp'),
+      extractFunction('isConfigWriteImportGateError'),
+      extractFunction('isRejectedConfigWrite'),
+      extractFunction('formatDateTime')
+    ].join('\n');
+
+    const sandbox = {
+      Number,
+      String,
+      Math,
+      Date,
+      TypeError,
+      RangeError,
+      SyntaxError,
+      parseInt,
+      parseFloat,
+      localizeUiText: (v) => v,
+      getUiLocale: () => 'de-DE',
+      getDateTimeFormatters: () => ({
+        date: new Intl.DateTimeFormat('de-DE', { day: '2-digit', month: '2-digit', year: 'numeric' }),
+        time: new Intl.DateTimeFormat('de-DE', { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
+      })
+    };
+    vm.runInNewContext(helperCode, sandbox);
+
+    assert.equal(sandbox.maskCredential('1234'), '••••');
+    assert.equal(sandbox.maskCredential('12345'), '••••');
+    assert.equal(sandbox.maskCredential('123456'), '••••');
+    assert.equal(sandbox.maskCredential('1234567'), '123…67');
+    assert.equal(sandbox.maskCredential('abcdefghij'), 'abcd…ij');
+
+    assert.deepEqual({ ...sandbox.formatDateTime(null) }, { ts: 0, text: 'Unbekannt' });
+    assert.deepEqual({ ...sandbox.formatDateTime('') }, { ts: 0, text: 'Unbekannt' });
+    assert.deepEqual({ ...sandbox.formatDateTime(false) }, { ts: 0, text: 'Unbekannt' });
+    assert.ok(sandbox.formatDateTime(1700000000000).ts === 1700000000000);
+
+    assert.equal(sandbox._clampHosterNumericField('retries', '-5'), 0);
+    assert.equal(sandbox._clampHosterNumericField('retries', '9999'), 500);
+    assert.equal(sandbox._clampHosterNumericField('parallelCount', '0'), 1);
+    assert.equal(sandbox._clampHosterNumericField('parallelCount', '999999'), 100);
+    assert.equal(sandbox._clampHosterNumericField('restartBelowKbs', '-10'), 0);
+    assert.equal(sandbox._clampHosterNumericField('timeIntervalSec', '9999999'), 86400);
+    assert.equal(sandbox._clampHosterNumericField('maxSpeedMbs', '1e306'), 100000000);
+    assert.equal(sandbox._clampHosterNumericField('maxSizeGb', '1e306'), 10485760);
+    assert.equal(sandbox._clampHosterNumericField('maxSizeGb', '1e309'), 0);
+
+    assert.equal(sandbox.isRejectedConfigWrite(new Error('Upload-Log-Pfad ungültig: Datei und Ordner verwechselt.')), true);
+    assert.equal(sandbox.isRejectedConfigWrite(new TypeError('bad payload')), true);
+    assert.equal(sandbox.isRejectedConfigWrite(new Error('EBUSY: resource busy')), false);
+
+    const ts = sandbox._formatCanonicalLogTimestamp(Date.UTC(2026, 4, 10, 12, 30, 45));
+    const line = `${ts}|voe.sx|https://voe.sx/abc||Movie.mkv|`;
+    const parsed = UploadLog.parseUploadLogLine(line);
+    assert.ok(parsed);
+    assert.equal(parsed.hoster, 'voe.sx');
+    assert.equal(parsed.fileName, 'Movie.mkv');
+    assert.equal(parsed.confirmed, true);
+    assert.ok(Number.isFinite(parsed.ts));
+  });
+
+  it('wires global drop guard, restore preservation, auto-retry guards, MEGA modal cancel, focus trap, and i18n fixes', () => {
+    assert.match(appSrc, /window\.addEventListener\('dragover'/);
+    assert.match(appSrc, /event\.dataTransfer\.dropEffect = 'none'/);
+    assert.match(appSrc, /updateUploadView\(\{ rebuildPreview: queueJobs\.length === 0 \}\)/);
+    assert.match(appSrc, /interruptedJobIds\.has\(job\.id\)/);
+    assert.match(appSrc, /_batchManuallyAborted/);
+    assert.match(appSrc, /_cancelUploadGen/);
+    assert.match(appSrc, /startSelectedUpload\(jobs, \{ silentAlert: true, _autoRetry: true \}\)/);
+    assert.match(appSrc, /_deletedJobIds\.has\(data\.jobId\)/);
+    assert.match(appSrc, /const dynSig = !canCache \? `\$\{key\}\|\$\{direction\}\|\$\{jobs\.length\}\|\$\{_queueStructureRev\}` : ''/);
+    assert.match(appSrc, /const flushSettings = !skipDirtySettings && \(settingsDirty \|\| settingsSaveTimer !== null\)/);
+    assert.match(appSrc, /password\.trim\(\)\.length < 8/);
+    assert.match(appSrc, /window\.api\.cancelMegaResolveLinks\(\)/);
+    assert.match(appSrc, /if \(session === _megaModalSession\)/);
+    assert.match(appSrc, /if \(j\.status === 'error' \|\| j\.status === 'aborted'\)/);
+    assert.match(appSrc, /for \(const id of \['queueBody', 'recentFilesBody', 'historyBody', 'queueHosterFilter', 'uploadSpeedValue'\]\)/);
+    assert.doesNotMatch(appSrc, /\.upload-telemetry-value, \.upload-speed-sparkline/);
+    assert.match(appSrc, /function _pushModalFocus\(/);
+    assert.match(appSrc, /function _popModalFocus\(/);
+    assert.match(appSrc, /function _getTopActiveModal\(/);
+    assert.match(appSrc, /if \(_historyRetentionMenuOpen\) \{[\s\S]*?closeHistoryRetentionMenu\(true\)/);
+    assert.match(appSrc, /LOCAL_STATE_RECOVERED:/);
+    assert.match(appSrc, /REQUEST_ABORTED:/);
   });
 });
