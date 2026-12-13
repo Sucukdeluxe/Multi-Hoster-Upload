@@ -9,6 +9,7 @@ const { createStartupWindow, createStartupQuery, createStartupDiagnostics, summa
 nativeTheme.themeSource = 'dark';
 const path = require('path');
 const os = require('os');
+const net = require('node:net');
 const { pathToFileURL } = require('node:url');
 const fs = require('fs');
 const startupDiagnostics = createStartupDiagnostics({
@@ -43,7 +44,7 @@ const { hosterLogToFileEnabled } = require('./lib/log-policy');
 const { formatUploadLogLine, iterateUploadLogEntries, summarizeBatchPlan, formatUploadPlanLogLine } = require('./lib/upload-log');
 const { createInternalLogPathResolver, createInternalLogWriter, createUploadAuditWriter, createBufferedInternalLogFlusher, getLogOpenDirectory } = require('./lib/upload-audit');
 const { selectOrphanTmps } = require('./lib/orphan-tmp');
-const { sanitizeConfig, buildSupportBundleText, collectSecretValues, redactLogText, valueScrub, collectFile, collectFileSnapshot, REDACTED } = require('./lib/support-bundle');
+const { sanitizeConfig, buildSupportBundleText, collectSecretValues, redactLogText, scrubProxyCredentials, valueScrub, collectFile, collectFileSnapshot, REDACTED } = require('./lib/support-bundle');
 const { buildWebhookRequest, isAllAborted } = require('./lib/webhook-notify');
 const stats = require('./lib/stats');
 const { UploadStatistics } = require('./lib/upload-statistics');
@@ -60,6 +61,7 @@ const { RuntimeProfile } = require('./lib/runtime-profile');
 const runtimeProfile = new RuntimeProfile();
 const { SystemMetrics } = require('./lib/system-metrics');
 const { parseMegaUrls, resolveMegaMetadata, redactMegaUrl } = require('./lib/mega-metadata');
+const { MegaSmartProxyManager, parseProxyLine, parseProxyConfig } = require('./lib/mega-smart-proxy');
 const { fetchByseAccountStorage, isByseStorageFull, clearByseStorageCache } = require('./lib/byse-account-storage');
 const { isVoeStorageFull } = require('./lib/voe-account-storage');
 const { MegaStageCoordinator } = require('./lib/mega-stage-coordinator');
@@ -84,6 +86,7 @@ const mcpRendererRequests = new Map();
 const _eventLoopDelay = monitorEventLoopDelay({ resolution: 10 });
 _eventLoopDelay.enable();
 let _eldLastLog = 0;
+let _eldLastResourcesLog = 0;
 let _lastCpu = process.cpuUsage();
 let _lastCpuT = Date.now();
 let _gcCount = 0;
@@ -173,6 +176,7 @@ const updateAnnouncementState = createUpdateAnnouncementState();
 let _lastImportPath = null;
 let dropTargetWindow = null;
 let tray = null;
+let _lastTrayTooltip = null;
 let _cachedLogSettings = null;
 const configStore = new ConfigStore(app);
 const uploadStatistics = new UploadStatistics(path.join(app.getPath('userData'), 'upload-statistics.json'));
@@ -251,6 +255,78 @@ function redactBridgeMessage(value) {
   return redacted.replace(/(https?:\/\/mega\.nz\/[^\s#]+)#[^\s"'`<>]+/gi, '$1#[redacted]');
 }
 
+let _cachedRedactionProxyUrlInput = { url: '', proxies: '', legacy: '', urls: [] };
+
+function getConfiguredProxyUrlsForRedaction() {
+  try {
+    const mega = configStore?._cache?.globalSettings?.mega;
+    if (!mega || typeof mega !== 'object') return [];
+    const url = typeof mega.customProxyUrlEnc === 'string' ? mega.customProxyUrlEnc : '';
+    const proxies = typeof mega.customProxiesEnc === 'string' ? mega.customProxiesEnc : '';
+    const legacy = typeof mega.smartProxyConfig === 'string' ? mega.smartProxyConfig : '';
+    if (
+      _cachedRedactionProxyUrlInput.url === url
+      && _cachedRedactionProxyUrlInput.proxies === proxies
+      && _cachedRedactionProxyUrlInput.legacy === legacy
+    ) {
+      return _cachedRedactionProxyUrlInput.urls;
+    }
+    const urls = [];
+    const addUrl = (candidate) => {
+      const clean = normalizeIncomingProxyUrl(candidate);
+      if (clean && clean.length >= 8 && !urls.includes(clean)) urls.push(clean);
+    };
+    if (url) addUrl(url);
+    for (const raw of [proxies, legacy]) {
+      if (!raw || !/https?:\/\//i.test(raw)) continue;
+      if (typeof parseProxyConfig === 'function') {
+        const parsed = parseProxyConfig(raw);
+        if (Array.isArray(parsed?.listUrls)) {
+          for (const item of parsed.listUrls) addUrl(item);
+        }
+      }
+    }
+    _cachedRedactionProxyUrlInput = { url, proxies, legacy, urls };
+    return urls;
+  } catch {
+    return [];
+  }
+}
+
+function redactUploadManagerLogMessage(value, extraProxyUrls) {
+  let raw = '';
+  if (typeof value === 'string') {
+    raw = value;
+  } else if (value && typeof value === 'object') {
+    const tag = value.tag ? `[${String(value.tag)}] ` : '';
+    const msg = value.message ?? value.msg ?? '';
+    if (msg) {
+      raw = `${tag}${String(msg)}`;
+    } else {
+      try { raw = `${tag}${JSON.stringify(value)}`; } catch { raw = `${tag}${String(value)}`; }
+    }
+  } else if (value !== null && value !== undefined) {
+    raw = String(value);
+  }
+  if (!raw) return '';
+  const configuredUrls = getConfiguredProxyUrlsForRedaction();
+  let proxyUrls = configuredUrls;
+  if (Array.isArray(extraProxyUrls) && extraProxyUrls.length > 0) {
+    proxyUrls = [...configuredUrls, ...extraProxyUrls];
+  } else if (typeof extraProxyUrls === 'string' && extraProxyUrls.trim()) {
+    proxyUrls = [...configuredUrls, extraProxyUrls.trim()];
+  }
+  const base = redactBridgeMessage(raw)
+    .replace(/(mega:\/\/[^\s#]+)#[^\s"'`<>]+/gi, '$1#[redacted]')
+    .replace(/(https?:\/\/mega\.(?:nz|co\.nz)\/[^\s#]+)#[^\s"'`<>]+/gi, '$1#[redacted]')
+    .replace(/#!(?:F!)?([A-Za-z0-9_-]+)![A-Za-z0-9_-]+/g, '#!$1![redacted]');
+  return scrubProxyCredentials(base, {
+    keepUsername: false,
+    authReplacement: '[redacted]',
+    proxyUrls
+  });
+}
+
 function logCloudDropBridge(level, message, err) {
   const safeMsg = redactBridgeMessage(message);
   const safeErr = err ? ` :: ${redactBridgeMessage(err instanceof Error ? (err.message || String(err)) : String(err))}` : '';
@@ -324,6 +400,217 @@ function getCloudDropBridgeSettings() {
   };
 }
 
+const MEGA_DOWNLOAD_MODES = new Set(['auto', 'proxy-swarm', 'hybrid', 'direct-only']);
+const MEGA_PROXY_FILE_MAX_BYTES = 5 * 1024 * 1024;
+const PUBLIC_IP_CACHE_TTL_MS = 5 * 60 * 1000;
+const MDD_PROXY_CACHE_TTL_MS = 5 * 1000;
+let _cachedPublicIp = { ip: null, fetchedAt: 0 };
+let _cachedMddProxyInfo = null;
+let _activeMegaProxyTestController = null;
+
+function normalizeMegaDownloadMode(value, smartProxyEnabled) {
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (MEGA_DOWNLOAD_MODES.has(normalized)) return normalized;
+  }
+  return smartProxyEnabled === false ? 'direct-only' : 'auto';
+}
+
+function resolveMegaProxySlots(src, existing) {
+  const incomingSlots = src?.proxyMaxParallelSlots;
+  if (incomingSlots !== null && incomingSlots !== undefined && !(typeof incomingSlots === 'string' && incomingSlots.trim() === '')) {
+    return clampMegaInt(incomingSlots, 32, 4, 64);
+  }
+  const existingSlots = existing?.proxyMaxParallelSlots;
+  if (existingSlots !== null && existingSlots !== undefined && !(typeof existingSlots === 'string' && existingSlots.trim() === '')) {
+    return clampMegaInt(existingSlots, 32, 4, 64);
+  }
+  const legacyIncoming = Number(src?.proxyConcurrency);
+  if (Number.isFinite(legacyIncoming) && legacyIncoming > 16) {
+    return clampMegaInt(legacyIncoming, 32, 4, 64);
+  }
+  const legacyExisting = Number(existing?.proxyConcurrency);
+  if (Number.isFinite(legacyExisting) && legacyExisting > 16) {
+    return clampMegaInt(legacyExisting, 32, 4, 64);
+  }
+  return 32;
+}
+
+function normalizeProxyAction(action) {
+  if (typeof action !== 'string') return '';
+  const value = action.trim().toLowerCase();
+  if (value === 'keep' || value === 'replace' || value === 'clear') return value;
+  return '';
+}
+
+function normalizeIncomingProxyText(value) {
+  if (typeof value !== 'string') return '';
+  return value.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
+}
+
+function normalizeIncomingProxyUrl(value) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.replace(/^\uFEFF/, '').trim();
+  if (!trimmed) return '';
+  return trimmed.startsWith('#') ? trimmed.slice(1).trim() : trimmed;
+}
+
+function extractProxyListUrlLine(trimmed) {
+  if (typeof trimmed !== 'string' || !trimmed) return '';
+  if (/^#\s*https?:\/\//i.test(trimmed)) {
+    const candidate = trimmed.replace(/^#\s*/, '').trim();
+    if (!candidate || /\s/.test(candidate)) return '';
+    try {
+      const parsed = new URL(candidate);
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname) {
+        return candidate;
+      }
+    } catch {}
+    return '';
+  }
+  if (/^https?:\/\//i.test(trimmed) && !/\s/.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const hasPath = Boolean(parsed.pathname && parsed.pathname !== '/');
+      const hasQuery = Boolean(parsed.search);
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname && (hasPath || hasQuery)) {
+        return trimmed;
+      }
+    } catch {}
+  }
+  return '';
+}
+
+function extractLegacyProxyListUrl(rawConfig) {
+  if (typeof rawConfig !== 'string' || !rawConfig.trim()) return '';
+  if (typeof parseProxyConfig === 'function') {
+    const parsed = parseProxyConfig(rawConfig);
+    if (Array.isArray(parsed?.listUrls) && parsed.listUrls.length > 0) {
+      return String(parsed.listUrls[0] || '').trim();
+    }
+  }
+  const lines = rawConfig.replace(/^\uFEFF/, '').split(/[\r\n]+/);
+  for (const line of lines) {
+    const found = extractProxyListUrlLine(line.trim());
+    if (found) return found;
+  }
+  return '';
+}
+
+function maskProxyListUrl(rawUrl) {
+  const cleaned = normalizeIncomingProxyUrl(rawUrl);
+  if (!cleaned) return { hasUrl: false, host: '', masked: '' };
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      const host = parsed.host || '';
+      if (host) {
+        return {
+          hasUrl: true,
+          host,
+          masked: `${parsed.protocol}//${host}/<redacted>`
+        };
+      }
+    }
+  } catch {}
+  return { hasUrl: true, host: '', masked: '<redacted>' };
+}
+
+function summarizeProxyText(rawText) {
+  const protocols = { http: 0, https: 0, socks5: 0 };
+  if (typeof rawText !== 'string' || !rawText.trim()) {
+    return { validCount: 0, listUrlCount: 0, listUrls: [], invalidCount: 0, hasAuth: false, protocols, normalizedText: '' };
+  }
+  const lines = rawText.replace(/^\uFEFF/, '').split(/[\r\n]+/);
+  const seenKeys = new Set();
+  const seenListUrls = new Set();
+  const validLines = [];
+  const listUrls = [];
+  const normalizedLines = [];
+  let invalidCount = 0;
+  let hasAuth = false;
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const listUrl = extractProxyListUrlLine(trimmed);
+    if (listUrl) {
+      if (!seenListUrls.has(listUrl)) {
+        seenListUrls.add(listUrl);
+        listUrls.push(listUrl);
+        normalizedLines.push(`#${listUrl}`);
+      }
+      continue;
+    }
+    if (trimmed.startsWith('#')) continue;
+    const parsed = parseProxyLine(trimmed);
+    if (!parsed) {
+      invalidCount += 1;
+      continue;
+    }
+    if (seenKeys.has(parsed.key)) continue;
+    seenKeys.add(parsed.key);
+    validLines.push(trimmed);
+    normalizedLines.push(trimmed);
+    if (parsed.protocol === 'https') protocols.https += 1;
+    else if (parsed.protocol === 'socks5') protocols.socks5 += 1;
+    else protocols.http += 1;
+    if (parsed.username || parsed.password) hasAuth = true;
+  }
+  return {
+    validCount: validLines.length,
+    listUrlCount: listUrls.length,
+    listUrls,
+    invalidCount,
+    hasAuth,
+    protocols,
+    normalizedText: normalizedLines.join('\n')
+  };
+}
+
+function getMddProxyListPath() {
+  let appDataDir = process.env.APPDATA || '';
+  if (!appDataDir) {
+    try { appDataDir = app.getPath('appData'); } catch { appDataDir = ''; }
+  }
+  if (!appDataDir) return '';
+  return path.join(appDataDir, 'Multi-Debrid-Downloader', 'runtime', 'proxy-list-online-backup.txt');
+}
+
+function inspectMddProxyListSync() {
+  const filePath = getMddProxyListPath();
+  if (!filePath) return { detected: false, count: 0 };
+  const now = Date.now();
+  if (_cachedMddProxyInfo && _cachedMddProxyInfo.filePath === filePath && (now - _cachedMddProxyInfo.checkedAt) < MDD_PROXY_CACHE_TTL_MS) {
+    return { detected: _cachedMddProxyInfo.detected, count: _cachedMddProxyInfo.count };
+  }
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    _cachedMddProxyInfo = { filePath, mtimeMs: 0, size: 0, checkedAt: now, detected: false, count: 0 };
+    return { detected: false, count: 0 };
+  }
+  if (!stat.isFile() || stat.size <= 0 || stat.size > MEGA_PROXY_FILE_MAX_BYTES) {
+    _cachedMddProxyInfo = { filePath, mtimeMs: stat.mtimeMs, size: stat.size, checkedAt: now, detected: false, count: 0 };
+    return { detected: false, count: 0 };
+  }
+  if (_cachedMddProxyInfo && _cachedMddProxyInfo.filePath === filePath && _cachedMddProxyInfo.mtimeMs === stat.mtimeMs && _cachedMddProxyInfo.size === stat.size) {
+    _cachedMddProxyInfo.checkedAt = now;
+    return { detected: _cachedMddProxyInfo.detected, count: _cachedMddProxyInfo.count };
+  }
+  try {
+    const rawText = fs.readFileSync(filePath, 'utf8');
+    const summary = summarizeProxyText(rawText);
+    const count = summary.validCount > 0 ? summary.validCount : summary.listUrlCount;
+    const detected = count > 0;
+    _cachedMddProxyInfo = { filePath, mtimeMs: stat.mtimeMs, size: stat.size, checkedAt: now, detected, count };
+    return { detected, count };
+  } catch {
+    _cachedMddProxyInfo = { filePath, mtimeMs: stat.mtimeMs, size: stat.size, checkedAt: now, detected: false, count: 0 };
+    return { detected: false, count: 0 };
+  }
+}
+
 function prepareIncomingMegaBridgeSettings(incomingMega, existingMega) {
   if (!incomingMega || typeof incomingMega !== 'object') return incomingMega;
   const existingBridge = normalizeCloudDropBridgeSettings((existingMega && existingMega.cloudDropBridge) || {});
@@ -348,6 +635,226 @@ function prepareIncomingMegaBridgeSettings(incomingMega, existingMega) {
       clearToken
     }
   };
+}
+
+function prepareIncomingMegaSettings(incomingMega, existingMega) {
+  const existing = existingMega && typeof existingMega === 'object' ? existingMega : {};
+  const basePrepared = prepareIncomingMegaBridgeSettings(incomingMega, existing);
+  if (!basePrepared || typeof basePrepared !== 'object') return basePrepared;
+
+  const src = { ...basePrepared };
+  const existingCustomProxies = typeof existing.customProxiesEnc === 'string' ? existing.customProxiesEnc : '';
+  const existingCustomProxyUrl = typeof existing.customProxyUrlEnc === 'string' ? existing.customProxyUrlEnc : '';
+  const existingLegacyConfig = typeof existing.smartProxyConfig === 'string' ? existing.smartProxyConfig : '';
+
+  const proxiesAction = normalizeProxyAction(src.customProxiesAction);
+  let customProxiesEnc = existingCustomProxies;
+  let clearCustomProxies = false;
+  let proxiesChangedExplicitly = false;
+  if (proxiesAction === 'clear') {
+    customProxiesEnc = '';
+    clearCustomProxies = true;
+    proxiesChangedExplicitly = true;
+  } else if (proxiesAction === 'replace') {
+    const rawReplacement = typeof src.customProxiesInput === 'string'
+      ? src.customProxiesInput
+      : (typeof src.customProxiesEnc === 'string' ? src.customProxiesEnc : '');
+    customProxiesEnc = normalizeIncomingProxyText(rawReplacement);
+    clearCustomProxies = customProxiesEnc.length === 0;
+    proxiesChangedExplicitly = true;
+  } else if (proxiesAction === 'keep') {
+    customProxiesEnc = existingCustomProxies;
+  } else if (src.clearCustomProxies === true) {
+    customProxiesEnc = '';
+    clearCustomProxies = true;
+    proxiesChangedExplicitly = true;
+  } else if (typeof src.customProxiesInput === 'string' && src.customProxiesInput.trim().length > 0) {
+    customProxiesEnc = normalizeIncomingProxyText(src.customProxiesInput);
+    proxiesChangedExplicitly = true;
+  } else if (typeof src.customProxiesEnc === 'string' && src.customProxiesEnc.trim().length > 0) {
+    customProxiesEnc = normalizeIncomingProxyText(src.customProxiesEnc);
+    proxiesChangedExplicitly = true;
+  }
+
+  const urlAction = normalizeProxyAction(src.customProxyUrlAction);
+  let customProxyUrlEnc = existingCustomProxyUrl;
+  let clearCustomProxyUrl = false;
+  let urlChangedExplicitly = false;
+  if (urlAction === 'clear') {
+    customProxyUrlEnc = '';
+    clearCustomProxyUrl = true;
+    urlChangedExplicitly = true;
+  } else if (urlAction === 'replace') {
+    const rawReplacement = typeof src.customProxyUrlInput === 'string'
+      ? src.customProxyUrlInput
+      : (typeof src.customProxyUrlEnc === 'string' ? src.customProxyUrlEnc : '');
+    customProxyUrlEnc = normalizeIncomingProxyUrl(rawReplacement);
+    clearCustomProxyUrl = customProxyUrlEnc.length === 0;
+    urlChangedExplicitly = true;
+  } else if (urlAction === 'keep') {
+    customProxyUrlEnc = existingCustomProxyUrl;
+  } else if (src.clearCustomProxyUrl === true) {
+    customProxyUrlEnc = '';
+    clearCustomProxyUrl = true;
+    urlChangedExplicitly = true;
+  } else if (typeof src.customProxyUrlInput === 'string' && src.customProxyUrlInput.trim().length > 0) {
+    customProxyUrlEnc = normalizeIncomingProxyUrl(src.customProxyUrlInput);
+    urlChangedExplicitly = true;
+  } else if (typeof src.customProxyUrlEnc === 'string' && src.customProxyUrlEnc.trim().length > 0) {
+    customProxyUrlEnc = normalizeIncomingProxyUrl(src.customProxyUrlEnc);
+    urlChangedExplicitly = true;
+  }
+
+  const downloadMode = normalizeMegaDownloadMode(
+    src.downloadMode !== undefined ? src.downloadMode : existing.downloadMode,
+    src.smartProxyEnabled !== undefined ? src.smartProxyEnabled : existing.smartProxyEnabled
+  );
+  const proxyMaxParallelSlots = resolveMegaProxySlots(src, existing);
+  const proxyUrlRefreshMinutes = clampMegaInt(
+    src.proxyUrlRefreshMinutes !== undefined ? src.proxyUrlRefreshMinutes : existing.proxyUrlRefreshMinutes,
+    15,
+    5,
+    1440
+  );
+  const usePublicProxyFallback = src.usePublicProxyFallback !== undefined
+    ? src.usePublicProxyFallback !== false
+    : existing.usePublicProxyFallback !== false;
+  const proxyAutoImportMdd = src.proxyAutoImportMdd !== undefined
+    ? src.proxyAutoImportMdd === true
+    : existing.proxyAutoImportMdd === true;
+  const maxActiveMegaDownloads = clampMegaInt(
+    src.maxActiveMegaDownloads !== undefined ? src.maxActiveMegaDownloads : existing.maxActiveMegaDownloads,
+    2,
+    1,
+    4
+  );
+
+  const smartProxyConfig = (proxiesChangedExplicitly || urlChangedExplicitly || customProxiesEnc || customProxyUrlEnc)
+    ? ''
+    : existingLegacyConfig;
+
+  delete src.customProxiesAction;
+  delete src.customProxiesInput;
+  delete src.customProxyUrlAction;
+  delete src.customProxyUrlInput;
+  delete src.customProxyCount;
+  delete src.customProxiesCount;
+  delete src.hasCustomProxies;
+  delete src.customProxiesListUrlCount;
+  delete src.customProxiesHasAuth;
+  delete src.customProxiesProtocols;
+  delete src.hasCustomProxyUrl;
+  delete src.customProxyUrlMasked;
+  delete src.customProxyUrlHost;
+  delete src.mddProxyListDetected;
+  delete src.hasMddProxyList;
+  delete src.mddProxyListCount;
+  delete src.realDebridEnabled;
+  delete src.hasRealDebridApiKey;
+
+  return {
+    ...src,
+    downloadMode,
+    smartProxyEnabled: downloadMode !== 'direct-only',
+    proxyMaxParallelSlots,
+    proxyConcurrency: proxyMaxParallelSlots,
+    proxyUrlRefreshMinutes,
+    usePublicProxyFallback,
+    proxyAutoImportMdd,
+    maxActiveMegaDownloads,
+    customProxiesEnc,
+    clearCustomProxies,
+    customProxyUrlEnc,
+    clearCustomProxyUrl,
+    smartProxyConfig
+  };
+}
+
+function hasMegaProxyConfigChanged(prevMega, nextMega) {
+  const prev = prevMega && typeof prevMega === 'object' ? prevMega : {};
+  const next = nextMega && typeof nextMega === 'object' ? nextMega : {};
+  const prevMode = normalizeMegaDownloadMode(prev.downloadMode, prev.smartProxyEnabled);
+  const nextMode = normalizeMegaDownloadMode(next.downloadMode, next.smartProxyEnabled);
+  return prevMode !== nextMode
+    || (prev.customProxiesEnc || '') !== (next.customProxiesEnc || '')
+    || (prev.customProxyUrlEnc || '') !== (next.customProxyUrlEnc || '')
+    || (prev.smartProxyConfig || '') !== (next.smartProxyConfig || '')
+    || clampMegaInt(prev.proxyUrlRefreshMinutes, 15, 5, 1440) !== clampMegaInt(next.proxyUrlRefreshMinutes, 15, 5, 1440)
+    || (prev.usePublicProxyFallback !== false) !== (next.usePublicProxyFallback !== false)
+    || resolveMegaProxySlots(prev, null) !== resolveMegaProxySlots(next, null);
+}
+
+function notifyUploadManagerMegaSettingsChanged(prevMega, nextGlobal) {
+  if (!uploadManager) return;
+  try {
+    uploadManager.updateSettings(null, nextGlobal);
+  } catch (error) {
+    debugLog(`mega settings runtime update failed: ${error.message}`);
+  }
+  if (!hasMegaProxyConfigChanged(prevMega, nextGlobal?.mega)) return;
+  try {
+    if (typeof uploadManager.invalidateMegaProxyManager === 'function') {
+      uploadManager.invalidateMegaProxyManager();
+    } else if (typeof uploadManager.resetMegaProxyManager === 'function') {
+      uploadManager.resetMegaProxyManager();
+    } else if (uploadManager._megaProxyManager && uploadManager._ownsMegaProxyManager) {
+      const stale = uploadManager._megaProxyManager;
+      uploadManager._megaProxyManager = null;
+      uploadManager._ownsMegaProxyManager = false;
+      uploadManager._megaProxyConfigKey = '';
+      if (typeof uploadManager._closeProxyManagerSafe === 'function') {
+        void uploadManager._closeProxyManagerSafe(stale);
+      } else if (typeof stale.destroy === 'function') {
+        void Promise.resolve(stale.destroy()).catch(() => {});
+      } else if (typeof stale.close === 'function') {
+        void Promise.resolve(stale.close()).catch(() => {});
+      }
+    }
+  } catch (error) {
+    debugLog(`mega proxy manager invalidation failed: ${error.message}`);
+  }
+}
+
+async function resolveServerPublicIp(parentSignal) {
+  const now = Date.now();
+  if (_cachedPublicIp.ip && (now - _cachedPublicIp.fetchedAt) < PUBLIC_IP_CACHE_TTL_MS) {
+    return _cachedPublicIp.ip;
+  }
+  const endpoints = [
+    { url: 'https://api.ipify.org?format=json', json: true },
+    { url: 'https://icanhazip.com', json: false }
+  ];
+  for (const endpoint of endpoints) {
+    if (parentSignal?.aborted) return _cachedPublicIp.ip || null;
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 3000);
+    const onParentAbort = () => ctl.abort();
+    parentSignal?.addEventListener('abort', onParentAbort, { once: true });
+    try {
+      const res = await fetch(endpoint.url, {
+        method: 'GET',
+        headers: { accept: endpoint.json ? 'application/json' : 'text/plain' },
+        signal: ctl.signal
+      });
+      if (!res.ok) continue;
+      let candidate = '';
+      if (endpoint.json) {
+        const body = await res.json();
+        candidate = typeof body?.ip === 'string' ? body.ip.trim() : '';
+      } else {
+        candidate = (await res.text()).trim();
+      }
+      if (candidate && net.isIP(candidate) > 0) {
+        _cachedPublicIp = { ip: candidate, fetchedAt: Date.now() };
+        return candidate;
+      }
+    } catch {
+    } finally {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener('abort', onParentAbort);
+    }
+  }
+  return _cachedPublicIp.ip || null;
 }
 
 async function waitForCloudDropBridgeRendererReady(timeoutMs = 15000) {
@@ -832,12 +1339,13 @@ const cloudDropBridge = new CloudDropBridgeClient({
   }
 });
 cloudDropBridge.on('status', status => {
-  const stateKey = `${status?.state || ''}|${status?.connected === true}|${status?.lastError || ''}`;
+  const connected = status?.state === 'connected';
+  const stateKey = `${status?.state || ''}|${connected}|${status?.lastError || ''}`;
   if (stateKey !== lastCloudDropBridgeLogKey) {
     lastCloudDropBridgeLogKey = stateKey;
     logCloudDropBridge(
       status?.lastError ? 'warn' : 'info',
-      `status state=${status?.state || 'unknown'} connected=${status?.connected === true}${status?.lastError ? ` error="${status.lastError}"` : ''}`
+      `status state=${status?.state || 'unknown'} connected=${connected}${status?.lastError ? ` error="${status.lastError}"` : ''}`
     );
   }
   safeSend('clouddrop-bridge:status', status);
@@ -1320,13 +1828,16 @@ function _maybeLogEventLoopDelay(activeJobs) {
     const p99 = (_eventLoopDelay.percentile(99) / ns).toFixed(1);
     const stddev = (_eventLoopDelay.stddev / ns).toFixed(1);
     let resStr = '';
-    try {
-      const info = process.getActiveResourcesInfo();
-      const hist = {};
-      for (const t of info) hist[t] = (hist[t] || 0) + 1;
-      const top = Object.entries(hist).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([k, v]) => `${k}:${v}`).join(',');
-      resStr = ` resources=${info.length} {${top}}`;
-    } catch {}
+    if (_logVerbose || now - _eldLastResourcesLog >= 30000) {
+      _eldLastResourcesLog = now;
+      try {
+        const info = process.getActiveResourcesInfo();
+        const hist = {};
+        for (const t of info) hist[t] = (hist[t] || 0) + 1;
+        const top = Object.entries(hist).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([k, v]) => `${k}:${v}`).join(',');
+        resStr = ` resources=${info.length} {${top}}`;
+      } catch {}
+    }
     let cpuStr = '';
     try {
       const d = process.cpuUsage(_lastCpu);
@@ -1485,10 +1996,19 @@ function safeSend(channel, data) {
   }
 }
 
+function _formatCrashLogLine(prefix, err, extra) {
+  const ts = new Date().toISOString();
+  let extraStr = '';
+  if (extra) {
+    try { extraStr = ' :: ' + JSON.stringify(extra); } catch { extraStr = ' :: ' + String(extra); }
+  }
+  const detail = redactUploadManagerLogMessage(`${err && err.stack ? err.stack : (err && err.message) || String(err)}${extraStr}`);
+  return `[${ts}] ${prefix} ${detail}\n`;
+}
+
 function _writeCrashLog(prefix, err, extra) {
   try {
-    const ts = new Date().toISOString();
-    const line = `[${ts}] ${prefix} ${err && err.stack ? err.stack : (err && err.message) || String(err)}${extra ? ' :: ' + JSON.stringify(extra) : ''}\n`;
+    const line = _formatCrashLogLine(prefix, err, extra);
     try {
       const target = getDebugLogPath();
       fs.appendFileSync(target, line, 'utf-8');
@@ -1500,14 +2020,45 @@ function _writeCrashLog(prefix, err, extra) {
   } catch {}
 }
 
+const _crashLogAsyncBuffer = [];
+let _crashLogAsyncFlushTimer = null;
+let _crashLogAsyncWriting = false;
+
+function _flushCrashLogAsync() {
+  if (_crashLogAsyncWriting || _crashLogAsyncBuffer.length === 0) return;
+  const chunk = _crashLogAsyncBuffer.splice(0).join('');
+  _crashLogAsyncWriting = true;
+  const crashPath = path.join(path.dirname(getDebugLogPath()), 'crash.log');
+  fs.promises.appendFile(crashPath, chunk, 'utf-8').catch(() => {}).finally(() => {
+    _crashLogAsyncWriting = false;
+    if (_crashLogAsyncBuffer.length && !_crashLogAsyncFlushTimer) {
+      setImmediate(_flushCrashLogAsync);
+    }
+  });
+}
+
+function _writeCrashLogAsync(prefix, err, extra) {
+  try {
+    const line = _formatCrashLogLine(prefix, err, extra);
+    _crashLogAsyncBuffer.push(line);
+    if (!_crashLogAsyncFlushTimer) {
+      _crashLogAsyncFlushTimer = setTimeout(() => {
+        _crashLogAsyncFlushTimer = null;
+        _flushCrashLogAsync();
+      }, 250);
+      _crashLogAsyncFlushTimer.unref?.();
+    }
+  } catch {}
+}
+
 process.on('unhandledRejection', (reason) => {
-  debugLog(`UNHANDLED REJECTION: ${reason && reason.stack ? reason.stack : reason}`);
-  _writeCrashLog('UNHANDLED REJECTION', reason);
+  debugLog(`UNHANDLED REJECTION: ${redactUploadManagerLogMessage(reason && reason.stack ? reason.stack : reason)}`);
+  _writeCrashLogAsync('UNHANDLED REJECTION', reason);
 });
 
 process.on('uncaughtException', (err, origin) => {
   _writeCrashLog('UNCAUGHT EXCEPTION (' + origin + ')', err);
-  debugLog(`UNCAUGHT EXCEPTION (${origin}): ${err && err.stack ? err.stack : err}`);
+  debugLog(`UNCAUGHT EXCEPTION (${origin}): ${redactUploadManagerLogMessage(err && err.stack ? err.stack : err)}`);
 });
 
 process.on('exit', (code) => {
@@ -1515,7 +2066,7 @@ process.on('exit', (code) => {
 });
 
 process.on('warning', (warning) => {
-  debugLog(`PROCESS WARNING: ${warning.name} ${warning.message}`);
+  debugLog(`PROCESS WARNING: ${redactUploadManagerLogMessage(`${warning.name} ${warning.message}`)}`);
 });
 
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) {
@@ -2072,29 +2623,67 @@ function buildUploadTasksFromJobs(config, jobs, pick) {
   return tasks;
 }
 
+function clampMegaInt(val, fallback, min, max) {
+  if (val === null || val === undefined || (typeof val === 'string' && val.trim() === '')) return fallback;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
 function sanitizeMegaSettingsForRenderer(mega) {
   const src = mega && typeof mega === 'object' ? mega : {};
-  const clampInt = (val, fallback, min, max) => {
-    if (val === null || val === undefined || (typeof val === 'string' && val.trim() === '')) return fallback;
-    const n = Number(val);
-    if (!Number.isFinite(n)) return fallback;
-    return Math.max(min, Math.min(max, Math.round(n)));
-  };
   const bridge = normalizeCloudDropBridgeSettings(src.cloudDropBridge || {});
   const hasBridgeToken = typeof bridge.token === 'string' && bridge.token.trim().length > 0;
+  const hasRdKey = typeof src.realDebridApiKey === 'string' && src.realDebridApiKey.trim().length > 0;
+  const downloadMode = normalizeMegaDownloadMode(src.downloadMode, src.smartProxyEnabled);
+  const proxyMaxParallelSlots = resolveMegaProxySlots(src, null);
+  const proxyUrlRefreshMinutes = clampMegaInt(src.proxyUrlRefreshMinutes, 15, 5, 1440);
+  const usePublicProxyFallback = src.usePublicProxyFallback !== false;
+  const proxyAutoImportMdd = src.proxyAutoImportMdd === true;
+  const rawProxiesSource = typeof src.customProxiesEnc === 'string' && src.customProxiesEnc.trim().length > 0
+    ? src.customProxiesEnc
+    : (typeof src.smartProxyConfig === 'string' ? src.smartProxyConfig : '');
+  const proxySummary = summarizeProxyText(rawProxiesSource);
+  const rawProxyUrl = typeof src.customProxyUrlEnc === 'string' && src.customProxyUrlEnc.trim().length > 0
+    ? src.customProxyUrlEnc
+    : (proxySummary.listUrls[0] || extractLegacyProxyListUrl(src.customProxiesEnc) || extractLegacyProxyListUrl(src.smartProxyConfig));
+  const maskedUrl = maskProxyListUrl(rawProxyUrl);
+  const savedProxyCount = proxySummary.validCount > 0 ? proxySummary.validCount : proxySummary.listUrlCount;
+  const mddInfo = inspectMddProxyListSync();
   return {
-    maxConcurrentFiles: clampInt(src.maxConcurrentFiles, 6, 1, 25),
-    maxDiskGb: clampInt(src.maxDiskGb, 40, 5, 250),
-    directConcurrency: clampInt(src.directConcurrency, 8, 1, 16),
-    proxyConcurrency: clampInt(src.proxyConcurrency, 16, 4, 32),
-    directChunkSizeMb: clampInt(src.directChunkSizeMb, 16, 2, 32),
-    preferVoeNative: src.preferVoeNative !== false,
+    maxConcurrentFiles: clampMegaInt(src.maxConcurrentFiles, 12, 1, 25),
+    maxActiveMegaDownloads: clampMegaInt(src.maxActiveMegaDownloads, 2, 1, 4),
+    maxDiskGb: clampMegaInt(src.maxDiskGb, 80, 5, 250),
+    directConcurrency: clampMegaInt(src.directConcurrency, 8, 1, 16),
+    proxyConcurrency: proxyMaxParallelSlots,
+    proxyMaxParallelSlots,
+    downloadMode,
+    proxyUrlRefreshMinutes,
+    usePublicProxyFallback,
+    proxyAutoImportMdd,
+    directChunkSizeMb: clampMegaInt(src.directChunkSizeMb, 16, 2, 32),
+    preferVoeNative: src.preferVoeNative === true,
     byseViaVoeChain: src.byseViaVoeChain === true,
     realDebridApiKey: '',
-    hasRealDebridApiKey: typeof src.realDebridApiKey === 'string' && src.realDebridApiKey.trim().length > 0,
-    smartProxyEnabled: src.smartProxyEnabled !== false,
-    smartProxyConfig: typeof src.smartProxyConfig === 'string' ? src.smartProxyConfig : '',
-    recheck509Minutes: clampInt(src.recheck509Minutes, 60, 1, 1440),
+    hasRealDebridApiKey: hasRdKey,
+    realDebridEnabled: hasRdKey,
+    smartProxyEnabled: downloadMode !== 'direct-only',
+    smartProxyConfig: '',
+    customProxiesEnc: '',
+    customProxyUrlEnc: '',
+    customProxyCount: savedProxyCount,
+    customProxiesCount: savedProxyCount,
+    hasCustomProxies: savedProxyCount > 0,
+    customProxiesListUrlCount: proxySummary.listUrlCount,
+    customProxiesHasAuth: proxySummary.hasAuth,
+    customProxiesProtocols: proxySummary.protocols,
+    hasCustomProxyUrl: maskedUrl.hasUrl,
+    customProxyUrlMasked: maskedUrl.masked,
+    customProxyUrlHost: maskedUrl.host,
+    mddProxyListDetected: mddInfo.detected,
+    hasMddProxyList: mddInfo.detected,
+    mddProxyListCount: mddInfo.count,
+    recheck509Minutes: clampMegaInt(src.recheck509Minutes, 60, 1, 1440),
     tempDir: typeof src.tempDir === 'string' ? src.tempDir : '',
     cloudDropBridge: {
       enabled: bridge.enabled === true,
@@ -2752,6 +3341,7 @@ function createTray() {
       } catch {}
     }
     tray = new Tray(icon || nativeImage.createEmpty());
+    _lastTrayTooltip = null;
     refreshTrayLanguage();
 
     tray.on('click', () => {
@@ -2759,12 +3349,69 @@ function createTray() {
     });
   } catch (err) {
     tray = null;
+    _lastTrayTooltip = null;
     debugLog(`createTray failed (non-fatal): ${err && err.message ? err.message : err}`);
   }
 }
 
 function updateTrayTooltip(text) {
-  if (tray && !tray.isDestroyed()) tray.setToolTip(text);
+  if (!tray || tray.isDestroyed()) return;
+  const next = String(text ?? '');
+  if (next === _lastTrayTooltip) return;
+  _lastTrayTooltip = next;
+  tray.setToolTip(next);
+}
+
+function startRuntimePerformanceMonitor() {
+  if (runtimePerformance.timer) return;
+  runtimePerformance.version = app.getVersion();
+  const IDLE_INTERVAL_MS = 1000;
+  const ACTIVE_BATCH_INTERVAL_MS = 2500;
+  let previous = runtimePerformance.monotonic();
+  let previousCpu = runtimePerformance.cpu();
+  let scheduledIntervalMs = IDLE_INTERVAL_MS;
+  const scheduleNext = () => {
+    if (quitTeardownStarted) return;
+    scheduledIntervalMs = uploadManager?.running ? ACTIVE_BATCH_INTERVAL_MS : IDLE_INTERVAL_MS;
+    const handle = setTimeout(tick, scheduledIntervalMs);
+    handle.unref?.();
+    runtimePerformance.timer = handle;
+  };
+  const tick = () => {
+    runtimePerformance.timer = null;
+    const current = runtimePerformance.monotonic();
+    const elapsed = current - previous;
+    const currentCpu = runtimePerformance.cpu();
+    const delayMs = Math.max(0, elapsed - scheduledIntervalMs);
+    const sample = {
+      at: runtimePerformance.now(),
+      elapsedMs: elapsed,
+      delayMs,
+      cpuPercent: elapsed > 0 ? (currentCpu.user + currentCpu.system - previousCpu.user - previousCpu.system) / (elapsed * 10) : 0,
+      memory: runtimePerformance.memory(),
+      transfers: uploadManager?.getDiagnostics() || null
+    };
+    runtimePerformance.samples.push(sample);
+    if (runtimePerformance.samples.length > runtimePerformance.limit) runtimePerformance.samples.shift();
+    if (delayMs > 30000) runtimePerformance.event('measurement-gap', { durationMs: delayMs });
+    else if (delayMs >= 1000) runtimePerformance.event('main-delay', { durationMs: delayMs });
+    for (const [id, started] of runtimePerformance.pendingRenderer) {
+      if (current - started >= 5000) {
+        runtimePerformance.pendingRenderer.delete(id);
+        runtimePerformance.event('renderer-unanswered', { durationMs: current - started });
+      }
+    }
+    if (!runtimePerformance.pendingRenderer.size) {
+      const id = ++runtimePerformance.sequence;
+      if (closeHandshakeReady && safeSend('performance:ping', id)) {
+        runtimePerformance.pendingRenderer.set(id, current);
+      }
+    }
+    previous = current;
+    previousCpu = currentCpu;
+    scheduleNext();
+  };
+  scheduleNext();
 }
 
 function announceAvailableUpdate(result) {
@@ -2792,7 +3439,7 @@ app.whenReady().then(async () => {
   await configStore.init().catch(error => logError(`config load failed: ${error?.code || error?.message || error}`));
   statisticsReady = configStore.loadHistory().then(history => uploadStatistics.init(history));
   await statisticsReady.catch(error => debugLog(`statistics init failed: ${error.message}`));
-  statisticsTimer = setInterval(() => { void uploadStatistics.flush().catch(error => debugLog(`statistics save failed: ${error.message}`)); }, 5000);
+  statisticsTimer = setInterval(() => { void uploadStatistics.flush().catch(error => debugLog(`statistics save failed: ${error.message}`)); }, 30000);
   statisticsTimer.unref();
   startupDiagnostics.write('application-ready', { hardwareAcceleration: app.isHardwareAccelerationEnabled(), gpuFeatures: app.getGPUFeatureStatus() });
   void app.getGPUInfo('basic').then(info => {
@@ -2846,8 +3493,7 @@ app.whenReady().then(async () => {
   }
   createWindow();
   createTray();
-  runtimePerformance.start({ version: app.getVersion(), getTransfers: () => uploadManager?.getDiagnostics() || null,
-    pingRenderer: id => closeHandshakeReady && safeSend('performance:ping', id) });
+  startRuntimePerformanceMonitor();
   systemMetrics.start();
   startupDiagnostics.write('window-load-dispatched');
   void cloudLogSync.start();
@@ -2903,8 +3549,12 @@ app.on('will-quit', () => {
   quitTeardownStarted = true;
   stopCloudDropBridge();
   rejectPendingCloudDropBridgeEnqueues('Anwendung wird beendet');
+  try { _activeMegaProxyTestController?.abort(); } catch {}
+  _activeMegaProxyTestController = null;
   systemMetrics.stop();
+  runtimePerformance.stop();
   clearInterval(statisticsTimer);
+  void uploadStatistics.flush().catch(() => {});
   void mcpService?.stop();
   folderMonitorRendererReadyGeneration = null;
   if (updateCheckInterval) clearInterval(updateCheckInterval);
@@ -2923,7 +3573,14 @@ app.on('will-quit', () => {
   if (uploadManager) try { uploadManager.cancel(); } catch {}
   try { stopFolderMonitor(); } catch {}
   try { destroyDropTargetWindow(); } catch {}
-  try { if (tray && !tray.isDestroyed()) { tray.destroy(); tray = null; } } catch {}
+  try { if (tray && !tray.isDestroyed()) { tray.destroy(); tray = null; _lastTrayTooltip = null; } } catch {}
+  try {
+    if (_crashLogAsyncBuffer.length) {
+      const crashPath = path.join(path.dirname(getDebugLogPath()), 'crash.log');
+      fs.appendFileSync(crashPath, _crashLogAsyncBuffer.join(''), 'utf-8');
+      _crashLogAsyncBuffer.length = 0;
+    }
+  } catch {}
   // Flush pending log buffers synchronously so no lines are lost.
   try {
     if (_debugLogBuffer.length) {
@@ -3040,15 +3697,20 @@ ipcMain.on('clouddrop-bridge:enqueue-reply', (event, payload) => {
 
 ipcMain.handle('save-config', async (_event, config) => {
   assertConfigWriteAllowed();
+  const prevMega = configStore.load().globalSettings?.mega
+    ? { ...configStore.load().globalSettings.mega }
+    : null;
   if (config?.globalSettings) {
     const existingGlobal = configStore.load().globalSettings || {};
     config.globalSettings.cloudLogSync = existingGlobal.cloudLogSync;
     config.globalSettings.mega = configStore._normalizeMegaSettings(
-      prepareIncomingMegaBridgeSettings(config.globalSettings.mega, existingGlobal.mega),
+      prepareIncomingMegaSettings(config.globalSettings.mega, existingGlobal.mega),
       existingGlobal.mega
     );
   }
   await configStore.save(config);
+  const nextGlobal = configStore.load().globalSettings;
+  notifyUploadManagerMegaSettingsChanged(prevMega, nextGlobal);
   reconfigureCloudDropBridge();
   if (config && config.globalSettings) _invalidateLogSettings(config.globalSettings);
   try {
@@ -3254,7 +3916,7 @@ function shellText(german, english) {
 
 function refreshTrayLanguage() {
   if (!tray || tray.isDestroyed()) return;
-  tray.setToolTip('Multi Hoster Uploader');
+  updateTrayTooltip('Multi Hoster Uploader');
   tray.setContextMenu(Menu.buildFromTemplate([
     { label: shellText('Öffnen', 'Open'), click: () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); } } },
     { label: shellText('Diagnose speichern', 'Save diagnostics'), click: () => { void createSupportBundle(); } },
@@ -3480,9 +4142,20 @@ ipcMain.handle('start-upload', async (_event, payload) => {
   if (!settingsImportGate.canStartUpload()) return { error: 'Einstellungen werden gerade importiert' };
   if (uploadManager) {
     const existingManager = uploadManager;
-    if (existingManager.running || !(await waitForUploadManagerRelease(existingManager)) || uploadManager) {
+    const inTeardown = existingManager._acceptingAdditionalJobs === false || !existingManager.running;
+    if (!inTeardown) {
+      debugLog(`start-upload: rejected (existing upload active, running=${Boolean(existingManager.running)}, acceptingAdditionalJobs=${String(existingManager._acceptingAdditionalJobs)})`);
       return { error: 'Ein Upload wird bereits ausgeführt oder abgeschlossen' };
     }
+    debugLog(`start-upload: waiting for batch teardown release (running=${Boolean(existingManager.running)}, acceptingAdditionalJobs=${String(existingManager._acceptingAdditionalJobs)})`);
+    const released = await waitForUploadManagerRelease(existingManager, 10000);
+    if (!released || uploadManager) {
+      debugLog(`start-upload: rejected after teardown wait (released=${released}, activeManager=${Boolean(uploadManager)})`);
+      return { error: 'Ein Upload wird bereits ausgeführt oder abgeschlossen' };
+    }
+    if (closeFlushRequested) return { error: 'Die Anwendung wird gerade beendet' };
+    if (isAutomationPaused()) return { error: 'Automatik ist pausiert' };
+    if (!settingsImportGate.canStartUpload()) return { error: 'Einstellungen werden gerade importiert' };
   }
   const config = configStore.load();
   const files = payload && Array.isArray(payload.files) ? payload.files : [];
@@ -3642,7 +4315,7 @@ ipcMain.handle('start-upload', async (_event, payload) => {
   const _progressByJob = new Map();
   const _progressTerminalQueue = [];
   let _progressFlushTimer = null;
-  const PROGRESS_BATCH_INTERVAL_MS = 100;
+  const PROGRESS_BATCH_INTERVAL_MS = 200;
   function _scheduleProgressFlush() {
     if (_progressFlushTimer) return;
     _progressFlushTimer = setTimeout(() => {
@@ -3815,6 +4488,13 @@ ipcMain.handle('start-upload', async (_event, payload) => {
         safeSend('account-rotation-log', entry);
       }
     } catch (e) { debugLog(`rot-log listener error: ${e && e.message}`); }
+  });
+
+  uploadManager.on('debug-log', (entry) => {
+    try {
+      const safeLine = redactUploadManagerLogMessage(entry);
+      if (safeLine) debugLog(safeLine);
+    } catch (e) { debugLog(`debug-log listener error: ${e && e.message}`); }
   });
 
   // Capture the manager identity at listener-registration time so the post-
@@ -4786,13 +5466,305 @@ ipcMain.handle('get-mega-settings', () => {
 ipcMain.handle('save-mega-settings', async (_event, megaSettings) => {
   assertConfigWriteAllowed();
   const existingMega = configStore.load().globalSettings?.mega;
-  await configStore.saveMegaSettings(prepareIncomingMegaBridgeSettings(megaSettings, existingMega));
+  const prevMega = existingMega ? { ...existingMega } : null;
+  const preparedMega = prepareIncomingMegaSettings(megaSettings, existingMega);
+  await configStore.saveMegaSettings(preparedMega);
   const nextGlobal = configStore.load().globalSettings;
-  if (uploadManager) {
-    try { uploadManager.updateSettings(null, nextGlobal); } catch (error) { debugLog(`mega settings runtime update failed: ${error.message}`); }
-  }
+  notifyUploadManagerMegaSettingsChanged(prevMega, nextGlobal);
   reconfigureCloudDropBridge();
   return sanitizeMegaSettingsForRenderer(nextGlobal?.mega);
+});
+
+ipcMain.handle('import-mega-proxy-file', async (event) => {
+  if (!isTrustedOnlineBackupIpcEvent(event)) {
+    return { ok: false, canceled: false, importedCount: 0, invalidCount: 0, protocols: { http: 0, https: 0, socks5: 0 }, fileName: '', error: shellText('Zugriff verweigert', 'Access denied') };
+  }
+  assertConfigWriteAllowed();
+  const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+    title: shellText('Proxy-Liste importieren', 'Import proxy list'),
+    filters: [
+      { name: shellText('Proxy-Listen', 'Proxy lists'), extensions: ['txt', 'list'] },
+      { name: shellText('Alle Dateien', 'All files'), extensions: ['*'] }
+    ],
+    properties: ['openFile']
+  });
+  if (canceled || !filePaths || !filePaths.length) {
+    return { ok: false, canceled: true, importedCount: 0, invalidCount: 0, protocols: { http: 0, https: 0, socks5: 0 }, fileName: '' };
+  }
+  const filePath = filePaths[0];
+  const fileName = path.basename(filePath);
+  let stat;
+  try {
+    stat = await fs.promises.stat(filePath);
+  } catch {
+    return { ok: false, canceled: false, importedCount: 0, invalidCount: 0, protocols: { http: 0, https: 0, socks5: 0 }, fileName, error: shellText('Datei konnte nicht gelesen werden.', 'File could not be read.') };
+  }
+  if (!stat.isFile()) {
+    return { ok: false, canceled: false, importedCount: 0, invalidCount: 0, protocols: { http: 0, https: 0, socks5: 0 }, fileName, error: shellText('Ausgewählter Pfad ist keine Datei.', 'Selected path is not a file.') };
+  }
+  if (stat.size > MEGA_PROXY_FILE_MAX_BYTES) {
+    return { ok: false, canceled: false, importedCount: 0, invalidCount: 0, protocols: { http: 0, https: 0, socks5: 0 }, fileName, error: shellText('Proxy-Datei ist größer als 5 MB.', 'Proxy file exceeds the 5 MB limit.') };
+  }
+  let rawText;
+  try {
+    rawText = await fs.promises.readFile(filePath, 'utf8');
+  } catch {
+    return { ok: false, canceled: false, importedCount: 0, invalidCount: 0, protocols: { http: 0, https: 0, socks5: 0 }, fileName, error: shellText('Datei konnte nicht gelesen werden.', 'File could not be read.') };
+  }
+  const summary = summarizeProxyText(rawText);
+  const importedCount = summary.validCount > 0 ? summary.validCount : summary.listUrlCount;
+  if (importedCount === 0) {
+    return {
+      ok: false,
+      canceled: false,
+      importedCount: 0,
+      invalidCount: summary.invalidCount,
+      protocols: summary.protocols,
+      fileName,
+      error: shellText('Keine gültigen Proxy-Einträge in der Datei gefunden.', 'No valid proxy entries found in the file.')
+    };
+  }
+  const existingMega = configStore.load().globalSettings?.mega;
+  const prevMega = existingMega ? { ...existingMega } : null;
+  const preparedMega = prepareIncomingMegaSettings({
+    customProxiesAction: 'replace',
+    customProxiesInput: summary.normalizedText
+  }, existingMega);
+  await configStore.saveMegaSettings(preparedMega);
+  const nextGlobal = configStore.load().globalSettings;
+  notifyUploadManagerMegaSettingsChanged(prevMega, nextGlobal);
+  return {
+    ok: true,
+    canceled: false,
+    importedCount,
+    invalidCount: summary.invalidCount,
+    protocols: summary.protocols,
+    fileName,
+    settings: sanitizeMegaSettingsForRenderer(nextGlobal?.mega)
+  };
+});
+
+ipcMain.handle('import-mdd-proxy-list', async (event, opts = {}) => {
+  if (!isTrustedOnlineBackupIpcEvent(event)) {
+    return { ok: false, importedCount: 0, invalidCount: 0, protocols: { http: 0, https: 0, socks5: 0 }, error: shellText('Zugriff verweigert', 'Access denied') };
+  }
+  assertConfigWriteAllowed();
+  const filePath = getMddProxyListPath();
+  if (!filePath) {
+    return { ok: false, importedCount: 0, invalidCount: 0, protocols: { http: 0, https: 0, socks5: 0 }, error: shellText('MDD-Proxy-Liste nicht gefunden.', 'MDD proxy list not found.') };
+  }
+  let stat;
+  try {
+    stat = await fs.promises.stat(filePath);
+  } catch {
+    _cachedMddProxyInfo = { filePath, mtimeMs: 0, size: 0, checkedAt: Date.now(), detected: false, count: 0 };
+    return { ok: false, importedCount: 0, invalidCount: 0, protocols: { http: 0, https: 0, socks5: 0 }, error: shellText('MDD-Proxy-Liste nicht gefunden.', 'MDD proxy list not found.') };
+  }
+  if (!stat.isFile() || stat.size > MEGA_PROXY_FILE_MAX_BYTES) {
+    return { ok: false, importedCount: 0, invalidCount: 0, protocols: { http: 0, https: 0, socks5: 0 }, error: shellText('MDD-Proxy-Liste ist ungültig oder zu groß.', 'MDD proxy list is invalid or too large.') };
+  }
+  let rawText;
+  try {
+    rawText = await fs.promises.readFile(filePath, 'utf8');
+  } catch {
+    return { ok: false, importedCount: 0, invalidCount: 0, protocols: { http: 0, https: 0, socks5: 0 }, error: shellText('MDD-Proxy-Liste konnte nicht gelesen werden.', 'MDD proxy list could not be read.') };
+  }
+  const summary = summarizeProxyText(rawText);
+  const importedCount = summary.validCount > 0 ? summary.validCount : summary.listUrlCount;
+  _cachedMddProxyInfo = {
+    filePath,
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    checkedAt: Date.now(),
+    detected: importedCount > 0,
+    count: importedCount
+  };
+  if (importedCount === 0) {
+    return {
+      ok: false,
+      importedCount: 0,
+      invalidCount: summary.invalidCount,
+      protocols: summary.protocols,
+      error: shellText('Keine gültigen Proxys in der MDD-Liste gefunden.', 'No valid proxies found in the MDD list.')
+    };
+  }
+  const existingMega = configStore.load().globalSettings?.mega;
+  const prevMega = existingMega ? { ...existingMega } : null;
+  const reqOpts = opts && typeof opts === 'object' ? opts : {};
+  const incoming = {
+    customProxiesAction: 'replace',
+    customProxiesInput: summary.normalizedText
+  };
+  if (typeof reqOpts.downloadMode === 'string' && MEGA_DOWNLOAD_MODES.has(reqOpts.downloadMode.trim().toLowerCase())) {
+    incoming.downloadMode = reqOpts.downloadMode.trim().toLowerCase();
+  }
+  const preparedMega = prepareIncomingMegaSettings(incoming, existingMega);
+  await configStore.saveMegaSettings(preparedMega);
+  const nextGlobal = configStore.load().globalSettings;
+  notifyUploadManagerMegaSettingsChanged(prevMega, nextGlobal);
+  return {
+    ok: true,
+    importedCount,
+    invalidCount: summary.invalidCount,
+    protocols: summary.protocols,
+    fileName: path.basename(filePath),
+    settings: sanitizeMegaSettingsForRenderer(nextGlobal?.mega)
+  };
+});
+
+ipcMain.handle('cancel-mega-proxy-test', (event) => {
+  if (!isTrustedOnlineBackupIpcEvent(event)) return { ok: false, canceled: false };
+  if (!_activeMegaProxyTestController) return { ok: true, canceled: false };
+  try { _activeMegaProxyTestController.abort(); } catch {}
+  return { ok: true, canceled: true };
+});
+
+ipcMain.handle('test-mega-proxies', async (event, opts = {}) => {
+  if (!isTrustedOnlineBackupIpcEvent(event)) {
+    return {
+      ok: false,
+      aborted: false,
+      durationMs: 0,
+      totalConfigured: 0,
+      privateCount: 0,
+      publicCount: 0,
+      tested: 0,
+      active: 0,
+      avgMbps: 0,
+      estimatedBundledMbps: 0,
+      topLaneCount: 0,
+      effectiveSlots: 32,
+      banned509: 0,
+      authFailed: 0,
+      failedOther: 0,
+      authErrorDetected: false,
+      publicIp: null,
+      sampleErrors: [],
+      error: shellText('Zugriff verweigert', 'Access denied')
+    };
+  }
+  if (_activeMegaProxyTestController) {
+    try { _activeMegaProxyTestController.abort(); } catch {}
+  }
+  const controller = new AbortController();
+  _activeMegaProxyTestController = controller;
+  const startedAt = Date.now();
+  const reqOpts = opts && typeof opts === 'object' ? opts : {};
+  const existingMega = configStore.load().globalSettings?.mega;
+  const effectiveMega = prepareIncomingMegaSettings(reqOpts, existingMega) || {};
+  const effectiveSlots = clampMegaInt(effectiveMega.proxyMaxParallelSlots, 32, 4, 64);
+  const sampleSize = clampMegaInt(reqOpts.sampleSize ?? reqOpts.maxProbeCount, 40, 4, 100);
+  const publicIpPromise = resolveServerPublicIp(controller.signal).catch(() => null);
+  let manager = null;
+
+  try {
+    manager = new MegaSmartProxyManager({
+      customProxies: effectiveMega.customProxiesEnc || '',
+      customProxyUrl: effectiveMega.customProxyUrlEnc || '',
+      proxyUrlRefreshMinutes: effectiveMega.proxyUrlRefreshMinutes,
+      usePublicProxyFallback: effectiveMega.usePublicProxyFallback,
+      rawProxyConfig: effectiveMega.smartProxyConfig || ''
+    });
+    const rawResult = await manager.testProxies({
+      sampleSize,
+      maxParallelSlots: effectiveSlots,
+      signal: controller.signal
+    });
+    const aborted = Boolean(controller.signal.aborted || rawResult?.aborted);
+    const totalConfigured = Number(rawResult?.totalConfigured ?? 0) || 0;
+    const privateCount = Number(rawResult?.privateCount ?? 0) || 0;
+    const publicCount = Number(rawResult?.publicCount ?? 0) || 0;
+    const tested = Number(rawResult?.tested ?? 0) || 0;
+    const active = Number(rawResult?.active ?? 0) || 0;
+    const rawAvg = Number(rawResult?.avgMbps ?? rawResult?.avgSpeedMbps ?? 0);
+    const avgMbps = Number.isFinite(rawAvg) && rawAvg > 0 ? Math.round(rawAvg * 10) / 10 : 0;
+    const rawBundled = Number(rawResult?.estimatedBundledMbps);
+    const estimatedBundledMbps = Number.isFinite(rawBundled) && rawBundled >= 0
+      ? Math.round(rawBundled * 10) / 10
+      : Math.round(avgMbps * Math.min(effectiveSlots, active) * 10) / 10;
+    const topLaneCount = Number(rawResult?.topLaneCount ?? 0) || 0;
+    const banned509 = Number(rawResult?.banned509 ?? rawResult?.blocked509 ?? 0) || 0;
+    const authFailed = Number(rawResult?.authFailed ?? 0) || 0;
+    const failedOther = Number(rawResult?.failedOther ?? 0) || 0;
+    const authErrorDetected = Boolean(
+      rawResult?.authErrorDetected || rawResult?.needsWhitelist || rawResult?.whitelistWarning || authFailed > 0
+    );
+    const sampleErrors = Array.isArray(rawResult?.sampleErrors)
+      ? rawResult.sampleErrors.slice(0, 5).map(item => redactUploadManagerLogMessage(String(item || ''), effectiveMega.customProxyUrlEnc))
+      : [];
+    let publicIp = null;
+    if (!aborted) {
+      if (authErrorDetected) {
+        publicIp = await publicIpPromise;
+      } else {
+        let fastTimer = null;
+        try {
+          publicIp = await Promise.race([
+            publicIpPromise,
+            new Promise((resolve) => {
+              fastTimer = setTimeout(() => resolve(_cachedPublicIp.ip || null), 350);
+            })
+          ]);
+        } finally {
+          if (fastTimer) clearTimeout(fastTimer);
+        }
+      }
+    }
+    return {
+      ok: !aborted,
+      aborted,
+      durationMs: Date.now() - startedAt,
+      totalConfigured,
+      privateCount,
+      publicCount,
+      tested,
+      active,
+      avgMbps,
+      estimatedBundledMbps,
+      topLaneCount,
+      effectiveSlots,
+      banned509,
+      authFailed,
+      failedOther,
+      authErrorDetected,
+      publicIp: publicIp || null,
+      sampleErrors,
+      error: rawResult?.error ? redactUploadManagerLogMessage(rawResult.error, effectiveMega.customProxyUrlEnc) : null
+    };
+  } catch (err) {
+    const aborted = Boolean(controller.signal.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR');
+    return {
+      ok: false,
+      aborted,
+      durationMs: Date.now() - startedAt,
+      totalConfigured: 0,
+      privateCount: 0,
+      publicCount: 0,
+      tested: 0,
+      active: 0,
+      avgMbps: 0,
+      estimatedBundledMbps: 0,
+      topLaneCount: 0,
+      effectiveSlots,
+      banned509: 0,
+      authFailed: 0,
+      failedOther: 0,
+      authErrorDetected: false,
+      publicIp: _cachedPublicIp.ip || null,
+      sampleErrors: [],
+      error: aborted ? null : redactUploadManagerLogMessage(err?.message || String(err || 'Proxy-Test fehlgeschlagen'), effectiveMega.customProxyUrlEnc)
+    };
+  } finally {
+    if (manager) {
+      try {
+        if (typeof manager.destroy === 'function') await manager.destroy();
+        else if (typeof manager.close === 'function') await manager.close();
+      } catch {}
+    }
+    if (_activeMegaProxyTestController === controller) {
+      _activeMegaProxyTestController = null;
+    }
+  }
 });
 
 ipcMain.handle('mega-select-link-file', async () => {
@@ -4925,21 +5897,20 @@ async function validateUploadLogPath(filePath) {
 ipcMain.handle('save-global-settings', async (_event, globalSettings) => {
   assertConfigWriteAllowed();
   const existingGlobal = configStore.load().globalSettings || {};
+  const prevMega = existingGlobal.mega ? { ...existingGlobal.mega } : null;
   if (String(globalSettings?.logFilePath || '').trim() !== String(existingGlobal.logFilePath || '').trim()) {
     await validateUploadLogPath(globalSettings?.logFilePath);
   }
   const preparedGlobal = globalSettings && typeof globalSettings === 'object'
     ? {
         ...globalSettings,
-        mega: prepareIncomingMegaBridgeSettings(globalSettings.mega, existingGlobal.mega)
+        mega: prepareIncomingMegaSettings(globalSettings.mega, existingGlobal.mega)
       }
     : globalSettings;
   await configStore.saveRendererGlobalSettings(preparedGlobal);
   globalSettings = configStore.load().globalSettings;
   _invalidateLogSettings(globalSettings);
-  if (uploadManager) {
-    try { uploadManager.updateSettings(null, globalSettings); } catch (error) { debugLog(`global settings runtime update failed: ${error.message}`); }
-  }
+  notifyUploadManagerMegaSettingsChanged(prevMega, globalSettings);
   reconfigureCloudDropBridge();
   refreshTrayLanguage();
   return true;
