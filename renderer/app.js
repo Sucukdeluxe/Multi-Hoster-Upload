@@ -1,10 +1,42 @@
 const HOSTERS = ['doodstream.com', 'voe.sx', 'vidmoly.me', 'byse.sx', 'clouddrop.cc'];
 window.api?.reportStartupPhase?.('script-started');
+function _markI18nIgnoredSubtrees() {
+  for (const id of ['queueBody', 'recentFilesBody', 'historyBody', 'queueHosterFilter']) {
+    const el = document.getElementById(id);
+    if (el) el.setAttribute('data-i18n-ignore', '1');
+  }
+  document.querySelectorAll('.upload-telemetry-value, .upload-speed-sparkline').forEach(el => {
+    el.setAttribute('data-i18n-ignore', '1');
+  });
+}
+_markI18nIgnoredSubtrees();
 const uiLocalizer = window.I18n.createDomLocalizer(document);
 uiLocalizer.start(new URLSearchParams(window.location.search).get('language'));
 
+let _queueRenderEpoch = 1;
+let _statusLabelCacheLang = '';
+let _statusLabelCache = null;
+let _uiNumberFormatLocale = '';
+let _uiNumberFormatter = null;
+let _lastQueueHosterFilterSig = '';
+
+function _formatUiInteger(value) {
+  const locale = getUiLocale();
+  if (locale !== _uiNumberFormatLocale || !_uiNumberFormatter) {
+    _uiNumberFormatLocale = locale;
+    _uiNumberFormatter = new Intl.NumberFormat(locale);
+  }
+  return _uiNumberFormatter.format(Number(value) || 0);
+}
+
 function setUiLanguage(value) {
   const language = uiLocalizer.setLanguage(window.I18n.normalizeLanguage(value));
+  _statusLabelCacheLang = '';
+  _statusLabelCache = null;
+  _uiNumberFormatLocale = '';
+  _uiNumberFormatter = null;
+  _lastQueueHosterFilterSig = '';
+  _queueRenderEpoch++;
   if (document.body && typeof queueJobs !== 'undefined') refreshLocalizedRuntimeUi();
   return language;
 }
@@ -38,6 +70,7 @@ function refreshLocalizedRuntimeUi() {
   refreshAutomationTestOverlay();
   renderCloudLogStatus(cloudLogLastStatus);
   renderCloudDropBridgeStatus(cloudDropBridgeLastStatus);
+  refreshMegaProxyCardUi();
   const activeRecentTab = document.querySelector('.recent-tab.active');
   const hint = document.getElementById('recentFilesHint');
   if (hint && activeRecentTab) hint.textContent = localizeUiText(activeRecentTab.dataset.panel === 'statsTab' ? 'Upload-Statistiken' : 'Zuletzt erzeugte Upload-Links');
@@ -225,12 +258,33 @@ try {
     }).observe({ type: 'event', durationThreshold: 50, buffered: true });
   }
 } catch {}
+let _rFrameRafId = 0;
 function _rFrameTick(ts) {
+  if (!uploading || document.hidden) {
+    _rFrameRafId = 0;
+    _rFrameLast = 0;
+    return;
+  }
   if (_rFrameLast) { const d = ts - _rFrameLast; _rFrameCount++; if (d > _rFrameWorst) _rFrameWorst = d; if (d > 33) _rFrameJank++; }
   _rFrameLast = ts;
-  requestAnimationFrame(_rFrameTick);
+  _rFrameRafId = requestAnimationFrame(_rFrameTick);
 }
-requestAnimationFrame(_rFrameTick);
+function _syncRendererPerfLoop() {
+  if (uploading && !document.hidden) {
+    if (!_rFrameRafId) {
+      _rFrameLast = 0;
+      _rFrameRafId = requestAnimationFrame(_rFrameTick);
+    }
+  } else if (_rFrameRafId) {
+    if (typeof window.cancelAnimationFrame === 'function') window.cancelAnimationFrame(_rFrameRafId);
+    _rFrameRafId = 0;
+    _rFrameLast = 0;
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  _syncRendererPerfLoop();
+  if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
+});
 function _resetRendererPerf() {
   _rPerfWindowStart = Date.now();
   _rFrameCount = 0; _rFrameJank = 0; _rFrameWorst = 0; _rLongTasks = 0; _rLongTaskMax = 0;
@@ -402,8 +456,7 @@ function saveGlobalSettingsTracked(settings) {
 }
 
 function savePendingQueueTracked(pendingQueue) {
-  const payload = snapshotConfigWritePayload(pendingQueue);
-  return runConfigWrite(() => window.api.savePendingQueue(payload), { preserveAcrossImport: true });
+  return runConfigWrite(() => window.api.savePendingQueue(pendingQueue), { preserveAcrossImport: true });
 }
 
 function setAlwaysOnTopTracked(value) {
@@ -1259,16 +1312,34 @@ function setAutomationText(id, value) {
   if (element) element.textContent = value;
 }
 
+let _automationSnapshotDirty = false;
+let _lastAutomationSnapshot = null;
+let _lastAutomationContextBlocked = null;
+
+function _isSettingsTabActive() {
+  const view = document.getElementById('settings-view');
+  return !!(view && view.classList.contains('active'));
+}
+
 function renderAutomationStatusSnapshot(snapshot) {
+  if (!snapshot) return snapshot;
+  _lastAutomationSnapshot = snapshot;
+  if (!_isSettingsTabActive()) {
+    _automationSnapshotDirty = true;
+    return snapshot;
+  }
   const card = document.getElementById('automationStatusCard');
-  if (!card || !snapshot) return snapshot;
+  if (!card) return snapshot;
+  _automationSnapshotDirty = false;
   const presentation = automationStatePresentation[snapshot.state] || automationStatePresentation.inactive;
   const badge = document.getElementById('automationStateBadge');
   if (badge) {
-    badge.className = `automation-state-badge ${presentation.className}`;
-    badge.textContent = localizeUiText(presentation.label);
+    const nextClass = `automation-state-badge ${presentation.className}`;
+    if (badge.className !== nextClass) badge.className = nextClass;
+    const nextLabel = localizeUiText(presentation.label);
+    if (badge.textContent !== nextLabel) badge.textContent = nextLabel;
   }
-  card.dataset.state = snapshot.state;
+  if (card.dataset.state !== snapshot.state) card.dataset.state = snapshot.state;
   const queueLimit = snapshot.queueLimitJobs === 0
     ? localizeUiText('Unbegrenzt')
     : formatAutomationNumber(snapshot.queueLimitJobs);
@@ -1279,7 +1350,8 @@ function renderAutomationStatusSnapshot(snapshot) {
     const percentage = snapshot.queueLimitJobs === 0
       ? 0
       : Math.min(100, Math.max(0, snapshot.currentJobCount / Math.max(1, snapshot.queueLimitJobs) * 100));
-    queueBar.style.width = `${percentage}%`;
+    const widthStr = `${percentage}%`;
+    if (queueBar.style.width !== widthStr) queueBar.style.width = widthStr;
   }
   const queueTrack = document.getElementById('automationQueueMeterTrack');
   if (queueTrack) {
@@ -1294,7 +1366,7 @@ function renderAutomationStatusSnapshot(snapshot) {
   }
   const telemetry = snapshot.telemetry || {};
   setAutomationText('automationMonitoringSince', snapshot.running === true ? formatAutomationDateTime(snapshot.startedAt) : localizeUiText('Nie'));
-  setAutomationText('automationFolderReachable', snapshot.reachable === null || snapshot.reachable === undefined ? '—' : localizeUiText(snapshot.reachable ? 'Ja' : 'Nein'));
+  setAutomationText('automationFolderReachable', snapshot.reachable === null || snapshot.reachable === undefined ? '-' : localizeUiText(snapshot.reachable ? 'Ja' : 'Nein'));
   setAutomationText('automationLastDetectedFile', telemetry.lastDetectedName || localizeUiText('Keine Datei erkannt'));
   setAutomationText('automationDetectedToday', formatAutomationNumber(telemetry.detected));
   setAutomationText('automationQueuedToday', formatAutomationNumber(telemetry.queued));
@@ -1309,7 +1381,8 @@ function renderAutomationStatusSnapshot(snapshot) {
   const pauseNotice = document.getElementById('automationPauseNotice');
   if (pauseNotice) {
     pauseNotice.hidden = !snapshot.paused;
-    pauseNotice.textContent = snapshot.paused ? `${localizeUiText('Automatik pausiert seit')} ${formatAutomationDateTime(snapshot.pausedAt)}. ${localizeUiText('Laufende Uploads werden sofort abgebrochen. Beim Fortsetzen starten diese Dateien von vorn; abgeschlossene Uploads bleiben erhalten.')}` : '';
+    const pauseText = snapshot.paused ? `${localizeUiText('Automatik pausiert seit')} ${formatAutomationDateTime(snapshot.pausedAt)}. ${localizeUiText('Laufende Uploads werden sofort abgebrochen. Beim Fortsetzen starten diese Dateien von vorn; abgeschlossene Uploads bleiben erhalten.')}` : '';
+    if (pauseNotice.textContent !== pauseText) pauseNotice.textContent = pauseText;
   }
   return snapshot;
 }
@@ -1317,7 +1390,7 @@ function renderAutomationStatusSnapshot(snapshot) {
 function ensureAutomationPauseResumeButton() {
   const existing = document.getElementById('automationPauseResumeBtn') || document.getElementById('finishStopBtn');
   if (!existing) return null;
-  existing.id = 'automationPauseResumeBtn';
+  if (existing.id !== 'automationPauseResumeBtn') existing.id = 'automationPauseResumeBtn';
   existing.classList.add('automation-pause-resume-btn');
   let label = existing.querySelector('.automation-pause-resume-label');
   if (!label) {
@@ -1334,23 +1407,28 @@ function syncAutomationPauseResumeButton(snapshot) {
   const label = snapshot.paused === true ? 'Automatik fortsetzen' : 'Automatik pausieren';
   const localized = localizeUiText(label);
   const text = button.querySelector('.automation-pause-resume-label');
-  if (text) text.textContent = localized;
-  button.title = localized;
-  button.setAttribute('aria-label', localized);
+  if (text && text.textContent !== localized) text.textContent = localized;
+  if (button.title !== localized) button.title = localized;
+  if (button.getAttribute('aria-label') !== localized) button.setAttribute('aria-label', localized);
   button.classList.toggle('automation-resume', snapshot.paused === true);
-  button.disabled = automationPauseResumeBusy;
+  if (button.disabled !== automationPauseResumeBusy) button.disabled = automationPauseResumeBusy;
   const settingsButton = document.getElementById('automationSettingsPauseResumeBtn');
   if (settingsButton) {
-    settingsButton.textContent = localized;
-    settingsButton.disabled = automationPauseResumeBusy || snapshot.statusAvailable !== true;
-    settingsButton.title = localizeUiText('Laufende Uploads werden sofort abgebrochen. Beim Fortsetzen starten diese Dateien von vorn; abgeschlossene Uploads bleiben erhalten.');
+    if (settingsButton.textContent !== localized) settingsButton.textContent = localized;
+    const nextDisabled = automationPauseResumeBusy || snapshot.statusAvailable !== true;
+    if (settingsButton.disabled !== nextDisabled) settingsButton.disabled = nextDisabled;
+    const nextTitle = localizeUiText('Laufende Uploads werden sofort abgebrochen. Beim Fortsetzen starten diese Dateien von vorn; abgeschlossene Uploads bleiben erhalten.');
+    if (settingsButton.title !== nextTitle) settingsButton.title = nextTitle;
   }
 }
 
 function syncAutomationContextStartControls(blocked) {
+  const nextBlocked = Boolean(blocked);
+  if (_lastAutomationContextBlocked === nextBlocked) return;
+  _lastAutomationContextBlocked = nextBlocked;
   document.querySelectorAll('[data-action="start-selected"], [data-action="retry-selected"]').forEach(element => {
-    element.setAttribute('aria-disabled', String(blocked));
-    element.classList.toggle('ctx-item-disabled', blocked);
+    element.setAttribute('aria-disabled', String(nextBlocked));
+    element.classList.toggle('ctx-item-disabled', nextBlocked);
   });
 }
 
@@ -1838,6 +1916,9 @@ function _isHistoryTabActive() {
     if (tab.dataset.view === 'upload') {
       _applyFittedColumnWidths();
       requestAnimationFrame(clampRecentPanelHeight);
+    }
+    if (tab.dataset.view === 'settings' && _automationSnapshotDirty) {
+      renderAutomationStatusSnapshot(_lastAutomationSnapshot || createAutomationStatusSnapshot());
     }
     if (tab.dataset.view !== 'history') closeHistoryRetentionMenu();
     activeTab = tab;
@@ -3186,22 +3267,62 @@ function removeJobFromIndex(job, keepCompletedKey) {
   if (!keepCompletedKey && job.file && job.hoster) _completedUploadKeys.delete(`${job.file}|${job.hoster}`);
 }
 
-// --- Queue Table Rendering (debounced with virtual scrolling) ---
-let _renderQueued = false;
+let _jobRevSeq = 1;
+function _touchJobRev(job) {
+  if (job) job._rev = ++_jobRevSeq;
+}
+
 let _sortedJobsCache = [];
 const VIRTUAL_ROW_HEIGHT = 28;
-const VIRTUAL_OVERSCAN = 10;
+const VIRTUAL_SCROLL_THRESHOLD = 40;
+const VIRTUAL_OVERSCAN = 6;
 let _lastVisibleRange = { start: -1, end: -1 };
 let _queueListenersBound = false;
+let _lastQueueSortHeaderSig = '';
+let _lastRetryFailedVisible = null;
+let _lastQueueHadOverflow = false;
+let _pendingColumnFitRaf = 0;
 
-// Throttled UI update scheduling – max one render per 200ms during uploads
-let _uiUpdateTimer = null;
-const UI_UPDATE_INTERVAL = 200; // ms
+const UI_UPDATE_INTERVAL = 200;
+const _uiDirty = { table: false, stats: false, actions: false };
+let _uiRafId = 0;
+let _uiThrottleTimer = null;
 
-function scheduleQueueRender() {
-  if (_renderQueued) return;
-  _renderQueued = true;
-  requestAnimationFrame(() => { _renderQueued = false; renderQueueTable(); });
+function _flushUiUpdates() {
+  _uiRafId = 0;
+  const doTable = _uiDirty.table;
+  const doStats = _uiDirty.stats;
+  const doActions = _uiDirty.actions;
+  _uiDirty.table = false;
+  _uiDirty.stats = false;
+  _uiDirty.actions = false;
+  if (doTable) renderQueueTable();
+  if (doActions) updateQueueActionButtons();
+  if (doStats) {
+    updateStatusBar();
+    updateStatsPanel();
+  }
+}
+
+function _scheduleUiFlush(flags, throttled = false) {
+  if (flags.table) _uiDirty.table = true;
+  if (flags.stats) _uiDirty.stats = true;
+  if (flags.actions) _uiDirty.actions = true;
+  if (throttled) {
+    if (_uiThrottleTimer || _uiRafId) return;
+    _uiThrottleTimer = setTimeout(() => {
+      _uiThrottleTimer = null;
+      if (!_uiRafId && (_uiDirty.table || _uiDirty.stats || _uiDirty.actions)) {
+        _uiRafId = requestAnimationFrame(_flushUiUpdates);
+      }
+    }, UI_UPDATE_INTERVAL);
+    return;
+  }
+  if (_uiThrottleTimer) {
+    clearTimeout(_uiThrottleTimer);
+    _uiThrottleTimer = null;
+  }
+  if (!_uiRafId) _uiRafId = requestAnimationFrame(_flushUiUpdates);
 }
 
 let _recentRenderQueued = false;
@@ -3211,13 +3332,6 @@ function scheduleRecentRender() {
   requestAnimationFrame(() => { _recentRenderQueued = false; renderRecentUploadsPanel(true); });
 }
 
-// Toggle the .selected class on existing rows without rebuilding the table.
-// Used on click/selection changes — O(rendered rows) instead of O(total rows × sort).
-// Uses getElementsByClassName for the live HTMLCollection (DOM-cached after the
-// first call, auto-tracks insertions/removals on tbody) instead of running a
-// fresh querySelectorAll on every click. At 200 visible rows that's the
-// difference between paying for a tree walk per click vs reading a memoized
-// list that the engine already maintains.
 function applyQueueSelectionClasses() {
   const tbody = document.getElementById('queueBody');
   if (!tbody) return;
@@ -3225,8 +3339,12 @@ function applyQueueSelectionClasses() {
   for (let i = 0; i < rows.length; i++) {
     const tr = rows[i];
     const selected = selectedJobIds.has(tr.dataset.jobId);
-    tr.classList.toggle('selected', selected);
-    tr.setAttribute('aria-selected', String(selected));
+    if (tr._renderedSelected !== selected) {
+      tr.classList.toggle('selected', selected);
+      tr.setAttribute('aria-selected', String(selected));
+      tr._renderedSelected = selected;
+      if (tr._refs) tr._refs.lastSelected = selected;
+    }
   }
 }
 
@@ -3242,31 +3360,11 @@ function applyRecentSelectionClasses() {
 }
 
 function scheduleThrottledUIUpdate() {
-  if (_uiUpdateTimer) return;
-  _uiUpdateTimer = setTimeout(() => {
-    _uiUpdateTimer = null;
-    scheduleQueueRender();
-    updateQueueActionButtons();
-    updateStatusBar();
-    updateStatsPanel();
-  }, UI_UPDATE_INTERVAL);
+  _scheduleUiFlush({ table: true, stats: true, actions: true }, true);
 }
 
-// Coalesces status-change updates (done/error/retrying/queued/…) into one
-// frame. Without this, a batch of 500 jobs flipping queued→getting-server
-// →uploading synchronously fires 1500+ updateStatusBar/Buttons/Stats calls
-// and janks the renderer. rAF caps it to ~60 Hz.
-let _statusChangeUpdateQueued = false;
 function scheduleStatusChangeUpdate() {
-  if (_statusChangeUpdateQueued) return;
-  _statusChangeUpdateQueued = true;
-  requestAnimationFrame(() => {
-    _statusChangeUpdateQueued = false;
-    renderQueueTable();
-    updateQueueActionButtons();
-    updateStatusBar();
-    updateStatsPanel();
-  });
+  _scheduleUiFlush({ table: true, stats: true, actions: true }, false);
 }
 
 function _hydrateMissingJobSizes(jobsLike) {
@@ -3288,6 +3386,7 @@ function _hydrateMissingJobSizes(jobsLike) {
     for (const j of queueJobs) {
       if (sizeMap[j.file] && (!j.bytesTotal || j.bytesTotal === 0)) {
         j.bytesTotal = sizeMap[j.file];
+        _touchJobRev(j);
         changed = true;
       }
     }
@@ -3315,7 +3414,8 @@ function _formatUploadedSize(job) {
 
 function buildRowHtml(job) {
   const statusClass = `status-${job.status}`;
-  const rowClass = `queue-row ${statusClass}${selectedJobIds.has(job.id) ? ' selected' : ''}`;
+  const isSelected = selectedJobIds.has(job.id);
+  const rowClass = `queue-row ${statusClass}${isSelected ? ' selected' : ''}`;
   const uploadedSize = _formatUploadedSize(job);
   const statusText = getStatusText(job);
   const elapsed = formatTime(job.elapsed);
@@ -3325,7 +3425,7 @@ function buildRowHtml(job) {
   const pct = Math.round(progress * 100);
   const link = job.result ? (job.result.download_url || job.result.embed_url || '') : '';
 
-  return `<tr class="${rowClass}" data-job-id="${job.id}" data-link="${escapeAttr(link)}" tabindex="0" aria-selected="${selectedJobIds.has(job.id)}" style="height:${VIRTUAL_ROW_HEIGHT}px">
+  return `<tr class="${rowClass}" data-job-id="${job.id}" data-link="${escapeAttr(link)}" tabindex="0" aria-selected="${isSelected}" style="height:${VIRTUAL_ROW_HEIGHT}px">
     <td class="col-filename" title="${escapeAttr(job.fileName)}">${escapeHtml(job.fileName)}</td>
     <td class="col-size">${uploadedSize}</td>
     <td class="col-host">${escapeHtml(job.hoster)}</td>
@@ -3344,8 +3444,75 @@ function buildRowHtml(job) {
   </tr>`;
 }
 
-// In-place update of a single row's cells (avoids full innerHTML rebuild)
+const _pendingNoTransitionFills = new Set();
+let _noTransitionClearRaf = 0;
+function _scheduleNoTransitionClear(fill) {
+  _pendingNoTransitionFills.add(fill);
+  if (_noTransitionClearRaf) return;
+  _noTransitionClearRaf = requestAnimationFrame(() => {
+    _noTransitionClearRaf = 0;
+    for (const el of _pendingNoTransitionFills) {
+      el.classList.remove('no-transition');
+    }
+    _pendingNoTransitionFills.clear();
+  });
+}
+
+function _getRowRefs(tr) {
+  if (tr._refs) return tr._refs;
+  const cells = tr.children;
+  if (cells.length < 8) return null;
+  const statusCell = cells[3];
+  const badge = statusCell.firstElementChild;
+  const label = badge ? (badge.firstElementChild || badge) : null;
+  const progressCell = cells[7].firstElementChild;
+  const barBg = progressCell ? progressCell.firstElementChild : null;
+  const fill = barBg ? barBg.firstElementChild : null;
+  const pct = progressCell ? progressCell.lastElementChild : null;
+  const refs = {
+    filename: cells[0],
+    size: cells[1],
+    host: cells[2],
+    statusCell,
+    badge,
+    label,
+    elapsed: cells[4],
+    remaining: cells[5],
+    speed: cells[6],
+    fill,
+    pct,
+    lastPct: fill ? Number(fill.dataset.lastPct) : 0,
+    lastSelected: tr.classList.contains('selected'),
+    lastClass: tr.className,
+    lastLink: tr.dataset.link || '',
+    lastBadgeClass: badge ? badge.className : '',
+    lastFillClass: fill ? fill.className : '',
+    lastTransform: fill ? fill.style.transform : ''
+  };
+  tr._refs = refs;
+  return refs;
+}
+
 function _updateRowInPlace(tr, job) {
+  const isSelected = selectedJobIds.has(job.id);
+  const rev = job._rev || 0;
+  if (tr._renderedJob === job && tr._renderedRev === rev && tr._renderedEpoch === _queueRenderEpoch && tr._renderedSelected === isSelected) {
+    return true;
+  }
+
+  const refs = _getRowRefs(tr);
+  if (!refs) return false;
+
+  const jobChanged = tr._renderedJob !== job;
+  if (jobChanged) {
+    if (tr.dataset.jobId !== job.id) tr.dataset.jobId = job.id;
+    const fileName = job.fileName || '';
+    if (refs.filename.textContent !== fileName) refs.filename.textContent = fileName;
+    if (refs.filename.title !== fileName) refs.filename.title = fileName;
+    const hoster = job.hoster || '';
+    if (refs.host.textContent !== hoster) refs.host.textContent = hoster;
+  }
+
   const statusClass = `status-${job.status}`;
   const uploadedSize = _formatUploadedSize(job);
   const statusText = getStatusText(job);
@@ -3356,60 +3523,85 @@ function _updateRowInPlace(tr, job) {
   const pct = Math.round(progress * 100);
   const link = job.result ? (job.result.download_url || job.result.embed_url || '') : '';
 
-  // Write DOM only when the target value actually changes — a no-op progress
-  // tick (same pct, same speed) then performs zero DOM work. Massive saver
-  // when most of the visible jobs are idle/queued/done and only a few are
-  // actively uploading.
-  const newClass = `queue-row ${statusClass}${selectedJobIds.has(job.id) ? ' selected' : ''}`;
-  if (tr.className !== newClass) tr.className = newClass;
-  if (tr.dataset.link !== link) tr.dataset.link = link;
-  tr.setAttribute('aria-selected', String(selectedJobIds.has(job.id)));
-
-  const cells = tr.children;
-  if (cells.length < 8) return false; // structure mismatch, needs full rebuild
-
-  if (cells[1].textContent !== uploadedSize) cells[1].textContent = uploadedSize;
-  // cells[0] (filename) and cells[2] (hoster) don't change during upload
-  const badge = cells[3].querySelector('.status-badge');
-  if (badge) {
-    const badgeClass = `status-badge ${statusClass}`;
-    if (badge.className !== badgeClass) badge.className = badgeClass;
-    const label = badge.querySelector('.status-badge-label') || badge;
-    if (label.textContent !== statusText) label.textContent = statusText;
+  const newClass = `queue-row ${statusClass}${isSelected ? ' selected' : ''}`;
+  if (refs.lastClass !== newClass) {
+    tr.className = newClass;
+    refs.lastClass = newClass;
   }
-  if (cells[3].title !== statusText) cells[3].title = statusText;
-  if (cells[4].textContent !== elapsed) cells[4].textContent = elapsed;
-  if (cells[5].textContent !== remaining) cells[5].textContent = remaining;
-  if (cells[6].textContent !== speed) cells[6].textContent = speed;
+  if (refs.lastLink !== link) {
+    tr.dataset.link = link;
+    refs.lastLink = link;
+  }
+  if (refs.lastSelected !== isSelected) {
+    tr.setAttribute('aria-selected', String(isSelected));
+    refs.lastSelected = isSelected;
+  }
 
-  const fill = cells[7].querySelector('.progress-bar-fill');
-  if (fill) {
-    let prevProgress = Number(fill.dataset.lastPct);
-    if (!Number.isFinite(prevProgress) && fill.style.transform) {
-      const match = fill.style.transform.match(/scaleX\(\s*([0-9.]+)\s*\)/);
-      if (match) prevProgress = Number(match[1]);
+  if (refs.size.textContent !== uploadedSize) refs.size.textContent = uploadedSize;
+  if (refs.badge) {
+    const badgeClass = `status-badge ${statusClass}`;
+    if (refs.lastBadgeClass !== badgeClass) {
+      refs.badge.className = badgeClass;
+      refs.lastBadgeClass = badgeClass;
     }
-    const resetToZero = progress === 0 && Number.isFinite(prevProgress) && prevProgress > 0;
+    if (refs.label && refs.label.textContent !== statusText) refs.label.textContent = statusText;
+  }
+  if (refs.statusCell.title !== statusText) refs.statusCell.title = statusText;
+  if (refs.elapsed.textContent !== elapsed) refs.elapsed.textContent = elapsed;
+  if (refs.remaining.textContent !== remaining) refs.remaining.textContent = remaining;
+  if (refs.speed.textContent !== speed) refs.speed.textContent = speed;
+
+  const fill = refs.fill;
+  if (fill) {
+    const prevProgress = refs.lastPct;
+    const resetToZero = !jobChanged && progress === 0 && Number.isFinite(prevProgress) && prevProgress > 0;
     const progressTransform = `scaleX(${progress})`;
     const fillClass = `progress-bar-fill ${statusClass}`;
     if (resetToZero) {
       fill.className = `${fillClass} no-transition`;
       fill.style.transform = progressTransform;
-      void fill.offsetWidth;
-      fill.className = fillClass;
+      refs.lastFillClass = fillClass;
+      refs.lastTransform = progressTransform;
+      _scheduleNoTransitionClear(fill);
     } else {
-      if (fill.style.transform !== progressTransform) fill.style.transform = progressTransform;
-      if (fill.className !== fillClass) fill.className = fillClass;
+      if (refs.lastTransform !== progressTransform) {
+        fill.style.transform = progressTransform;
+        refs.lastTransform = progressTransform;
+      }
+      if (refs.lastFillClass !== fillClass) {
+        fill.className = fillClass;
+        refs.lastFillClass = fillClass;
+      }
     }
-    fill.dataset.lastPct = String(progress);
+    if (refs.lastPct !== progress) {
+      refs.lastPct = progress;
+      fill.dataset.lastPct = String(progress);
+    }
   }
-  const pctSpan = cells[7].querySelector('.progress-pct');
-  if (pctSpan) {
-    const pctText = job.status === 'preview' ? '' : pct + '%';
-    if (pctSpan.textContent !== pctText) pctSpan.textContent = pctText;
+  if (refs.pct) {
+    const pctText = job.status === 'preview' ? '' : `${pct}%`;
+    if (refs.pct.textContent !== pctText) refs.pct.textContent = pctText;
   }
 
+  tr._renderedJob = job;
+  tr._renderedRev = rev;
+  tr._renderedEpoch = _queueRenderEpoch;
+  tr._renderedSelected = isSelected;
   return true;
+}
+
+function _hydrateRenderedRows(tbody, jobs, startIdx) {
+  const rows = tbody.getElementsByClassName('queue-row');
+  for (let i = 0; i < rows.length; i++) {
+    const job = jobs[startIdx + i];
+    if (!job) break;
+    const tr = rows[i];
+    _getRowRefs(tr);
+    tr._renderedJob = job;
+    tr._renderedRev = job._rev || 0;
+    tr._renderedEpoch = _queueRenderEpoch;
+    tr._renderedSelected = selectedJobIds.has(job.id);
+  }
 }
 
 function _matchesUploadSidebarFilter(job, filter = uploadSidebarFilter) {
@@ -3484,44 +3676,48 @@ function renderQueueTable() {
   const totalRows = _sortedJobsCache.length;
   const queueContainer = document.getElementById('queueContainer');
   const filteredEmpty = totalRows === 0 && queueJobs.length > 0 && (uploadSidebarFilter !== 'all' || queueSearchQuery || queueHosterFilter || queueStatusFilter);
-  queueContainer?.classList.toggle('filter-empty', filteredEmpty);
-  if (queueContainer) queueContainer.dataset.emptyLabel = filteredEmpty ? localizeUiText('Keine Uploads entsprechen diesem Filter.') : '';
+  if (queueContainer) {
+    queueContainer.classList.toggle('filter-empty', filteredEmpty);
+    const nextEmptyLabel = filteredEmpty ? localizeUiText('Keine Uploads entsprechen diesem Filter.') : '';
+    if ((queueContainer.dataset.emptyLabel || '') !== nextEmptyLabel) queueContainer.dataset.emptyLabel = nextEmptyLabel;
+  }
 
-  if (totalRows < 200) {
-    // Try in-place update if row count matches (fast path)
-    const existingRows = tbody.querySelectorAll('.queue-row');
-    const hasVirtualSpacers = Boolean(tbody.querySelector('.virtual-spacer'));
+  if (totalRows < VIRTUAL_SCROLL_THRESHOLD) {
+    const existingRows = tbody.getElementsByClassName('queue-row');
+    const hasVirtualSpacers = tbody.getElementsByClassName('virtual-spacer').length > 0;
     if (!hasVirtualSpacers && existingRows.length === totalRows && totalRows > 0) {
-      // In-place update – no DOM destruction
       for (let i = 0; i < totalRows; i++) {
         const tr = existingRows[i];
         const job = _sortedJobsCache[i];
-        // If row identity changed (different job), fall back to full rebuild
-        if (tr.dataset.jobId !== job.id) {
+        if (!_updateRowInPlace(tr, job)) {
           tbody.innerHTML = _sortedJobsCache.map(buildRowHtml).join('');
           _lastVisibleRange = { start: -1, end: -1 };
+          _hydrateRenderedRows(tbody, _sortedJobsCache, 0);
           break;
         }
-        _updateRowInPlace(tr, job);
       }
     } else {
-      // Full rebuild needed (row count changed)
       tbody.innerHTML = _sortedJobsCache.map(buildRowHtml).join('');
       _lastVisibleRange = { start: -1, end: -1 };
+      _hydrateRenderedRows(tbody, _sortedJobsCache, 0);
     }
   } else {
-    // Virtual scrolling for large queues — in-place update when range unchanged
     _renderVirtualRows(tbody);
   }
 
-  if (queueContainer && Object.keys(_idealColumnWidths).length > 0) {
-    const currentWidth = Math.floor(queueContainer.clientWidth);
-    if (currentWidth > 0 && currentWidth !== _lastFittedQueueWidth) {
-      _applyFittedColumnWidths();
+  const hasOverflow = totalRows >= VIRTUAL_SCROLL_THRESHOLD;
+  if (_hasCustomColumnWidths && hasOverflow !== _lastQueueHadOverflow) {
+    _lastQueueHadOverflow = hasOverflow;
+    if (!_pendingColumnFitRaf) {
+      _pendingColumnFitRaf = requestAnimationFrame(() => {
+        _pendingColumnFitRaf = 0;
+        _applyFittedColumnWidths();
+      });
     }
+  } else {
+    _lastQueueHadOverflow = hasOverflow;
   }
 
-  // Bind event delegation once
   if (!_queueListenersBound) {
     _queueListenersBound = true;
     tbody.addEventListener('click', (e) => {
@@ -3548,14 +3744,19 @@ function renderQueueTable() {
     });
   }
 
-  // Update retry button visibility
   const hasFailedJobs = queueJobs.some(j => j.status === 'error');
-  document.getElementById('retryFailedBtn').style.display = hasFailedJobs ? 'inline-block' : 'none';
+  if (_lastRetryFailedVisible !== hasFailedJobs) {
+    _lastRetryFailedVisible = hasFailedJobs;
+    const retryFailedBtn = document.getElementById('retryFailedBtn');
+    if (retryFailedBtn) retryFailedBtn.style.display = hasFailedJobs ? 'inline-block' : 'none';
+  }
   syncQueueSortHeaders();
-  updateQueueActionButtons();
 }
 
 function syncQueueSortHeaders() {
+  const sig = `${queueSortState.key}|${queueSortState.direction}`;
+  if (sig === _lastQueueSortHeaderSig) return;
+  _lastQueueSortHeaderSig = sig;
   document.querySelectorAll('#queueTable th.sortable').forEach(header => {
     const active = header.dataset.sort === queueSortState.key;
     header.setAttribute('aria-sort', active ? (queueSortState.direction === 'asc' ? 'ascending' : 'descending') : 'none');
@@ -3568,26 +3769,25 @@ function _renderVirtualRows(tbody) {
 
   const totalRows = _sortedJobsCache.length;
   const scrollTop = scrollContainer.scrollTop;
-  // Use a minimum viewport height to avoid rendering nothing when container is being laid out
   const viewportHeight = Math.max(scrollContainer.clientHeight, 200);
 
   const startIdx = Math.max(0, Math.floor(scrollTop / VIRTUAL_ROW_HEIGHT) - VIRTUAL_OVERSCAN);
   const endIdx = Math.min(totalRows, Math.ceil((scrollTop + viewportHeight) / VIRTUAL_ROW_HEIGHT) + VIRTUAL_OVERSCAN);
 
-  // Same range — try in-place update to avoid hover flicker
-  if (startIdx === _lastVisibleRange.start && endIdx === _lastVisibleRange.end) {
-    const rows = tbody.querySelectorAll('.queue-row');
+  if (startIdx === _lastVisibleRange.start && endIdx === _lastVisibleRange.end && _lastVisibleRange.total === totalRows) {
+    const rows = tbody.getElementsByClassName('queue-row');
     if (rows.length === endIdx - startIdx) {
-      let allMatch = true;
+      let ok = true;
       for (let i = 0; i < rows.length; i++) {
-        const job = _sortedJobsCache[startIdx + i];
-        if (rows[i].dataset.jobId !== job.id) { allMatch = false; break; }
-        _updateRowInPlace(rows[i], job);
+        if (!_updateRowInPlace(rows[i], _sortedJobsCache[startIdx + i])) {
+          ok = false;
+          break;
+        }
       }
-      if (allMatch) return; // all rows updated in-place, no rebuild needed
+      if (ok) return;
     }
   }
-  _lastVisibleRange = { start: startIdx, end: endIdx };
+  _lastVisibleRange = { start: startIdx, end: endIdx, total: totalRows };
 
   const topPad = startIdx * VIRTUAL_ROW_HEIGHT;
   const bottomPad = Math.max(0, (totalRows - endIdx) * VIRTUAL_ROW_HEIGHT);
@@ -3600,14 +3800,13 @@ function _renderVirtualRows(tbody) {
   if (bottomPad > 0) html += `<tr class="virtual-spacer" style="height:${bottomPad}px"><td colspan="8"></td></tr>`;
 
   tbody.innerHTML = html;
+  _hydrateRenderedRows(tbody, _sortedJobsCache, startIdx);
 }
 
-// Coalesce rapid scroll events (a fast trackpad fling fires dozens) into one
-// render per frame. rAF keeps the scroll thread cheap.
 let _queueScrollQueued = false;
 function _onQueueScroll() {
   if (_queueScrollQueued) return;
-  if (_sortedJobsCache.length < 200) return;
+  if (_sortedJobsCache.length < VIRTUAL_SCROLL_THRESHOLD) return;
   _queueScrollQueued = true;
   requestAnimationFrame(() => {
     _queueScrollQueued = false;
@@ -3683,40 +3882,170 @@ function getStatusOrder(status) {
   return order[status] ?? 4;
 }
 
-// "Primär" / "Fallback #1" / "Fallback #2"… derived from the job's current
-// accountId position in the configured hoster account list. Returns '' if we
-// can't resolve it (e.g. account was removed mid-session).
+function _getStatusLabelCache() {
+  const lang = uiLocalizer.getLanguage();
+  if (_statusLabelCache && _statusLabelCacheLang === lang) return _statusLabelCache;
+  _statusLabelCacheLang = lang;
+  _statusLabelCache = {
+    lang,
+    ready: localizeUiText('Bereit'),
+    interrupted: localizeUiText('Unterbrochen · bereit zum Fortsetzen'),
+    queued: localizeUiText('Wartet'),
+    server: localizeUiText('Server…'),
+    upload: localizeUiText('Upload'),
+    done: localizeUiText('Fertig'),
+    aborted: localizeUiText('Abgebrochen'),
+    error: localizeUiText('Fehlgeschlagen'),
+    skipped: localizeUiText('Übersprungen'),
+    primary: localizeUiText('Primär'),
+    megaSearching: localizeUiText('Mega SmartProxy (Suche Proxys…)'),
+    megaProxyTesting: localizeUiText('Mega Proxy-Schwarm (prüfe Proxys…)')
+  };
+  return _statusLabelCache;
+}
+
+function _clearJobMegaRuntimeFields(job) {
+  if (!job) return;
+  delete job.activeProxies;
+  delete job.megaStage;
+  delete job.megaMode;
+  delete job.megaSpeedBytesPerSec;
+  delete job.directSlots;
+  delete job.proxySlots;
+}
+
+function _isMegaStatusDetail(detail) {
+  return typeof detail === 'string' && /^Mega(?:[\s-]|$)/i.test(detail.trim());
+}
+
+function _formatMegaSpeedLabel(bytesPerSec) {
+  const bps = Number(bytesPerSec);
+  if (!Number.isFinite(bps) || bps <= 0) return '';
+  if (bps >= 10_000_000) return `${Math.round(bps / 1_000_000)} MB/s`;
+  if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(1)} MB/s`;
+  if (bps >= 1_000) return `${Math.round(bps / 1_000)} KB/s`;
+  return '';
+}
+
+function _extractMegaSpeedFromDetail(raw) {
+  const parts = String(raw || '').split('·');
+  for (let i = 1; i < parts.length; i++) {
+    const seg = parts[i].split(')')[0].trim();
+    const spaceIdx = seg.indexOf(' ');
+    if (spaceIdx <= 0) continue;
+    const unit = seg.slice(spaceIdx + 1);
+    if (unit !== 'MB/s' && unit !== 'KB/s' && unit !== 'B/s') continue;
+    const num = Number(seg.slice(0, spaceIdx).replace(',', '.'));
+    if (Number.isFinite(num) && num > 0) return seg;
+  }
+  return '';
+}
+
+function _formatStatusDetail(job, labels) {
+  const raw = String(job.statusDetail || '').trim();
+  const stage = typeof job.megaStage === 'string' ? job.megaStage : '';
+  const mode = typeof job.megaMode === 'string' ? job.megaMode : '';
+  if (!raw && !stage && !mode) return '';
+
+  const pctMatch = raw.match(/(\d+)\s*%/);
+  const pct = pctMatch
+    ? Math.min(100, Math.max(0, Number(pctMatch[1]) || 0))
+    : Math.round(Math.min(1, Math.max(0, Number(job.progress) || 0)) * 100);
+  const speedLabel = _extractMegaSpeedFromDetail(raw) || _formatMegaSpeedLabel(job.megaSpeedBytesPerSec);
+  const speedPart = speedLabel ? ` · ${speedLabel}` : '';
+  const isEn = labels.lang === 'en';
+
+  if (stage === 'real-debrid' || /^Mega Real-Debrid\b/i.test(raw)) {
+    return `Mega Real-Debrid ${pct} %${speedPart}`;
+  }
+
+  if (mode === 'hybrid' || stage === 'hybrid' || /^Mega Hybrid\b/i.test(raw)) {
+    const hybridCountMatch = raw.match(/\+\s*(\d+)\s*Prox/i);
+    const count = hybridCountMatch
+      ? (Number(hybridCountMatch[1]) || 0)
+      : Math.max(0, Number(job.activeProxies) || 0);
+    if (count > 0) {
+      if (isEn) return `Mega Hybrid (Direct + ${count} ${count === 1 ? 'proxy' : 'proxies'}${speedPart}) ${pct} %`;
+      return `Mega Hybrid (Direkt + ${count} ${count === 1 ? 'Proxy' : 'Proxys'}${speedPart}) ${pct} %`;
+    }
+    return isEn ? `Mega Hybrid (Direct${speedPart}) ${pct} %` : `Mega Hybrid (Direkt${speedPart}) ${pct} %`;
+  }
+
+  if (mode === 'proxy-swarm' || stage === 'proxy-swarm' || stage === 'preparing' || /^Mega (?:Proxy-Schwarm|Proxy Swarm)\b/i.test(raw)) {
+    const isProbing = stage === 'preparing' || /prüfe Proxys|testing proxies|Suche Proxys|Searching proxies/i.test(raw);
+    const activeMatch = raw.match(/\((\d+)\s*(?:aktiv|active|Proxys)/i);
+    const count = activeMatch
+      ? (Number(activeMatch[1]) || 0)
+      : (typeof job.activeProxies === 'number' ? Math.max(0, job.activeProxies) : 0);
+    if (isProbing || count === 0) {
+      return isEn ? `Mega Proxy Swarm (testing proxies…) ${pct} %` : `Mega Proxy-Schwarm (prüfe Proxys…) ${pct} %`;
+    }
+    return isEn
+      ? `Mega Proxy Swarm (${count} active${speedPart}) ${pct} %`
+      : `Mega Proxy-Schwarm (${count} aktiv${speedPart}) ${pct} %`;
+  }
+
+  if (/^Mega SmartProxy\b/i.test(raw) || stage === 'smart-proxy') {
+    const match = raw.match(/^Mega SmartProxy \((\d+) (?:Proxys|aktiv|active)/i);
+    if (match) {
+      const count = Number(match[1]) || 0;
+      if (count === 0) return labels.megaSearching;
+      return isEn
+        ? `Mega SmartProxy (${count} active${speedPart}) ${pct} %`
+        : `Mega SmartProxy (${count} aktiv${speedPart}) ${pct} %`;
+    }
+    if (/Suche Proxys|Searching proxies/i.test(raw)) return labels.megaSearching;
+    if (typeof job.activeProxies === 'number') {
+      if (job.activeProxies === 0) return labels.megaSearching;
+      return isEn
+        ? `Mega SmartProxy (${job.activeProxies} active${speedPart}) ${pct} %`
+        : `Mega SmartProxy (${job.activeProxies} aktiv${speedPart}) ${pct} %`;
+    }
+  }
+
+  if (mode === 'direct' || stage === 'direct' || /^Mega(?:-Download| download| Direkt)\b/i.test(raw)) {
+    return isEn ? `Mega download ${pct} %${speedPart}` : `Mega-Download ${pct} %${speedPart}`;
+  }
+
+  return localizeUiText(raw);
+}
+
 function getAccountLabel(job) {
   if (!job || !job.accountId || !job.hoster) return '';
   const accounts = config && config.hosters && config.hosters[job.hoster];
   if (!Array.isArray(accounts)) return '';
   const idx = accounts.findIndex(a => a && a.id === job.accountId);
   if (idx < 0) return '';
-  return idx === 0 ? localizeUiText('Primär') : `Fallback #${idx}`;
+  return idx === 0 ? _getStatusLabelCache().primary : `Fallback #${idx}`;
 }
 
 function getStatusText(job) {
+  const labels = _getStatusLabelCache();
   const shortErr = job.error ? String(job.error).replace(/\s+/g, ' ').slice(0, 100) : '';
-  const acc = getAccountLabel(job);
+  const isMegaDetail = _isMegaStatusDetail(job.statusDetail) || Boolean(job.megaStage) || Boolean(job.megaMode);
+  const acc = isMegaDetail ? '' : getAccountLabel(job);
   const accSuffix = acc ? ` · ${acc}` : '';
-  let text;
   switch (job.status) {
-    case 'preview': text = job.interrupted ? 'Unterbrochen · bereit zum Fortsetzen' : 'Bereit'; break;
-    case 'queued': text = 'Wartet'; break;
-    case 'getting-server': text = job.statusDetail ? `${localizeUiText(job.statusDetail)}${accSuffix}` : `Server…${accSuffix}`; break;
-    case 'uploading': text = job.statusDetail ? `${localizeUiText(job.statusDetail)}${accSuffix}` : `Upload${accSuffix}`; break;
+    case 'preview': return job.interrupted ? labels.interrupted : labels.ready;
+    case 'queued': return labels.queued;
+    case 'getting-server': return (job.statusDetail || isMegaDetail) ? `${_formatStatusDetail(job, labels)}${accSuffix}` : `${labels.server}${accSuffix}`;
+    case 'uploading': return (job.statusDetail || isMegaDetail) ? `${_formatStatusDetail(job, labels)}${accSuffix}` : `${labels.upload}${accSuffix}`;
     case 'retrying': {
       const base = `Retry ${job.attempt}/${job.maxAttempts}${accSuffix}`;
-      text = shortErr ? `${base}: ${shortErr}` : base;
-      break;
+      return shortErr ? `${base}: ${localizeUiText(shortErr)}` : base;
     }
-    case 'done': text = 'Fertig'; break;
-    case 'aborted': text = shortErr || 'Abgebrochen'; break;
-    case 'error': text = shortErr ? (/^(?:Fehlgeschlagen|Status unklar)(?::|$)/.test(shortErr) ? shortErr : `Fehlgeschlagen: ${shortErr}`) : 'Fehlgeschlagen'; break;
-    case 'skipped': text = shortErr ? `Übersprungen: ${shortErr}` : 'Übersprungen'; break;
-    default: text = job.status;
+    case 'done': return labels.done;
+    case 'aborted': return shortErr ? localizeUiText(shortErr) : labels.aborted;
+    case 'error': {
+      if (!shortErr) return labels.error;
+      const localizedErr = localizeUiText(shortErr);
+      return /^(?:Fehlgeschlagen|Failed|Status unklar|Status unclear)(?::|$)/.test(localizedErr)
+        ? localizedErr
+        : `${labels.error}: ${localizedErr}`;
+    }
+    case 'skipped': return shortErr ? `${labels.skipped}: ${localizeUiText(shortErr)}` : labels.skipped;
+    default: return localizeUiText(job.status);
   }
-  return localizeUiText(text);
 }
 
 // --- Queue interactions ---
@@ -4640,6 +4969,7 @@ document.addEventListener('keydown', (e) => {
         visibleJobs.forEach(j => selectedJobIds.add(j.id));
         selectionAnchorJobId = visibleJobs[0]?.id || null;
         renderQueueTable();
+        updateQueueActionButtons();
       }
     }
   }
@@ -4708,6 +5038,7 @@ async function handleContextAction(action, targetJobId = null) {
     suppressPreviewKeysStillSelected(_deletedKeys);
     renderQueueTable();
     if (queueJobs.length === 0) { selectedFiles = []; updateUploadView(); }
+    else updateQueueActionButtons();
     updateStatusBar();
     persistQueueStateSoon(true);
   } else if (action === 'copy-all-links') {
@@ -4719,6 +5050,8 @@ async function handleContextAction(action, targetJobId = null) {
       _cancelAutoRetry(true);
       await window.api.cancelUpload();
       uploading = false;
+      _syncRendererPerfLoop();
+      if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
     }
     await dismissRemovedAutomationJobs(queueJobs);
     queueJobs.forEach(j => removeJobFromIndex(j));
@@ -4842,12 +5175,24 @@ function restoreUploadJobStates(states, jobs = null) {
       if (!Object.prototype.hasOwnProperty.call(state, key)) delete job[key];
     }
     Object.assign(job, state);
+    _touchJobRev(job);
   }
 }
 
+const ALLOWED_UPLOAD_CONTROL_ERRORS = [
+  'Ein Upload wird bereits ausgeführt oder abgeschlossen',
+  'Upload wird gerade abgeschlossen',
+  'Einstellungen werden gerade importiert',
+  'MCP-Update wird vorbereitet'
+];
+
 function sanitizeUploadControlError(error, fallback) {
-  const message = String(error?.message || error || '');
-  return /pausiert/i.test(message) ? 'Automatik ist pausiert' : fallback;
+  const message = String(error?.message || error || '').trim();
+  if (/pausiert/i.test(message)) return 'Automatik ist pausiert';
+  for (const allowed of ALLOWED_UPLOAD_CONTROL_ERRORS) {
+    if (message.includes(allowed)) return allowed;
+  }
+  return fallback;
 }
 
 function analyzeAddJobsInput(jobs, relevantJobs = jobs) {
@@ -4966,11 +5311,15 @@ function applyAddJobsOutcome(jobs, result, options = {}) {
     : (options.cleanupStates || []).map(([job]) => job).filter(job => !confirmedJobs.has(job));
   restoreSourceCleanupStates(options.cleanupStates, cleanupRollbackJobs);
   restoreUploadJobStates(options.uploadStates || [], outcome.unconfirmedJobs);
-  for (const job of [...outcome.addedJobs, ...outcome.alreadyJobs]) job.status = 'queued';
+  for (const job of [...outcome.addedJobs, ...outcome.alreadyJobs]) {
+    job.status = 'queued';
+    _touchJobRev(job);
+  }
   for (let index = 0; index < outcome.skippedJobs.length; index++) {
     const job = outcome.skippedJobs[index];
     job.status = 'skipped';
     job.error = outcome.skippedEntries[index]?.reason || 'Kein gültiger Account';
+    _touchJobRev(job);
   }
   return outcome;
 }
@@ -4986,7 +5335,9 @@ async function startUpload(opts) {
   if (!(opts && opts._restoredAutoStart)) cancelStartupQueueAutoStart();
   if (!(opts && opts._autoRetry)) _cancelAutoRetry(true);
   else _cancelAutoRetry(false);
-  uploading = true; // set immediately to prevent double-click race
+  uploading = true;
+  _syncRendererPerfLoop();
+  if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
   updateQueueActionButtons();
   _hydrateMissingJobSizes();
 
@@ -4995,6 +5346,8 @@ async function startUpload(opts) {
     if (hosters.length === 0) {
       await showAppAlert('Bitte mindestens einen Hoster auswählen.');
       uploading = false;
+      _syncRendererPerfLoop();
+      if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
       updateQueueActionButtons();
       return { ok: false, error: 'Bitte mindestens einen Hoster auswählen.' };
     }
@@ -5005,6 +5358,8 @@ async function startUpload(opts) {
   const jobsToStart = queueJobs.filter(automaticStart ? isAutomaticallyStartableQueueJob : isStartableQueueJob);
   if (jobsToStart.length === 0) {
     uploading = false;
+    _syncRendererPerfLoop();
+    if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
     updateQueueActionButtons();
     return { ok: false, error: 'Keine startbaren Jobs vorhanden.' };
   }
@@ -5023,6 +5378,13 @@ async function startUpload(opts) {
       j.remaining = 0;
       j.progress = 0;
       j.uploadId = null;
+      j.statusDetail = null;
+      j.accountId = null;
+      j.failureDetails = null;
+      j.attempt = 0;
+      j.maxAttempts = 0;
+      _clearJobMegaRuntimeFields(j);
+      _touchJobRev(j);
     });
     updateQueueActionButtons();
     renderQueueTable();
@@ -5046,6 +5408,8 @@ async function startUpload(opts) {
       restoreUploadJobStates(originalStates);
       const error = sanitizeUploadControlError(result.error, 'Upload konnte nicht gestartet werden.');
       uploading = false;
+      _syncRendererPerfLoop();
+      if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
       renderQueueTable();
       updateQueueActionButtons();
       updateStatusBar();
@@ -5057,6 +5421,8 @@ async function startUpload(opts) {
       restoreUploadJobStates(originalStates);
       const error = 'Upload wurde nicht bestätigt.';
       uploading = false;
+      _syncRendererPerfLoop();
+      if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
       renderQueueTable();
       updateQueueActionButtons();
       updateStatusBar();
@@ -5064,6 +5430,8 @@ async function startUpload(opts) {
       return { ok: false, error };
     }
     uploading = true;
+    _syncRendererPerfLoop();
+    if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
     if (!(opts && opts._autoRetry)) _cancelAutoRetry(true);
     else _cancelAutoRetry(false);
     if (result?.sourceCleanupFingerprints && window.SourceCleanupPolicy) {
@@ -5079,6 +5447,8 @@ async function startUpload(opts) {
     restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
     restoreUploadJobStates(originalStates);
     uploading = false;
+    _syncRendererPerfLoop();
+    if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
     renderQueueTable();
     updateQueueActionButtons();
     updateStatusBar();
@@ -5095,6 +5465,7 @@ function _markSkippedJobs(result) {
     if (job) {
       job.status = 'skipped';
       job.error = skipped.reason || 'Kein gültiger Account';
+      _touchJobRev(job);
     }
   }
   renderQueueTable();
@@ -5120,6 +5491,10 @@ async function startSelectedUpload(explicitJobs, options = {}) {
       addable.forEach(j => {
         j.status = 'queued'; j.error = null; j.result = null;
         j.bytesUploaded = 0; j.speedKbs = 0; j.progress = 0; j.uploadId = null;
+        j.statusDetail = null; j.accountId = null; j.failureDetails = null;
+        j.attempt = 0; j.maxAttempts = 0; j.remoteResume = null;
+        _clearJobMegaRuntimeFields(j);
+        _touchJobRev(j);
       });
       renderQueueTable();
       let result = null;
@@ -5130,6 +5505,7 @@ async function startSelectedUpload(explicitJobs, options = {}) {
         restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
         restoreUploadJobStates(originalStates);
         renderQueueTable();
+        updateQueueActionButtons();
         const error = sanitizeUploadControlError(err, 'Jobs konnten nicht hinzugefügt werden.');
         if (!options.suppressToast) showCopyToast(error, 6000, 'error');
         return { ok: false, added: 0, started: false, error };
@@ -5149,6 +5525,8 @@ async function startSelectedUpload(explicitJobs, options = {}) {
         restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
         restoreUploadJobStates(originalStates);
         uploading = false;
+        _syncRendererPerfLoop();
+        if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
         updateQueueActionButtons();
         updateStatusBar();
         scopedJobs = addable;
@@ -5158,6 +5536,7 @@ async function startSelectedUpload(explicitJobs, options = {}) {
           restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
           restoreUploadJobStates(originalStates);
           renderQueueTable();
+          updateQueueActionButtons();
           const error = sanitizeUploadControlError(result.error, 'Jobs konnten nicht hinzugefügt werden.');
           if (!options.suppressToast) showCopyToast(error, 6000, 'error');
           return { ok: false, added: 0, started: false, error };
@@ -5168,6 +5547,7 @@ async function startSelectedUpload(explicitJobs, options = {}) {
           uploadStates: originalStates
         });
         renderQueueTable();
+        updateQueueActionButtons();
         if (!outcome.consistent) {
           persistQueueStateSoon();
           const error = 'Jobs konnten nicht eindeutig bestätigt werden.';
@@ -5210,6 +5590,8 @@ async function startSelectedUpload(explicitJobs, options = {}) {
     _cancelAutoRetry(true);
   }
   uploading = true;
+  _syncRendererPerfLoop();
+  if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
   updateQueueActionButtons();
 
   const hosterSourceJobs = fellBackFromActiveBatch ? scopedJobs : explicitJobs;
@@ -5217,7 +5599,13 @@ async function startSelectedUpload(explicitJobs, options = {}) {
     ? [...new Set(hosterSourceJobs.map(j => j.hoster).filter(Boolean))]
     : getSelectedHosters();
   const jobsToStart = scopedJobs.filter(job => isStartableQueueStatus(job.status));
-  if (jobsToStart.length === 0) { uploading = false; updateQueueActionButtons(); return { ok: false, added: 0, started: false, error: 'Keine startbaren Jobs vorhanden.' }; }
+  if (jobsToStart.length === 0) {
+    uploading = false;
+    _syncRendererPerfLoop();
+    if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
+    updateQueueActionButtons();
+    return { ok: false, added: 0, started: false, error: 'Keine startbaren Jobs vorhanden.' };
+  }
   const originalStates = captureUploadJobStates(jobsToStart);
   let cleanupPreparation = { groups: [], rollbackStates: [] };
 
@@ -5231,6 +5619,14 @@ async function startSelectedUpload(explicitJobs, options = {}) {
       j.speedKbs = 0;
       j.progress = 0;
       j.uploadId = null;
+      j.statusDetail = null;
+      j.accountId = null;
+      j.failureDetails = null;
+      j.attempt = 0;
+      j.maxAttempts = 0;
+      j.remoteResume = null;
+      _clearJobMegaRuntimeFields(j);
+      _touchJobRev(j);
     });
     updateQueueActionButtons();
     renderQueueTable();
@@ -5267,6 +5663,8 @@ async function startSelectedUpload(explicitJobs, options = {}) {
       restoreUploadJobStates(originalStates);
       const error = sanitizeUploadControlError(result.error, 'Upload konnte nicht gestartet werden.');
       uploading = false;
+      _syncRendererPerfLoop();
+      if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
       renderQueueTable();
       updateQueueActionButtons();
       updateStatusBar();
@@ -5290,6 +5688,8 @@ async function startSelectedUpload(explicitJobs, options = {}) {
         ? sanitizeUploadControlError(skippedReason, 'Keine Upload-Aufgaben gestartet.')
         : 'Upload wurde nicht bestätigt.';
       uploading = false;
+      _syncRendererPerfLoop();
+      if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
       renderQueueTable();
       updateQueueActionButtons();
       updateStatusBar();
@@ -5302,6 +5702,8 @@ async function startSelectedUpload(explicitJobs, options = {}) {
       return { ok: false, added: 0, started: false, error };
     }
     uploading = true;
+    _syncRendererPerfLoop();
+    if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
     _cancelAutoRetry(true);
     if (result?.sourceCleanupFingerprints && window.SourceCleanupPolicy) {
       window.SourceCleanupPolicy.applyFingerprints(queueJobs, result.sourceCleanupFingerprints);
@@ -5319,6 +5721,8 @@ async function startSelectedUpload(explicitJobs, options = {}) {
     restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
     restoreUploadJobStates(originalStates);
     uploading = false;
+    _syncRendererPerfLoop();
+    if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
     renderQueueTable();
     updateQueueActionButtons();
     updateStatusBar();
@@ -5336,7 +5740,8 @@ async function cancelUpload() {
   _cancelAutoRetry(true);
   await window.api.cancelUpload();
   uploading = false;
-  // Reset all non-finished jobs back to queued state
+  _syncRendererPerfLoop();
+  if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
   for (const job of queueJobs) {
     delete job.automationPaused;
     if (!['done', 'error', 'skipped'].includes(job.status)) {
@@ -5347,6 +5752,9 @@ async function cancelUpload() {
       job.elapsed = 0;
       job.remaining = 0;
       job.error = null;
+      job.statusDetail = null;
+      _clearJobMegaRuntimeFields(job);
+      _touchJobRev(job);
     }
   }
   renderQueueTable();
@@ -5365,6 +5773,9 @@ function handleProgress(data) {
   }
 }
 function _handleProgressImpl(data) {
+  if (data.uploadId && _deletedJobIds.has(data.uploadId)) {
+    return;
+  }
   let job = data.jobId ? _jobIndexById.get(data.jobId) : null;
   if (!job && data.uploadId) job = _jobIndexByUploadId.get(data.uploadId);
   if (!job) {
@@ -5378,9 +5789,9 @@ function _handleProgressImpl(data) {
       _jobIndexByUploadId.set(data.uploadId, job);
     }
   }
+  let isNewJob = false;
   if (!job) {
-    // Don't re-create jobs that were explicitly deleted by the user
-    if ((data.jobId && _deletedJobIds.has(data.jobId)) || (data.uploadId && _deletedJobIds.has(data.uploadId))) {
+    if (data.jobId && _deletedJobIds.has(data.jobId)) {
       return;
     }
     job = {
@@ -5393,19 +5804,22 @@ function _handleProgressImpl(data) {
     };
     queueJobs.push(job);
     indexJob(job);
+    isNewJob = true;
   }
 
-  // Don't regress from terminal states (stale callbacks can arrive after completion)
   if (job.status === 'done' || job.status === 'skipped') return;
 
-  // Update job state
+  const prevStatus = job.status;
+  const prevAutomationPaused = job.automationPaused === true;
+  let persistableChanged = isNewJob || prevStatus !== data.status;
+
   job.status = data.status;
   if (data.status === 'aborted' && data.error === 'Warteschlange angehalten') job.automationPaused = true;
   else if (data.status !== 'queued') delete job.automationPaused;
+  if ((job.automationPaused === true) !== prevAutomationPaused) persistableChanged = true;
   if (data.status !== 'preview') job.interrupted = false;
   job.bytesUploaded = data.bytesUploaded || 0;
   job.bytesTotal = data.bytesTotal || job.bytesTotal;
-  // Track session total bytes (survives removeFromQueueOnDone)
   if (job.bytesTotal > 0 && !_sessionTrackedJobs.has(job.id)) {
     _sessionTotalBytes += job.bytesTotal;
     _sessionTrackedJobs.add(job.id);
@@ -5420,77 +5834,82 @@ function _handleProgressImpl(data) {
   job.maxAttempts = data.maxAttempts || 0;
   job.progress = data.progress || 0;
   job.statusDetail = data.statusDetail || null;
+  const isActiveMegaProgress = (data.status === 'uploading' || data.status === 'getting-server')
+    && (Boolean(data.megaStage) || Boolean(data.megaMode) || _isMegaStatusDetail(data.statusDetail));
+  if (isActiveMegaProgress) {
+    if (typeof data.megaStage === 'string') job.megaStage = data.megaStage;
+    else delete job.megaStage;
+    if (typeof data.megaMode === 'string') job.megaMode = data.megaMode;
+    else delete job.megaMode;
+    if (typeof data.activeProxies === 'number') job.activeProxies = data.activeProxies;
+    else delete job.activeProxies;
+    const megaBps = Number(data.megaSpeedBytesPerSec ?? data.megaSpeedBps);
+    if (Number.isFinite(megaBps) && megaBps >= 0) job.megaSpeedBytesPerSec = megaBps;
+    else delete job.megaSpeedBytesPerSec;
+    if (typeof data.directSlots === 'number') job.directSlots = data.directSlots;
+    else delete job.directSlots;
+    if (typeof data.proxySlots === 'number') job.proxySlots = data.proxySlots;
+    else delete job.proxySlots;
+  } else {
+    _clearJobMegaRuntimeFields(job);
+  }
   if (Object.prototype.hasOwnProperty.call(data, 'remoteJobMeta')) {
     job.remoteResume = data.remoteJobMeta || null;
-    persistQueueStateSoon();
+    persistableChanged = true;
   }
-  // Track which account the backend is currently using so the status cell
-  // can display "Primär" vs "Fallback #N" during rotation.
   if (data.accountId) job.accountId = data.accountId;
   if (data.accountId && data.hoster) {
     const status = accountStatuses[data.accountId] || { status: 'unchecked', message: '' };
     if (data.status === 'done') accountStatuses[data.accountId] = { ...status, status: 'ok', message: 'Letzter Upload erfolgreich', lastSuccessAt: new Date().toISOString() };
-    else if (data.status === 'error') accountStatuses[data.accountId] = { ...status, status: 'error', message: data.error || 'Letzter Upload fehlgeschlagen', lastFailureAt: new Date().toISOString() };
+    else if (data.status === 'error' && data.isMegaStageError !== true) accountStatuses[data.accountId] = { ...status, status: 'error', message: data.error || 'Letzter Upload fehlgeschlagen', lastFailureAt: new Date().toISOString() };
   }
   if (data.uploadId) {
     job.uploadId = data.uploadId;
     _jobIndexByUploadId.set(data.uploadId, job);
   }
+  _touchJobRev(job);
 
   maybeAddSessionFile(job);
 
-  // Track session uploaded bytes (survives removeFromQueueOnDone)
   if (job.status === 'done' && !_sessionDoneJobs.has(job.id)) {
     _sessionUploadedBytes += job.bytesTotal || 0;
     _sessionDoneJobs.add(job.id);
   }
 
-  // Track completed uploads so they don't get re-queued after removal
   if (job.status === 'done') {
     if (window.SourceCleanupPolicy) window.SourceCleanupPolicy.markCompleted(queueJobs, job, 'win32');
     _completedUploadKeys.add(`${job.file}|${job.hoster}`);
     recordSessionAutomationCompletion(job);
   }
 
-  // Remove finished jobs from queue if setting is enabled. Coalesce the
-  // actual array filter into one microtask: a burst of 500 done events
-  // would otherwise fire 500 individual O(N) filters = O(N²) work, visible
-  // as a brief UI freeze when a big batch finishes. Index/selection are
-  // updated synchronously so subsequent lookups see the right state — only
-  // the array rewrite is deferred.
   if (job.status === 'done' && config.globalSettings && config.globalSettings.removeFromQueueOnDone) {
     removeJobFromIndex(job, true);
     selectedJobIds.delete(job.id);
     if (_doneRemovalCoalescer) {
       _doneRemovalCoalescer.add(job.id);
     } else {
-      // Legacy slow path: immediate filter when the lib script didn't load.
       queueJobs = queueJobs.filter(j => j !== job);
     }
   }
 
-  // Status changes (done/error/etc) get one coalesced update per frame so a
-  // burst of 500 parallel jobs flipping state doesn't fire 2000 sync DOM
-  // updates. Ongoing uploading progress is throttled at 200ms.
   if (data.status === 'uploading') {
     scheduleThrottledUIUpdate();
   } else {
     scheduleStatusChangeUpdate();
   }
-  persistQueueStateSoon();
+  if (persistableChanged || data.status === 'done' || data.status === 'error' || data.status === 'aborted' || data.status === 'queued' || data.status === 'preview' || data.status === 'skipped') {
+    persistQueueStateSoon();
+  }
 }
 
 function handleBatchDone(summary) {
   sessionAutomationCompletions.clear();
   invalidateAutomationEvidenceSnapshot();
   uploading = pendingUploadStartCount > 0;
+  _syncRendererPerfLoop();
+  if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
   applySummaryResults(summary);
-  _deletedJobIds.clear(); // Free memory — stale IDs no longer needed after batch completes
-  // Prune session-stats sets to current queue contents. Without this, IDs
-  // of jobs that were removed from queueJobs (via removeFromQueueOnDone
-  // or the cap-prune below) live forever in these sets — small leak per
-  // entry, real over weeks of use. _completedUploadKeys is intentionally
-  // kept (it's the dedup against re-queueing the same file).
+  _deletedJobIds.clear();
   if (_sessionTrackedJobs.size > 0 || _sessionDoneJobs.size > 0) {
     const aliveIds = new Set();
     for (const j of queueJobs) aliveIds.add(j.id);
@@ -5498,7 +5917,6 @@ function handleBatchDone(summary) {
     for (const id of _sessionDoneJobs) if (!aliveIds.has(id)) _sessionDoneJobs.delete(id);
   }
 
-  // Reset aborted jobs back to queued so they can be restarted
   for (const job of queueJobs) {
     if (job.status === 'aborted') {
       job.status = 'queued';
@@ -5508,6 +5926,9 @@ function handleBatchDone(summary) {
       job.elapsed = 0;
       job.remaining = 0;
       job.error = null;
+      job.statusDetail = null;
+      _clearJobMegaRuntimeFields(job);
+      _touchJobRev(job);
     }
   }
 
@@ -5605,6 +6026,10 @@ function _scheduleAutoRetryIfNeeded() {
     for (const j of jobs) {
       j.status = 'queued'; j.error = null; j.result = null;
       j.bytesUploaded = 0; j.speedKbs = 0; j.progress = 0; j.uploadId = null;
+      j.statusDetail = null; j.accountId = null; j.failureDetails = null;
+      j.attempt = 0; j.maxAttempts = 0; j.remoteResume = null;
+      _clearJobMegaRuntimeFields(j);
+      _touchJobRev(j);
     }
     renderQueueTable();
     startUpload({ _autoRetry: true });
@@ -5740,6 +6165,14 @@ function _retryFailedFromBuckets(buckets, transientOnly) {
       job.bytesUploaded = 0;
       job.error = null;
       job.result = null;
+      job.statusDetail = null;
+      job.accountId = null;
+      job.failureDetails = null;
+      job.attempt = 0;
+      job.maxAttempts = 0;
+      job.remoteResume = null;
+      _clearJobMegaRuntimeFields(job);
+      _touchJobRev(job);
       jobsToRetry.push(job);
     }
   }
@@ -5765,8 +6198,8 @@ function _handleStatsImpl(data) {
     elapsed: data.elapsed || 0,
     activeJobs: data.activeJobs || 0
   };
-  updateStatusBar();
-  updateStatsPanel();
+  _scheduleUiFlush({ stats: true }, false);
+  if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
 
   if (data.state === 'uploading' && (data.activeJobs || 0) > 0) {
     _maybeLogRendererPerf(data.activeJobs);
@@ -5890,56 +6323,64 @@ async function copyJobLogToClipboard() {
   try { await window.api.copyToClipboard(body.textContent); showCopyToast('Log in Zwischenablage'); } catch {}
 }
 
-// --- Retry ---
 async function retrySelectedJobs() {
   _normalizeQueueSelectionToVisible();
-  const retryJobs = [];
-  // Build a Set for O(1) selectedFiles dedup below.
+  const retryJobs = queueJobs.filter(j => selectedJobIds.has(j.id) && ['error', 'done', 'aborted', 'skipped'].includes(j.status));
+  if (retryJobs.length === 0) return;
+
+  const rollbackStates = captureUploadJobStates(retryJobs);
   const existingFilePaths = new Set();
   for (const f of selectedFiles) existingFilePaths.add(f.path);
 
-  queueJobs.forEach(j => {
-    if (selectedJobIds.has(j.id) && ['error', 'done', 'aborted', 'skipped'].includes(j.status)) {
-      // Invalidate the old uploadId: retire the index entry and mark it so
-      // any late progress event from the previous (cancelled/completed)
-      // upload can't overwrite the freshly-reset state.
-      if (j.uploadId) {
-        _jobIndexByUploadId.delete(j.uploadId);
-        _deletedJobIds.add(j.uploadId);
-      }
-      j.status = uploading ? 'queued' : 'preview';
-      j.error = null;
-      j.result = null;
-      j.bytesUploaded = 0;
-      j.speedKbs = 0;
-      j.elapsed = 0;
-      j.remaining = 0;
-      j.progress = 0;
-      j.uploadId = null;
-      retryJobs.push(j);
-      if (!existingFilePaths.has(j.file)) {
-        selectedFiles.push({ path: j.file, name: j.fileName, size: j.bytesTotal });
-        existingFilePaths.add(j.file);
-      }
-    }
-  });
-  if (retryJobs.length === 0) return;
+  const removedCompletedKeys = [];
+  const removedSuppressedKeys = [];
   for (const j of retryJobs) {
+    if (j.uploadId) {
+      _jobIndexByUploadId.delete(j.uploadId);
+      _deletedJobIds.add(j.uploadId);
+    }
+    j.status = uploading ? 'queued' : 'preview';
+    j.error = null;
+    j.result = null;
+    j.bytesUploaded = 0;
+    j.speedKbs = 0;
+    j.elapsed = 0;
+    j.remaining = 0;
+    j.progress = 0;
+    j.uploadId = null;
+    j.statusDetail = null;
+    j.accountId = null;
+    j.failureDetails = null;
+    j.attempt = 0;
+    j.maxAttempts = 0;
+    j.remoteResume = null;
+    _clearJobMegaRuntimeFields(j);
+    _touchJobRev(j);
+    if (j.file && j.sourceType !== 'mega' && !String(j.file).startsWith('mega://') && !existingFilePaths.has(j.file)) {
+      selectedFiles.push({ path: j.file, name: j.fileName, size: j.bytesTotal });
+      existingFilePaths.add(j.file);
+    }
     if (j.file && j.hoster) {
-      _completedUploadKeys.delete(`${j.file}|${j.hoster}`);
-      _suppressedPreviewKeys.delete(`${j.file}|${j.hoster}`);
+      const key = `${j.file}|${j.hoster}`;
+      if (_completedUploadKeys.delete(key)) removedCompletedKeys.push(key);
+      if (_suppressedPreviewKeys.delete(key)) removedSuppressedKeys.push(key);
     }
   }
 
-  // Select the retry jobs and start them immediately.
-  // No renderQueueTable / updateQueueActionButtons / updateStatusBar here:
-  // startSelectedUpload() runs the exact same trio right after, and at 500+
-  // jobs the double render freezes the UI for multiple seconds.
   selectedJobIds.clear();
   retryJobs.forEach(j => selectedJobIds.add(j.id));
   selectionAnchorJobId = retryJobs[0]?.id || null;
+  const startResult = await startSelectedUpload(retryJobs);
+  if (!startResult || startResult.ok !== true) {
+    const toRestore = retryJobs.filter(j => j.status !== 'skipped');
+    restoreUploadJobStates(rollbackStates, toRestore);
+    for (const key of removedCompletedKeys) _completedUploadKeys.add(key);
+    for (const key of removedSuppressedKeys) _suppressedPreviewKeys.add(key);
+    renderQueueTable();
+    updateQueueActionButtons();
+    updateStatusBar();
+  }
   persistQueueStateSoon();
-  await startSelectedUpload(retryJobs);
 }
 
 async function abortSelectedJobs() {
@@ -5954,11 +6395,17 @@ async function abortSelectedJobs() {
       job.error = 'Abgebrochen';
       job.progress = 0;
       job.uploadId = null;
+      job.statusDetail = null;
+      _clearJobMegaRuntimeFields(job);
+      _touchJobRev(job);
     } else if (['queued', 'getting-server', 'uploading', 'retrying'].includes(job.status)) {
       activeJobIds.push(job.id);
       job.status = 'aborted';
       job.error = 'Abgebrochen';
       job.progress = 0;
+      job.statusDetail = null;
+      _clearJobMegaRuntimeFields(job);
+      _touchJobRev(job);
     }
   });
 
@@ -6009,6 +6456,7 @@ function moveSelectedJobs(direction) {
 
   rebuildJobIndex();
   renderQueueTable();
+  updateQueueActionButtons();
   updateStatusBar();
   persistQueueStateSoon(true);
 }
@@ -6105,17 +6553,23 @@ function applySummaryResults(summary) {
         job.progress = 1;
         job.bytesUploaded = job.bytesTotal || file.size || 0;
         job.failureDetails = null;
+        job.statusDetail = null;
       } else if (result.status === 'aborted') {
         job.status = 'aborted';
         job.error = result.error || 'Abgebrochen';
+        job.statusDetail = null;
       } else if (result.status === 'error') {
         job.status = 'error';
         job.error = result.error || 'Fehlgeschlagen';
         job.failureDetails = result.failureDetails || job.failureDetails || null;
+        job.statusDetail = null;
       } else if (result.status === 'skipped') {
         job.status = 'skipped';
         job.error = result.error || 'Übersprungen';
+        job.statusDetail = null;
       }
+      _clearJobMegaRuntimeFields(job);
+      _touchJobRev(job);
       maybeAddSessionFile(job);
     }
   }
@@ -6137,7 +6591,9 @@ function _computeQueueStats() {
 
 function _setSidebarCount(id, value) {
   const element = document.getElementById(id);
-  if (element) element.textContent = Number(value || 0).toLocaleString(getUiLocale());
+  if (!element) return;
+  const text = _formatUiInteger(value);
+  if (element.textContent !== text) element.textContent = text;
 }
 
 function _syncSidebarIndicator(button, immediate = false) {
@@ -6241,25 +6697,41 @@ function resetQueueFilters() {
   renderQueueTable();
 }
 
+let _cachedEnabledAccountCount = null;
+function _invalidateEnabledAccountCount() {
+  _cachedEnabledAccountCount = null;
+}
+function _getEnabledAccountCount() {
+  if (_cachedEnabledAccountCount === null) {
+    _cachedEnabledAccountCount = getAccountsWithCredsFlat().filter(({ account }) => account.enabled !== false).length;
+  }
+  return _cachedEnabledAccountCount;
+}
+
 function syncQueueHosterFilterOptions() {
   const select = document.getElementById('queueHosterFilter');
   if (!select) return;
-  const names = [...new Set(queueJobs.map(job => job.hoster).filter(Boolean))].sort(_collatorSimple.compare);
+  const hosterSet = new Set();
+  for (let i = 0; i < queueJobs.length; i++) {
+    const h = queueJobs[i].hoster;
+    if (h) hosterSet.add(h);
+  }
+  const names = Array.from(hosterSet).sort(_collatorSimple.compare);
+  const sig = `${uiLocalizer.getLanguage()}|${names.join('|')}`;
+  if (sig === _lastQueueHosterFilterSig) return;
+  _lastQueueHosterFilterSig = sig;
   const current = select.value;
-  select.innerHTML = `<option value="">Alle Hoster</option>${names.map(name => `<option value="${escapeAttr(name)}">${escapeHtml(getHosterLabel(name))}</option>`).join('')}`;
+  const allLabel = escapeHtml(localizeUiText('Alle Hoster'));
+  select.innerHTML = `<option value="">${allLabel}</option>${names.map(name => `<option value="${escapeAttr(name)}">${escapeHtml(getHosterLabel(name))}</option>`).join('')}`;
   select.value = names.includes(current) ? current : '';
   queueHosterFilter = select.value;
   syncQueueFilterResetAction();
 }
 
 function updateUploadSidebarSummary(stats = _computeQueueStats()) {
-  let waiting = 0;
-  let active = 0;
-  for (const job of queueJobs) {
-    if (job.status === 'preview' || job.status === 'queued') waiting++;
-    else if (job.status === 'uploading' || job.status === 'getting-server' || job.status === 'retrying') active++;
-  }
-  const accountCount = getAccountsWithCredsFlat().filter(({ account }) => account.enabled !== false).length;
+  const active = stats.inProgress;
+  const waiting = Math.max(0, stats.remaining - stats.inProgress);
+  const accountCount = _getEnabledAccountCount();
   _setSidebarCount('uploadSidebarAllCount', stats.total);
   _setSidebarCount('uploadSidebarActiveCount', active);
   _setSidebarCount('uploadSidebarWaitingCount', waiting);
@@ -6282,6 +6754,7 @@ function updateAccountSidebarSummary(allAccounts = getAllAccountsFlat()) {
     else if (category === 'error') error++;
     else warning++;
   }
+  _cachedEnabledAccountCount = availableAccounts;
   _setSidebarCount('accountsSidebarAllCount', allAccounts.length);
   _setSidebarCount('accountsSidebarReadyCount', ready);
   _setSidebarCount('accountsSidebarWarningCount', warning);
@@ -6384,36 +6857,63 @@ function _setUploadTelemetryText(id, value) {
   const element = document.getElementById(id);
   if (!element) return;
   const text = String(value);
-  element.textContent = text;
-  element.setAttribute('aria-label', text);
+  if (element.textContent !== text) element.textContent = text;
+  if (element.getAttribute('aria-label') !== text) element.setAttribute('aria-label', text);
 }
 
 function _setRollingUploadMetric(id, value) {
   const element = document.getElementById(id);
   if (!element) return;
   const numericValue = Number(value) || 0;
-  const nextText = numericValue.toLocaleString(getUiLocale());
-  element.dataset.compactValue = String(nextText.length > 6);
-  element.dataset.wideValue = String(nextText.length > 9);
+  const nextText = _formatUiInteger(numericValue);
+  const compactStr = String(nextText.length > 6);
+  const wideStr = String(nextText.length > 9);
+  if (element.dataset.compactValue !== compactStr) element.dataset.compactValue = compactStr;
+  if (element.dataset.wideValue !== wideStr) element.dataset.wideValue = wideStr;
   const previousValue = Number(element.dataset.numericValue) || 0;
+  const previousText = element.getAttribute('aria-label');
   if (previousValue === numericValue) {
-    const previousText = element.getAttribute('aria-label');
-    element.setAttribute('aria-label', nextText);
-    if (previousText !== null && previousText !== nextText) {
+    if (previousText !== nextText) {
+      element.setAttribute('aria-label', nextText);
+      if (previousText !== null) {
+        if (element.children.length > 1) {
+          element.querySelectorAll(':scope > span').forEach(span => span.getAnimations().forEach(animation => animation.cancel()));
+          const settled = document.createElement('span');
+          settled.textContent = nextText;
+          element.replaceChildren(settled);
+        } else if (element.firstElementChild) {
+          element.firstElementChild.textContent = nextText;
+        } else {
+          element.textContent = nextText;
+        }
+        if (element.dataset.direction !== 'none') element.dataset.direction = 'none';
+      }
+    }
+    return;
+  }
+
+  if (uploading) {
+    element.dataset.numericValue = String(numericValue);
+    if (element.dataset.direction !== 'none') element.dataset.direction = 'none';
+    if (previousText !== nextText) element.setAttribute('aria-label', nextText);
+    if (element.children.length > 1) {
       element.querySelectorAll(':scope > span').forEach(span => span.getAnimations().forEach(animation => animation.cancel()));
       const settled = document.createElement('span');
       settled.textContent = nextText;
       element.replaceChildren(settled);
-      element.dataset.direction = 'none';
+    } else if (element.firstElementChild) {
+      if (element.firstElementChild.textContent !== nextText) element.firstElementChild.textContent = nextText;
+    } else {
+      if (element.textContent !== nextText) element.textContent = nextText;
     }
     return;
   }
 
   const direction = numericValue > previousValue ? 'up' : 'down';
-  const previousText = element.getAttribute('aria-label') || previousValue.toLocaleString(getUiLocale());
+  const prevDisplay = previousText || _formatUiInteger(previousValue);
   const outgoing = document.createElement('span');
   const incoming = document.createElement('span');
-  outgoing.textContent = previousText;
+  outgoing.textContent = prevDisplay;
   incoming.textContent = nextText;
   outgoing.className = 'upload-rolling-outgoing';
   incoming.className = 'upload-rolling-incoming';
@@ -6452,11 +6952,55 @@ function updateUploadSpeedDisplays() {
   _setUploadTelemetryText('uploadSpeedValue', text);
 }
 
+let _sparklineCanvasWidth = 0;
+let _sparklineCanvasHeight = 0;
+let _sparklineStrokeColor = '';
+let _sparklineInitialized = false;
+
+function _refreshSparklineStrokeColor() {
+  _sparklineStrokeColor = window.getComputedStyle(document.documentElement).getPropertyValue('--success').trim() || '#75d39b';
+}
+
+function _measureSparklineCanvas(canvas) {
+  if (!canvas) return;
+  const w = canvas.clientWidth;
+  const h = canvas.clientHeight;
+  if (w > 0 && h > 0) {
+    _sparklineCanvasWidth = w;
+    _sparklineCanvasHeight = h;
+  }
+}
+
+function _shouldRunSparklineTimer() {
+  if (document.hidden) return false;
+  if (uploading || (lastUploadStats.globalSpeedKbs || 0) > 0) return true;
+  return uploadSpeedState.history.some(v => v > 0);
+}
+
+function _syncUploadSpeedSparklineTimer() {
+  if (!_sparklineInitialized) return;
+  const active = _shouldRunSparklineTimer();
+  if (active) {
+    if (uploadSpeedTimer === null) {
+      updateUploadSpeedSparkline();
+      uploadSpeedTimer = window.setInterval(updateUploadSpeedSparkline, 250);
+    }
+  } else if (uploadSpeedTimer !== null) {
+    window.clearInterval(uploadSpeedTimer);
+    uploadSpeedTimer = null;
+    updateUploadSpeedDisplays();
+    drawUploadSpeedSparkline();
+  }
+}
+
 function drawUploadSpeedSparkline() {
   const canvas = document.getElementById('uploadSpeedCanvas');
   if (!canvas) return;
-  const width = canvas.clientWidth;
-  const height = canvas.clientHeight;
+  if (_sparklineCanvasWidth <= 0 || _sparklineCanvasHeight <= 0) {
+    _measureSparklineCanvas(canvas);
+  }
+  const width = _sparklineCanvasWidth;
+  const height = _sparklineCanvasHeight;
   if (width <= 0 || height <= 0) return;
   const scale = Math.max(1, window.devicePixelRatio || 1);
   const pixelWidth = Math.round(width * scale);
@@ -6468,7 +7012,6 @@ function drawUploadSpeedSparkline() {
   const context = canvas.getContext('2d');
   context.setTransform(scale, 0, 0, scale, 0, 0);
   context.clearRect(0, 0, width, height);
-  document.querySelector('.upload-speed-baseline')?.remove();
   const values = uploadSpeedState.history;
   if (values.length < 2) return;
   const maximum = Math.max(1, ...values);
@@ -6494,7 +7037,8 @@ function drawUploadSpeedSparkline() {
     if (index === 0) context.moveTo(x, y(value));
     else context.lineTo(x, y(value));
   });
-  context.strokeStyle = window.getComputedStyle(document.documentElement).getPropertyValue('--success').trim() || '#75d39b';
+  if (!_sparklineStrokeColor) _refreshSparklineStrokeColor();
+  context.strokeStyle = _sparklineStrokeColor;
   context.lineWidth = 1.5;
   context.lineJoin = 'round';
   context.lineCap = 'round';
@@ -6506,14 +7050,58 @@ function updateUploadSpeedSparkline() {
   window.SpeedHistory.updateSpeedHistory(uploadSpeedState, speedKbs * 1000);
   updateUploadSpeedDisplays();
   drawUploadSpeedSparkline();
+  if (uploadSpeedTimer !== null && !_shouldRunSparklineTimer()) {
+    window.clearInterval(uploadSpeedTimer);
+    uploadSpeedTimer = null;
+  }
 }
 
 function initUploadSpeedSparkline() {
-  if (uploadSpeedTimer !== null) return;
+  if (_sparklineInitialized) return;
+  _sparklineInitialized = true;
+  document.querySelector('.upload-speed-baseline')?.remove();
+  _refreshSparklineStrokeColor();
+  const canvas = document.getElementById('uploadSpeedCanvas');
+  if (canvas) {
+    _measureSparklineCanvas(canvas);
+    if (typeof window.ResizeObserver !== 'undefined') {
+      new window.ResizeObserver(entries => {
+        const rect = entries[0]?.contentRect;
+        if (rect && rect.width > 0 && rect.height > 0) {
+          _sparklineCanvasWidth = rect.width;
+          _sparklineCanvasHeight = rect.height;
+          drawUploadSpeedSparkline();
+        }
+      }).observe(canvas);
+    }
+  }
+  if (typeof window.MutationObserver !== 'undefined') {
+    new window.MutationObserver(() => {
+      _refreshSparklineStrokeColor();
+      drawUploadSpeedSparkline();
+    }).observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });
+  }
+  if (typeof window.matchMedia === 'function') {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', () => {
+        _refreshSparklineStrokeColor();
+        drawUploadSpeedSparkline();
+      });
+    }
+  }
   updateUploadSpeedSparkline();
-  uploadSpeedTimer = window.setInterval(updateUploadSpeedSparkline, 250);
-  window.addEventListener('resize', drawUploadSpeedSparkline);
-  window.addEventListener('beforeunload', () => window.clearInterval(uploadSpeedTimer), { once: true });
+  _syncUploadSpeedSparklineTimer();
+  window.addEventListener('resize', () => {
+    _measureSparklineCanvas(document.getElementById('uploadSpeedCanvas'));
+    drawUploadSpeedSparkline();
+  });
+  window.addEventListener('beforeunload', () => {
+    if (uploadSpeedTimer !== null) {
+      window.clearInterval(uploadSpeedTimer);
+      uploadSpeedTimer = null;
+    }
+  }, { once: true });
 }
 
 function setApplicationVersion(version) {
@@ -7014,6 +7602,490 @@ function bindCloudDropBridgeClearTokenButton(btn) {
   });
 }
 
+let megaProxyTestBusy = false;
+let megaProxyLastTestResult = null;
+let megaProxyLastServerIp = '';
+let megaProxyLastFeedback = null;
+
+function _normalizeMegaDownloadMode(value, legacySmartProxyEnabled) {
+  if (value === 'auto' || value === 'proxy-swarm' || value === 'hybrid' || value === 'direct-only') {
+    return value;
+  }
+  return legacySmartProxyEnabled === false ? 'direct-only' : 'auto';
+}
+
+function _getMegaDownloadModeHint(mode) {
+  if (mode === 'proxy-swarm') return 'Lädt alle Dateien gebündelt über den Proxy-Schwarm ohne Direkt-Limit.';
+  if (mode === 'hybrid') return 'Kombiniert Direkt-Verbindung und Proxy-Schwarm gleichzeitig für maximale Geschwindigkeit.';
+  if (mode === 'direct-only') return 'Nutzt ausschließlich die direkte Verbindung ohne Proxys.';
+  return 'Startet direkt und wechselt bei Mega 509 automatisch auf den Proxy-Schwarm.';
+}
+
+function _formatMegaDecimal(value, decimals = 1) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return '0';
+  return new Intl.NumberFormat(getUiLocale(), {
+    minimumFractionDigits: decimals,
+    maximumFractionDigits: decimals
+  }).format(num);
+}
+
+function _countDraftProxyLines(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) return 0;
+  let count = 0;
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('#') && !/^#\s*https?:\/\//i.test(trimmed)) continue;
+    count++;
+  }
+  return count;
+}
+
+function _getMegaCustomProxyCount(megaCfg) {
+  const src = megaCfg && typeof megaCfg === 'object' ? megaCfg : {};
+  return Math.max(0, Number(src.customProxyCount ?? src.customProxiesCount ?? 0) || 0);
+}
+
+function _setMegaProxyFeedback(tone, text) {
+  const cleanText = typeof text === 'string' ? text.trim() : '';
+  megaProxyLastFeedback = cleanText ? { tone: tone || 'error', text: cleanText } : null;
+  const feedbackEl = document.getElementById('megaProxyTestFeedback');
+  if (!feedbackEl) return;
+  if (!cleanText) {
+    feedbackEl.hidden = true;
+    feedbackEl.textContent = '';
+    delete feedbackEl.dataset.tone;
+    return;
+  }
+  feedbackEl.hidden = false;
+  feedbackEl.dataset.tone = tone || 'error';
+  feedbackEl.textContent = cleanText;
+}
+
+function _syncMegaProxyCardState(megaCfgOverride) {
+  const card = document.getElementById('megaProxyCard');
+  if (!card) return;
+  const megaCfg = (megaCfgOverride && typeof megaCfgOverride === 'object')
+    ? megaCfgOverride
+    : (config?.globalSettings?.mega || {});
+  const modeSelect = document.getElementById('megaDownloadMode');
+  const mode = _normalizeMegaDownloadMode(
+    modeSelect ? modeSelect.value : megaCfg.downloadMode,
+    megaCfg.smartProxyEnabled
+  );
+  card.dataset.mode = mode;
+
+  const modeHintEl = document.getElementById('megaDownloadModeHint');
+  if (modeHintEl) modeHintEl.textContent = _getMegaDownloadModeHint(mode);
+
+  const stateEl = document.getElementById('megaProxyState');
+  const stateTextEl = document.getElementById('megaProxyStateText');
+  if (stateEl && stateTextEl && !megaProxyTestBusy && !megaProxyLastTestResult) {
+    if (mode === 'direct-only') {
+      stateEl.dataset.state = 'disabled';
+      stateTextEl.textContent = 'Nur Direkt';
+    } else {
+      stateEl.dataset.state = 'idle';
+      stateTextEl.textContent = 'Bereit';
+    }
+  }
+
+  const savedCount = _getMegaCustomProxyCount(megaCfg);
+  const proxiesInput = document.getElementById('megaCustomProxiesInput');
+  const proxiesActionFlag = document.getElementById('megaCustomProxiesActionFlag');
+  const savedMetaEl = document.getElementById('megaProxySavedMeta');
+  const clearProxiesBtn = document.getElementById('megaClearCustomProxiesBtn');
+  const proxiesAction = proxiesActionFlag ? proxiesActionFlag.value : 'keep';
+  const draftRaw = proxiesInput ? proxiesInput.value : '';
+  const draftCount = _countDraftProxyLines(draftRaw);
+
+  if (savedMetaEl) {
+    if (proxiesAction === 'clear') {
+      savedMetaEl.dataset.saved = 'false';
+      savedMetaEl.textContent = 'Wird beim Speichern geleert';
+    } else if (draftCount > 0) {
+      savedMetaEl.dataset.saved = 'true';
+      savedMetaEl.textContent = `${_formatUiInteger(draftCount)} ${draftCount === 1 ? 'Proxy' : 'Proxys'} bereit zum Speichern`;
+    } else if (savedCount > 0) {
+      savedMetaEl.dataset.saved = 'true';
+      savedMetaEl.textContent = `Gespeichert (${_formatUiInteger(savedCount)} ${savedCount === 1 ? 'Proxy' : 'Proxys'})`;
+    } else {
+      savedMetaEl.dataset.saved = 'false';
+      savedMetaEl.textContent = 'Keine eigene Liste gespeichert';
+    }
+  }
+
+  if (proxiesInput) {
+    if (proxiesAction === 'clear') {
+      proxiesInput.placeholder = 'Wird beim Speichern geleert';
+    } else if (savedCount > 0) {
+      proxiesInput.placeholder = savedCount === 1
+        ? '1 Proxy verschlüsselt gespeichert - leer lassen zum Behalten oder neue Liste einfügen'
+        : `${_formatUiInteger(savedCount)} Proxys verschlüsselt gespeichert - leer lassen zum Behalten oder neue Liste einfügen`;
+    } else {
+      proxiesInput.placeholder = 'user:pass@ip:port\nip:port:user:pass\nhttp://ip:port\nsocks5://user:pass@ip:port';
+    }
+  }
+
+  if (clearProxiesBtn) {
+    const canClear = savedCount > 0 || draftRaw.trim().length > 0;
+    clearProxiesBtn.hidden = !canClear;
+    clearProxiesBtn.disabled = proxiesAction === 'clear';
+  }
+
+  const mddBtn = document.getElementById('megaImportMddProxiesBtn');
+  if (mddBtn) {
+    const mddDetected = megaCfg.mddProxyListDetected === true || megaCfg.hasMddProxyList === true;
+    const mddCount = Math.max(0, Number(megaCfg.mddProxyListCount) || 0);
+    mddBtn.hidden = !(mddDetected && mddCount > 0);
+    if (mddDetected && mddCount > 0) {
+      mddBtn.textContent = `MDD-Proxys übernehmen (${_formatUiInteger(mddCount)})`;
+    }
+  }
+
+  const urlInput = document.getElementById('megaCustomProxyUrlInput');
+  const urlActionFlag = document.getElementById('megaCustomProxyUrlActionFlag');
+  const clearUrlBtn = document.getElementById('megaClearCustomProxyUrlBtn');
+  const hasUrl = megaCfg.hasCustomProxyUrl === true;
+  const maskedUrl = String(megaCfg.customProxyUrlMasked || megaCfg.customProxyUrlHost || '').trim();
+  const urlAction = urlActionFlag ? urlActionFlag.value : 'keep';
+
+  if (urlInput) {
+    if (urlAction === 'clear') {
+      urlInput.placeholder = 'Wird beim Speichern entfernt';
+    } else if (hasUrl) {
+      urlInput.placeholder = maskedUrl
+        ? `Gespeichert: ${maskedUrl} (leer lassen zum Behalten)`
+        : 'Gespeichert (leer lassen zum Behalten)';
+    } else {
+      urlInput.placeholder = 'https://proxy-anbieter.beispiel/download/proxies.txt';
+    }
+  }
+
+  if (clearUrlBtn) {
+    clearUrlBtn.hidden = !hasUrl;
+    clearUrlBtn.disabled = urlAction === 'clear';
+  }
+}
+
+function renderMegaProxyTestResult(result) {
+  megaProxyLastTestResult = result || null;
+  const stateEl = document.getElementById('megaProxyState');
+  const stateTextEl = document.getElementById('megaProxyStateText');
+  const summaryEl = document.getElementById('megaProxyTestSummary');
+  const gridEl = document.getElementById('megaProxyTestGrid');
+  const activeEl = document.getElementById('megaProxyMetricActive');
+  const speedEl = document.getElementById('megaProxyMetricSpeed');
+  const bundledEl = document.getElementById('megaProxyMetricBundled');
+  const topLaneEl = document.getElementById('megaProxyMetricTopLane');
+  const blocked509El = document.getElementById('megaProxyMetric509');
+  const blocked509SubEl = document.getElementById('megaProxyMetric509Sub');
+  const warningEl = document.getElementById('megaProxyWhitelistWarning');
+  const warningTextEl = document.getElementById('megaProxyWhitelistWarningText');
+  const copyIpBtn = document.getElementById('megaCopyServerIpBtn');
+  if (!summaryEl || !gridEl) return;
+
+  if (!result) {
+    summaryEl.textContent = 'Noch nicht geprüft';
+    gridEl.hidden = true;
+    if (warningEl) warningEl.hidden = true;
+    megaProxyLastServerIp = '';
+    _syncMegaProxyCardState();
+    return;
+  }
+
+  if (result.aborted) {
+    summaryEl.textContent = 'Proxy-Test abgebrochen.';
+    gridEl.hidden = true;
+    if (warningEl) warningEl.hidden = true;
+    megaProxyLastServerIp = '';
+    if (stateEl && stateTextEl) {
+      const mode = document.getElementById('megaDownloadMode')?.value || 'auto';
+      stateEl.dataset.state = mode === 'direct-only' ? 'disabled' : 'idle';
+      stateTextEl.textContent = mode === 'direct-only' ? 'Nur Direkt' : 'Bereit';
+    }
+    return;
+  }
+
+  const tested = Math.max(0, Number(result.tested) || 0);
+  const active = Math.max(0, Number(result.active) || 0);
+  const avgMbps = Number(result.avgMbps ?? result.avgSpeedMbps ?? 0) || 0;
+  const slotsInput = parseInt(document.getElementById('megaProxyMaxParallelSlots')?.value || '32', 10);
+  const slots = Math.max(4, Math.min(64, Number(result.effectiveSlots) || (Number.isFinite(slotsInput) ? slotsInput : 32)));
+  const estimatedBundled = Number(result.estimatedBundledMbps) || (avgMbps > 0 ? avgMbps * Math.min(slots, active || slots) : 0);
+  const topLaneCount = Math.max(0, Number(result.topLaneCount) || 0);
+  const banned509 = Math.max(0, Number(result.banned509 ?? result.blocked509 ?? 0) || 0);
+  const authFailed = Math.max(0, Number(result.authFailed) || 0);
+  const authError = result.authErrorDetected === true || result.whitelistWarning === true || authFailed > 0;
+  const publicIp = String(result.publicIp || result.serverPublicIp || '').trim();
+  const durationMs = Math.max(0, Number(result.durationMs) || 0);
+  const errMsg = typeof result.error === 'string' ? result.error.trim() : '';
+
+  if (result.ok === false && tested === 0 && !authError) {
+    summaryEl.textContent = 'Proxy-Test fehlgeschlagen';
+    gridEl.hidden = true;
+    if (warningEl) warningEl.hidden = true;
+    megaProxyLastServerIp = '';
+    if (stateEl && stateTextEl) {
+      stateEl.dataset.state = 'error';
+      stateTextEl.textContent = 'Fehler';
+    }
+    _setMegaProxyFeedback('error', errMsg ? `Proxy-Test fehlgeschlagen: ${errMsg}` : 'Proxy-Test fehlgeschlagen');
+    return;
+  }
+
+  if (stateEl && stateTextEl) {
+    if (authError) {
+      stateEl.dataset.state = 'warn';
+      stateTextEl.textContent = 'Whitelist prüfen';
+    } else if (active > 0) {
+      stateEl.dataset.state = 'ok';
+      stateTextEl.textContent = 'Aktiv';
+    } else {
+      stateEl.dataset.state = 'error';
+      stateTextEl.textContent = 'Keine Proxys aktiv';
+    }
+  }
+
+  if (durationMs > 0) {
+    summaryEl.textContent = `Geprüft in ${_formatMegaDecimal(durationMs / 1000, 1)} s`;
+  } else if (active === 0) {
+    summaryEl.textContent = 'Keine aktiven Proxys erreichbar.';
+  } else {
+    summaryEl.textContent = `${_formatUiInteger(active)} / ${_formatUiInteger(tested)} aktiv`;
+  }
+
+  gridEl.hidden = false;
+
+  if (activeEl) {
+    activeEl.textContent = `${_formatUiInteger(active)} / ${_formatUiInteger(tested)} aktiv`;
+    activeEl.dataset.tone = active > 0 ? 'ok' : 'error';
+  }
+  if (speedEl) {
+    speedEl.textContent = avgMbps > 0 ? `Ø ${_formatMegaDecimal(avgMbps, 1)} MB/s` : '-';
+    if (avgMbps >= 8) speedEl.dataset.tone = 'ok';
+    else if (avgMbps > 0) delete speedEl.dataset.tone;
+    else speedEl.dataset.tone = 'warn';
+  }
+  if (bundledEl) {
+    bundledEl.textContent = estimatedBundled > 0
+      ? `~${_formatUiInteger(Math.round(estimatedBundled))} MB/s bei ${_formatUiInteger(slots)} Slots`
+      : '';
+  }
+  if (topLaneEl) {
+    topLaneEl.textContent = `${_formatUiInteger(topLaneCount)} ${topLaneCount === 1 ? 'schneller Proxy' : 'schnelle Proxys'}`;
+    topLaneEl.dataset.tone = topLaneCount > 0 ? 'ok' : 'warn';
+  }
+  if (blocked509El) {
+    blocked509El.textContent = _formatUiInteger(banned509);
+    blocked509El.dataset.tone = banned509 > 0 ? 'warn' : 'ok';
+  }
+  if (blocked509SubEl) {
+    blocked509SubEl.textContent = authFailed > 0 ? `${_formatUiInteger(authFailed)} Auth-Fehler` : '';
+  }
+
+  megaProxyLastServerIp = publicIp;
+  if (warningEl && warningTextEl) {
+    if (authError) {
+      warningEl.hidden = false;
+      warningTextEl.textContent = publicIp
+        ? `Proxy-Auth/Whitelist fehlt für Server-IP ${publicIp} - bitte beim Proxy-Anbieter freischalten oder Zugangsdaten (user:pass@ip:port) angeben.`
+        : 'Proxy-Auth/Whitelist fehlt - bitte die Server-IP beim Proxy-Anbieter freischalten oder Zugangsdaten (user:pass@ip:port) angeben.';
+      if (copyIpBtn) copyIpBtn.hidden = !publicIp;
+    } else {
+      warningEl.hidden = true;
+    }
+  }
+
+  if (errMsg) {
+    _setMegaProxyFeedback('error', `Proxy-Test fehlgeschlagen: ${errMsg}`);
+  } else if (active === 0 && !authError) {
+    _setMegaProxyFeedback('error', 'Keine aktiven Proxys erreichbar.');
+  } else {
+    _setMegaProxyFeedback('', '');
+  }
+}
+
+function refreshMegaProxyCardUi() {
+  if (!document.getElementById('megaProxyCard')) return;
+  _syncMegaProxyCardState();
+  if (megaProxyLastTestResult) renderMegaProxyTestResult(megaProxyLastTestResult);
+  else if (megaProxyLastFeedback) _setMegaProxyFeedback(megaProxyLastFeedback.tone, megaProxyLastFeedback.text);
+}
+
+async function runMegaProxyTest() {
+  const btn = document.getElementById('megaTestProxiesBtn');
+  const summaryEl = document.getElementById('megaProxyTestSummary');
+  const stateEl = document.getElementById('megaProxyState');
+  const stateTextEl = document.getElementById('megaProxyStateText');
+  if (megaProxyTestBusy) {
+    if (typeof window.api?.cancelMegaProxyTest === 'function') {
+      if (btn) btn.disabled = true;
+      await window.api.cancelMegaProxyTest().catch(() => {});
+    }
+    return;
+  }
+  if (typeof window.api?.testMegaProxies !== 'function') return;
+
+  megaProxyTestBusy = true;
+  const canCancel = typeof window.api?.cancelMegaProxyTest === 'function';
+  if (btn) {
+    btn.disabled = !canCancel;
+    btn.textContent = canCancel ? 'Test abbrechen' : 'Prüfe Proxys…';
+  }
+  if (stateEl && stateTextEl) {
+    stateEl.dataset.state = 'testing';
+    stateTextEl.textContent = 'Prüfe Proxys…';
+  }
+  if (summaryEl) summaryEl.textContent = 'Prüfe Proxys…';
+  _setMegaProxyFeedback('', '');
+
+  try {
+    const proxiesInputEl = document.getElementById('megaCustomProxiesInput');
+    const proxiesFlagEl = document.getElementById('megaCustomProxiesActionFlag');
+    const rawProxies = proxiesInputEl ? proxiesInputEl.value : '';
+    const rawProxiesAction = proxiesFlagEl ? proxiesFlagEl.value : 'keep';
+    const customProxiesAction = rawProxiesAction === 'clear'
+      ? 'clear'
+      : (rawProxies.trim().length > 0 ? 'replace' : 'keep');
+
+    const urlInputEl = document.getElementById('megaCustomProxyUrlInput');
+    const urlFlagEl = document.getElementById('megaCustomProxyUrlActionFlag');
+    const rawUrl = (urlInputEl ? urlInputEl.value : '').trim();
+    const rawUrlAction = urlFlagEl ? urlFlagEl.value : 'keep';
+    const customProxyUrlAction = rawUrlAction === 'clear'
+      ? 'clear'
+      : (rawUrl.length > 0 ? 'replace' : 'keep');
+
+    const slotsParsed = parseInt(document.getElementById('megaProxyMaxParallelSlots')?.value || '32', 10);
+    const proxyMaxParallelSlots = Number.isFinite(slotsParsed) ? Math.max(4, Math.min(64, slotsParsed)) : 32;
+    const usePublicProxyFallback = document.getElementById('megaUsePublicProxyFallback')?.checked !== false;
+
+    const result = await window.api.testMegaProxies({
+      customProxiesAction,
+      customProxiesInput: customProxiesAction === 'replace' ? rawProxies : '',
+      clearCustomProxies: customProxiesAction === 'clear',
+      customProxyUrlAction,
+      customProxyUrlInput: customProxyUrlAction === 'replace' ? rawUrl : '',
+      clearCustomProxyUrl: customProxyUrlAction === 'clear',
+      usePublicProxyFallback,
+      proxyMaxParallelSlots
+    });
+    renderMegaProxyTestResult(result);
+  } catch (err) {
+    renderMegaProxyTestResult({ ok: false, tested: 0, error: err?.message || String(err) });
+  } finally {
+    megaProxyTestBusy = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Proxys testen';
+    }
+  }
+}
+
+async function _applyImportedProxyResult(result, sourceKind) {
+  if (!result || result.canceled) return;
+  if (result.ok === false) {
+    const errText = typeof result.error === 'string' && result.error.trim()
+      ? `Proxy-Import fehlgeschlagen: ${result.error.trim()}`
+      : (sourceKind === 'mdd' ? 'MDD-Proxy-Liste nicht gefunden.' : 'Keine gültigen Proxys gefunden.');
+    _setMegaProxyFeedback('error', errText);
+    return;
+  }
+
+  const importedCount = Math.max(0, Number(result.importedCount ?? result.validCount ?? 0) || 0);
+  if (importedCount === 0 && !result.content) {
+    _setMegaProxyFeedback('error', 'Keine gültigen Proxys gefunden.');
+    return;
+  }
+
+  const proxiesInput = document.getElementById('megaCustomProxiesInput');
+  const proxiesFlag = document.getElementById('megaCustomProxiesActionFlag');
+
+  if (typeof result.content === 'string' && result.importedCount === undefined && !result.settings) {
+    if (proxiesInput) proxiesInput.value = result.content;
+    if (proxiesFlag) proxiesFlag.value = 'replace';
+    _syncMegaProxyCardState();
+    markSettingsDirty();
+  } else {
+    const wasDirtyBeforeImport = settingsDirty;
+    let refreshedMega = result.settings && typeof result.settings === 'object' ? result.settings : null;
+    if (!refreshedMega && typeof window.api?.getMegaSettings === 'function') {
+      try { refreshedMega = await window.api.getMegaSettings(); } catch {}
+    }
+    if (refreshedMega) {
+      if (!config.globalSettings) config.globalSettings = {};
+      config.globalSettings.mega = refreshedMega;
+    }
+    if (proxiesInput) proxiesInput.value = '';
+    if (proxiesFlag) proxiesFlag.value = 'keep';
+    megaProxyLastTestResult = null;
+    renderMegaProxyTestResult(null);
+    _syncMegaProxyCardState(refreshedMega || config?.globalSettings?.mega);
+    if (!wasDirtyBeforeImport) establishSettingsBaseline('Gespeichert!');
+    else markSettingsDirty();
+  }
+
+  const fileLabel = String(result.fileName || 'Datei').trim();
+  const countLabel = _formatUiInteger(importedCount);
+  if (sourceKind === 'mdd') {
+    _setMegaProxyFeedback(
+      'ok',
+      importedCount === 1
+        ? '1 Proxy aus Multi-Debrid-Downloader übernommen'
+        : `${countLabel} Proxys aus Multi-Debrid-Downloader übernommen`
+    );
+  } else {
+    _setMegaProxyFeedback(
+      'ok',
+      importedCount === 1
+        ? `1 Proxy aus ${fileLabel} importiert`
+        : `${countLabel} Proxys aus ${fileLabel} importiert`
+    );
+  }
+}
+
+async function handleImportMegaProxyFile() {
+  if (typeof window.api?.importMegaProxyFile !== 'function') return;
+  const btn = document.getElementById('megaImportProxyFileBtn');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Importiere…';
+  }
+  try {
+    const result = await window.api.importMegaProxyFile();
+    await _applyImportedProxyResult(result, 'file');
+  } catch (err) {
+    _setMegaProxyFeedback('error', `Proxy-Import fehlgeschlagen: ${err?.message || err}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '.txt importieren';
+    }
+  }
+}
+
+async function handleImportMddProxyList() {
+  if (typeof window.api?.importMddProxyList !== 'function') return;
+  const btn = document.getElementById('megaImportMddProxiesBtn');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Importiere…';
+  }
+  try {
+    const result = await window.api.importMddProxyList();
+    await _applyImportedProxyResult(result, 'mdd');
+  } catch (err) {
+    _setMegaProxyFeedback('error', `Proxy-Import fehlgeschlagen: ${err?.message || err}`);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      _syncMegaProxyCardState();
+    }
+  }
+}
+
 async function _renderLogPathsList(el) {
   if (!el || !window.api || !window.api.getLogPaths) return;
   try {
@@ -7057,7 +8129,7 @@ function renderSettings() {
   const pageDefinitions = [
     { id: 'allgemein', label: 'Allgemein', group: 'base', icon: 'sliders', description: 'Fenster, Sprache und Updates', search: 'fenster window vordergrund foreground always on top drop target oberfläche interface updates update aktualisierung version language sprache' },
     { id: 'uploads', label: 'Uploads', group: 'base', icon: 'upload', description: 'Leistung und Warteschlange', search: 'upload queue warteschlange waiting fertig completed completion abschluss entfernen remove parallel geschwindigkeit speed limit fortsetzen resume wiederherstellen restore hoster' },
-    { id: 'mega', label: 'Mega-Import', group: 'base', icon: 'cloud', description: 'CloudDrop-Bridge, Remote-Upload, Temp-Cache und SmartProxy', search: 'mega import clouddrop bridge direkt senden token remote upload voe byse kette chain real-debrid debrid proxy smartproxy 509 temp cache speicher worker chunk direkt parallel' },
+    { id: 'mega', label: 'Mega-Import', group: 'base', icon: 'cloud', description: 'CloudDrop-Bridge, Remote-Upload, Temp-Cache und Proxy-Schwarm', search: 'mega import clouddrop bridge direkt senden token remote upload voe byse kette chain real-debrid debrid proxy smartproxy proxy-schwarm swarm unlimited hybrid mdd whitelist 509 temp cache speicher worker chunk direkt parallel' },
     { id: 'automatik', label: 'Automatik', group: 'base', icon: 'clock', description: 'Ordner und Wiederholungen', search: 'automatisch automation automatic retry wiederholen ordner folder monitor überwachen watch dateierweiterungen extensions unterordner subfolders duplikate duplicates' },
     { id: 'benachrichtigungen', label: 'Benachrichtigungen', group: 'connections', icon: 'bell', description: 'Meldungen und Webhooks', search: 'benachrichtigungen notifications webhook discord meldung message ping erwähnung mention batch fertig completed' },
     { id: 'logs', label: 'Logs & Support', group: 'management', icon: 'files', description: 'Protokolle und Supportpakete', search: 'log logs protokoll logging debug verbose diagnose diagnostics support paket package datei file ordner folder' },
@@ -7214,11 +8286,19 @@ function renderSettings() {
 
   const megaCfg = globalSettings.mega || {};
   const hasRdKey = megaCfg.hasRealDebridApiKey === true;
+  const megaDownloadMode = _normalizeMegaDownloadMode(megaCfg.downloadMode, megaCfg.smartProxyEnabled);
+  const megaProxySlots = Math.max(4, Math.min(64, Number(megaCfg.proxyMaxParallelSlots ?? megaCfg.proxyConcurrency ?? 32) || 32));
+  const megaProxyRefreshMin = Math.max(5, Math.min(1440, Number(megaCfg.proxyUrlRefreshMinutes ?? 15) || 15));
+  const megaCustomProxyCount = _getMegaCustomProxyCount(megaCfg);
+  const megaHasCustomProxyUrl = megaCfg.hasCustomProxyUrl === true;
+  const megaCustomProxyUrlMasked = String(megaCfg.customProxyUrlMasked || megaCfg.customProxyUrlHost || '').trim();
+  const megaMddDetected = megaCfg.mddProxyListDetected === true || megaCfg.hasMddProxyList === true;
+  const megaMddCount = Math.max(0, Number(megaCfg.mddProxyListCount) || 0);
   const bridgeCfg = megaCfg.cloudDropBridge && typeof megaCfg.cloudDropBridge === 'object' ? megaCfg.cloudDropBridge : {};
   const hasBridgeToken = bridgeCfg.hasToken === true;
   const bridgeSelectedHosters = new Set(Array.isArray(bridgeCfg.hosters) ? bridgeCfg.hosters : []);
   pages.mega.innerHTML = `
-      ${pageHeader('Mega-Import', 'Steuerung für CloudDrop-Bridge, Mega-Links, VOE Remote-Upload, lokalen Temp-Cache und SmartProxy.')}
+      ${pageHeader('Mega-Import', 'Steuerung für CloudDrop-Bridge, Mega-Links, VOE Remote-Upload, lokalen Temp-Cache und Proxy-Schwarm.')}
       <div class="settings-section-label">CloudDrop-Bridge (Direkt-Senden)</div>
       <div class="clouddrop-bridge-card">
         <div class="clouddrop-bridge-heading" aria-live="polite">
@@ -7293,13 +8373,18 @@ function renderSettings() {
       <div class="settings-section-label">Temp-Cache und Parallelität</div>
       <div class="settings-row">
         <label for="megaMaxConcurrentFilesInput">Max. gleichzeitige Temp-Dateien</label>
-        <input type="number" class="hs-input settings-autosave" id="megaMaxConcurrentFilesInput" value="${megaCfg.maxConcurrentFiles ?? 6}" min="1" max="25">
-        <span class="hint">1 bis 25 Dateien gleichzeitig im Temp-Cache (Standard: 6)</span>
+        <input type="number" class="hs-input settings-autosave" id="megaMaxConcurrentFilesInput" value="${megaCfg.maxConcurrentFiles ?? 12}" min="1" max="25">
+        <span class="hint">1 bis 25 Dateien gleichzeitig im Temp-Cache (Standard: 12)</span>
+      </div>
+      <div class="settings-row">
+        <label for="megaMaxActiveDownloadsInput">Parallele MEGA-Downloads</label>
+        <input type="number" class="hs-input settings-autosave" id="megaMaxActiveDownloadsInput" value="${megaCfg.maxActiveMegaDownloads ?? 2}" min="1" max="4">
+        <span class="hint">1 bis 4 gleichzeitige Downloads aus MEGA in den Temp-Cache (Standard: 2)</span>
       </div>
       <div class="settings-row">
         <label for="megaMaxDiskGbInput">Temp-Limit (GB)</label>
-        <input type="number" class="hs-input settings-autosave" id="megaMaxDiskGbInput" value="${megaCfg.maxDiskGb ?? 40}" min="5" max="250">
-        <span class="hint">5 bis 250 GB maximaler Temp-Speicher (Standard: 40 GB)</span>
+        <input type="number" class="hs-input settings-autosave" id="megaMaxDiskGbInput" value="${megaCfg.maxDiskGb ?? 80}" min="5" max="250">
+        <span class="hint">5 bis 250 GB maximaler Temp-Speicher (Standard: 80 GB)</span>
       </div>
       <div class="settings-row">
         <label for="megaDirectConcurrencyInput">Direkt-Worker (Mega)</label>
@@ -7310,11 +8395,6 @@ function renderSettings() {
         <label for="megaDirectChunkSizeMbInput">Direkt-Chunk-Größe (MiB)</label>
         <input type="number" class="hs-input settings-autosave" id="megaDirectChunkSizeMbInput" value="${megaCfg.directChunkSizeMb ?? 16}" min="2" max="32">
         <span class="hint">2 bis 32 MiB pro Direkt-Chunk (Standard: 16 MiB)</span>
-      </div>
-      <div class="settings-row">
-        <label for="megaProxyConcurrencyInput">SmartProxy-Worker (bei 509)</label>
-        <input type="number" class="hs-input settings-autosave" id="megaProxyConcurrencyInput" value="${megaCfg.proxyConcurrency ?? 16}" min="4" max="32">
-        <span class="hint">4 bis 32 parallele Proxy-Worker bei Mega 509 (Standard: 16)</span>
       </div>
       <div class="settings-section-label">Routing und Qualität</div>
       <div class="settings-option">
@@ -7331,7 +8411,7 @@ function renderSettings() {
         </div>
         <input type="checkbox" class="settings-autosave" id="megaByseViaVoeChainInput" ${megaCfg.byseViaVoeChain === true ? 'checked' : ''}>
       </div>
-      <div class="settings-section-label">Beschleunigung und Mega-509-Schutz</div>
+      <div class="settings-section-label">Beschleunigung und Proxy-Schwarm</div>
       <div class="settings-row">
         <label for="megaRealDebridApiKeyInput">Real-Debrid API-Key (lokaler Boost auf Server-IP)</label>
         <div class="mega-secret-row">
@@ -7340,16 +8420,112 @@ function renderSettings() {
           ${hasRdKey ? '<button type="button" class="btn btn-xs btn-secondary" id="megaClearRealDebridBtn">Entfernen</button>' : ''}
         </div>
       </div>
-      <div class="settings-option">
-        <div class="settings-option-copy">
-          <label for="megaSmartProxyEnabledInput">SmartProxy-Rotation bei Mega 509</label>
-          <span class="settings-option-description">Wechselt bei Mega-Bandbreitenlimit automatisch auf Proxy-Rotation für die verbleibenden Chunks.</span>
+      <div class="mega-proxy-card" id="megaProxyCard" data-mode="${escapeAttr(megaDownloadMode)}">
+        <div class="mega-proxy-heading" aria-live="polite">
+          <div class="mega-proxy-status-wrap">
+            <span class="mega-proxy-heading-label">Proxy-Schwarm</span>
+            <strong class="mega-proxy-state" id="megaProxyState" data-state="${megaDownloadMode === 'direct-only' ? 'disabled' : 'idle'}">
+              <span class="mega-proxy-dot" aria-hidden="true"></span>
+              <span class="mega-proxy-state-text" id="megaProxyStateText">${megaDownloadMode === 'direct-only' ? 'Nur Direkt' : 'Bereit'}</span>
+            </strong>
+          </div>
+          <span class="mega-proxy-saved-meta" id="megaProxySavedMeta" data-saved="${megaCustomProxyCount > 0 ? 'true' : 'false'}">${megaCustomProxyCount > 0 ? `Gespeichert (${_formatUiInteger(megaCustomProxyCount)} ${megaCustomProxyCount === 1 ? 'Proxy' : 'Proxys'})` : 'Keine eigene Liste gespeichert'}</span>
         </div>
-        <input type="checkbox" class="settings-autosave" id="megaSmartProxyEnabledInput" ${megaCfg.smartProxyEnabled === false ? '' : 'checked'}>
-      </div>
-      <div class="settings-row">
-        <label for="megaSmartProxyConfigInput">Eigene Proxys / #https://-Listen-URLs</label>
-        <textarea class="mega-proxy-textarea settings-autosave" id="megaSmartProxyConfigInput" rows="4" spellcheck="false" placeholder="http://user:pass@host:port&#10;socks5://host:port&#10;#https://beispiel.de/proxies.txt">${escapeHtml(megaCfg.smartProxyConfig || '')}</textarea>
+
+        <div class="mega-proxy-field-row">
+          <label for="megaDownloadMode">Download-Modus</label>
+          <div class="mega-proxy-mode-wrap">
+            <div class="settings-select-control mega-mode-select-control">
+              <select class="hs-input settings-autosave" id="megaDownloadMode">
+                <option value="auto" ${megaDownloadMode === 'auto' ? 'selected' : ''}>Automatisch (Direkt + Proxy-Schwarm bei 509)</option>
+                <option value="proxy-swarm" ${megaDownloadMode === 'proxy-swarm' ? 'selected' : ''}>Proxy-Schwarm (Unlimited-Bündelung)</option>
+                <option value="hybrid" ${megaDownloadMode === 'hybrid' ? 'selected' : ''}>Hybrid (Direkt + Proxy-Schwarm gleichzeitig)</option>
+                <option value="direct-only" ${megaDownloadMode === 'direct-only' ? 'selected' : ''}>Nur Direkt</option>
+              </select>
+            </div>
+            <p class="mega-proxy-hint" id="megaDownloadModeHint">${escapeHtml(_getMegaDownloadModeHint(megaDownloadMode))}</p>
+          </div>
+        </div>
+
+        <div class="mega-proxy-field-row mega-proxy-dependent">
+          <label for="megaProxyMaxParallelSlots">Parallele Proxy-Verbindungen</label>
+          <div class="mega-proxy-inline-input">
+            <input type="number" class="hs-input settings-autosave" id="megaProxyMaxParallelSlots" min="4" max="64" value="${megaProxySlots}">
+            <span class="mega-proxy-hint">4 bis 64 parallele Proxy-Verbindungen pro Datei (Standard: 32, z. B. 32-48 für Gigabit-Leitungen)</span>
+          </div>
+        </div>
+
+        <div class="mega-proxy-list-block mega-proxy-dependent">
+          <div class="mega-proxy-list-header">
+            <label for="megaCustomProxiesInput">Eigene Proxy-Liste (DPAPI-verschlüsselt)</label>
+            <div class="mega-proxy-list-actions">
+              <button type="button" class="btn btn-sm btn-secondary" id="megaImportProxyFileBtn">.txt importieren</button>
+              <button type="button" class="btn btn-sm btn-secondary" id="megaImportMddProxiesBtn" ${megaMddDetected && megaMddCount > 0 ? '' : 'hidden'}>${megaMddDetected && megaMddCount > 0 ? `MDD-Proxys übernehmen (${_formatUiInteger(megaMddCount)})` : 'MDD-Proxys übernehmen (0)'}</button>
+              <button type="button" class="btn btn-sm btn-secondary" id="megaClearCustomProxiesBtn" ${megaCustomProxyCount > 0 ? '' : 'hidden'}>Liste leeren</button>
+            </div>
+          </div>
+          <textarea class="mega-proxy-textarea settings-autosave" id="megaCustomProxiesInput" rows="4" spellcheck="false" autocomplete="off" placeholder="${escapeAttr(megaCustomProxyCount > 0 ? (megaCustomProxyCount === 1 ? '1 Proxy verschlüsselt gespeichert - leer lassen zum Behalten oder neue Liste einfügen' : `${_formatUiInteger(megaCustomProxyCount)} Proxys verschlüsselt gespeichert - leer lassen zum Behalten oder neue Liste einfügen`) : 'user:pass@ip:port\nip:port:user:pass\nhttp://ip:port\nsocks5://user:pass@ip:port')}"></textarea>
+          <input type="hidden" class="settings-autosave" id="megaCustomProxiesActionFlag" value="keep">
+          <p class="mega-proxy-hint">Ein Proxy pro Zeile (ip:port, user:pass@ip:port, ip:port:user:pass, http://, https://, socks5://). Wird lokal mit DPAPI verschlüsselt gespeichert.</p>
+        </div>
+
+        <div class="mega-proxy-field-row mega-proxy-dependent">
+          <label for="megaCustomProxyUrlInput">Private Proxy-Listen-URL (optional)</label>
+          <div class="mega-proxy-url-controls">
+            <input type="password" class="key-input settings-autosave" id="megaCustomProxyUrlInput" autocomplete="off" spellcheck="false" value="" placeholder="${escapeAttr(megaHasCustomProxyUrl ? (megaCustomProxyUrlMasked ? `Gespeichert: ${megaCustomProxyUrlMasked} (leer lassen zum Behalten)` : 'Gespeichert (leer lassen zum Behalten)') : 'https://proxy-anbieter.beispiel/download/proxies.txt')}">
+            <input type="hidden" class="settings-autosave" id="megaCustomProxyUrlActionFlag" value="keep">
+            <button type="button" class="btn btn-sm btn-secondary" id="megaClearCustomProxyUrlBtn" ${megaHasCustomProxyUrl ? '' : 'hidden'}>Entfernen</button>
+          </div>
+        </div>
+
+        <div class="mega-proxy-field-row mega-proxy-dependent">
+          <label for="megaProxyUrlRefreshMinutesInput">Auto-Refresh (Min.)</label>
+          <div class="mega-proxy-inline-input">
+            <input type="number" class="hs-input settings-autosave" id="megaProxyUrlRefreshMinutesInput" min="5" max="1440" value="${megaProxyRefreshMin}">
+            <span class="mega-proxy-hint">5 bis 1.440 Minuten (Standard: 15)</span>
+          </div>
+        </div>
+
+        <div class="settings-option mega-proxy-dependent">
+          <div class="settings-option-copy">
+            <label for="megaUsePublicProxyFallback">Öffentliche Proxys nur als Reserve nutzen</label>
+            <span class="settings-option-description">Private Proxys haben immer Vorrang. Deaktivieren, um ausschließlich eigene Proxys zu verwenden.</span>
+          </div>
+          <input type="checkbox" class="settings-autosave" id="megaUsePublicProxyFallback" ${megaCfg.usePublicProxyFallback === false ? '' : 'checked'}>
+        </div>
+
+        <div class="mega-proxy-test-bar mega-proxy-dependent">
+          <button type="button" class="btn btn-sm btn-secondary" id="megaTestProxiesBtn">Proxys testen</button>
+          <span class="mega-proxy-test-summary" id="megaProxyTestSummary" role="status" aria-live="polite">Noch nicht geprüft</span>
+        </div>
+
+        <dl class="mega-proxy-test-grid" id="megaProxyTestGrid" aria-live="polite" hidden>
+          <div class="mega-proxy-metric">
+            <dt>Aktiv / Geprüft</dt>
+            <dd id="megaProxyMetricActive">-</dd>
+          </div>
+          <div class="mega-proxy-metric">
+            <dt>Durchschnitt / Bündelung</dt>
+            <dd id="megaProxyMetricSpeed">-</dd>
+            <span class="mega-proxy-metric-sub" id="megaProxyMetricBundled"></span>
+          </div>
+          <div class="mega-proxy-metric">
+            <dt>Top-Lane</dt>
+            <dd id="megaProxyMetricTopLane">-</dd>
+          </div>
+          <div class="mega-proxy-metric">
+            <dt>509-gesperrt</dt>
+            <dd id="megaProxyMetric509">-</dd>
+            <span class="mega-proxy-metric-sub" id="megaProxyMetric509Sub"></span>
+          </div>
+        </dl>
+
+        <div class="mega-proxy-warning" id="megaProxyWhitelistWarning" role="alert" hidden>
+          <span class="mega-proxy-warning-text" id="megaProxyWhitelistWarningText"></span>
+          <button type="button" class="btn btn-sm btn-secondary" id="megaCopyServerIpBtn">IP kopieren</button>
+        </div>
+
+        <p class="mega-proxy-feedback" id="megaProxyTestFeedback" role="status" aria-live="polite" hidden></p>
       </div>
   `;
 
@@ -7383,6 +8559,70 @@ function renderSettings() {
     });
   }
   pages.mega.querySelector('#cloudDropBridgeTestBtn')?.addEventListener('click', testCloudDropBridgeConnection);
+
+  const megaModeSelect = pages.mega.querySelector('#megaDownloadMode');
+  if (megaModeSelect) {
+    megaModeSelect.addEventListener('change', () => {
+      _syncMegaProxyCardState();
+    });
+  }
+  const megaCustomProxiesInput = pages.mega.querySelector('#megaCustomProxiesInput');
+  if (megaCustomProxiesInput) {
+    megaCustomProxiesInput.addEventListener('input', () => {
+      const flag = document.getElementById('megaCustomProxiesActionFlag');
+      if (flag) {
+        flag.value = megaCustomProxiesInput.value.trim().length > 0 ? 'replace' : 'keep';
+      }
+      _syncMegaProxyCardState();
+    });
+  }
+  const megaClearProxiesBtn = pages.mega.querySelector('#megaClearCustomProxiesBtn');
+  if (megaClearProxiesBtn) {
+    megaClearProxiesBtn.addEventListener('click', () => {
+      const flag = document.getElementById('megaCustomProxiesActionFlag');
+      const input = document.getElementById('megaCustomProxiesInput');
+      const savedCount = _getMegaCustomProxyCount(config?.globalSettings?.mega);
+      if (input) input.value = '';
+      if (flag) flag.value = savedCount > 0 ? 'clear' : 'keep';
+      _setMegaProxyFeedback('', '');
+      _syncMegaProxyCardState();
+      markSettingsDirty();
+    });
+  }
+  const megaCustomProxyUrlInput = pages.mega.querySelector('#megaCustomProxyUrlInput');
+  if (megaCustomProxyUrlInput) {
+    megaCustomProxyUrlInput.addEventListener('input', () => {
+      const flag = document.getElementById('megaCustomProxyUrlActionFlag');
+      if (flag) {
+        flag.value = megaCustomProxyUrlInput.value.trim().length > 0 ? 'replace' : 'keep';
+      }
+      _syncMegaProxyCardState();
+    });
+  }
+  const megaClearProxyUrlBtn = pages.mega.querySelector('#megaClearCustomProxyUrlBtn');
+  if (megaClearProxyUrlBtn) {
+    megaClearProxyUrlBtn.addEventListener('click', () => {
+      const flag = document.getElementById('megaCustomProxyUrlActionFlag');
+      const input = document.getElementById('megaCustomProxyUrlInput');
+      if (input) input.value = '';
+      if (flag) flag.value = 'clear';
+      _syncMegaProxyCardState();
+      markSettingsDirty();
+    });
+  }
+  pages.mega.querySelector('#megaImportProxyFileBtn')?.addEventListener('click', handleImportMegaProxyFile);
+  pages.mega.querySelector('#megaImportMddProxiesBtn')?.addEventListener('click', handleImportMddProxyList);
+  pages.mega.querySelector('#megaTestProxiesBtn')?.addEventListener('click', runMegaProxyTest);
+  pages.mega.querySelector('#megaCopyServerIpBtn')?.addEventListener('click', async () => {
+    if (!megaProxyLastServerIp) return;
+    try {
+      await window.api.copyToClipboard(megaProxyLastServerIp);
+      showCopyToast('IP kopiert');
+    } catch {}
+  });
+  _syncMegaProxyCardState(megaCfg);
+  if (megaProxyLastTestResult) renderMegaProxyTestResult(megaProxyLastTestResult);
+  else if (megaProxyLastFeedback) _setMegaProxyFeedback(megaProxyLastFeedback.tone, megaProxyLastFeedback.text);
 
   pages.automatik.innerHTML = `
       ${pageHeader('Automatik', 'Überwachte Ordner und Wiederholungen für unbeaufsichtigte Uploads.')}
@@ -8203,34 +9443,77 @@ async function performSaveSettings(options = {}) {
         ? Array.from(document.querySelectorAll('.fm-hoster-checkbox:checked')).map(el => el.dataset.fmHoster)
         : (curFm.hosters || [])
     },
-    mega: {
-      ...(cur.mega || {}),
-      maxConcurrentFiles: elInt('megaMaxConcurrentFilesInput', cur.mega?.maxConcurrentFiles ?? 6, 6, 1, 25),
-      maxDiskGb: elInt('megaMaxDiskGbInput', cur.mega?.maxDiskGb ?? 40, 40, 5, 250),
-      directConcurrency: elInt('megaDirectConcurrencyInput', cur.mega?.directConcurrency ?? 8, 8, 1, 16),
-      proxyConcurrency: elInt('megaProxyConcurrencyInput', cur.mega?.proxyConcurrency ?? 16, 16, 4, 32),
-      directChunkSizeMb: elInt('megaDirectChunkSizeMbInput', cur.mega?.directChunkSizeMb ?? 16, 16, 2, 32),
-      preferVoeNative: elChk('megaPreferVoeNativeInput', cur.mega?.preferVoeNative === true),
-      byseViaVoeChain: elChk('megaByseViaVoeChainInput', cur.mega?.byseViaVoeChain === true),
-      realDebridApiKey: elTxt('megaRealDebridApiKeyInput', '').trim(),
-      clearRealDebridApiKey: elTxt('megaClearRealDebridFlag', '0') === '1',
-      smartProxyEnabled: elChk('megaSmartProxyEnabledInput', cur.mega?.smartProxyEnabled !== false),
-      smartProxyConfig: elTxt('megaSmartProxyConfigInput', cur.mega?.smartProxyConfig || ''),
-      clearCloudDropBridgeToken: elTxt('cloudDropBridgeClearTokenFlag', '0') === '1',
-      cloudDropBridge: {
-        ...(cur.mega?.cloudDropBridge || {}),
-        enabled: elChk('cloudDropBridgeEnabledInput', cur.mega?.cloudDropBridge?.enabled === true),
-        token: elTxt('cloudDropBridgeTokenInput', '').trim(),
-        clearToken: elTxt('cloudDropBridgeClearTokenFlag', '0') === '1',
-        baseUrl: elTxt('cloudDropBridgeBaseUrlInput', cur.mega?.cloudDropBridge?.baseUrl || 'https://clouddrop.cc').trim() || 'https://clouddrop.cc',
-        clientName: elTxt('cloudDropBridgeClientNameInput', cur.mega?.cloudDropBridge?.clientName || '').trim(),
-        autoStart: elChk('cloudDropBridgeAutoStartInput', cur.mega?.cloudDropBridge?.autoStart !== false),
-        skipDuplicates: elChk('cloudDropBridgeSkipDuplicatesInput', cur.mega?.cloudDropBridge?.skipDuplicates === true),
-        hosters: document.querySelector('.clouddrop-bridge-hoster-checkbox')
-          ? Array.from(document.querySelectorAll('.clouddrop-bridge-hoster-checkbox:checked')).map(el => el.dataset.bridgeHoster)
-          : (Array.isArray(cur.mega?.cloudDropBridge?.hosters) ? cur.mega.cloudDropBridge.hosters : [])
-      }
-    }
+    mega: (() => {
+      const curMega = cur.mega || {};
+      const modeEl = document.getElementById('megaDownloadMode');
+      const downloadMode = _normalizeMegaDownloadMode(
+        modeEl ? modeEl.value : curMega.downloadMode,
+        curMega.smartProxyEnabled
+      );
+      const proxyMaxParallelSlots = elInt(
+        'megaProxyMaxParallelSlots',
+        curMega.proxyMaxParallelSlots ?? curMega.proxyConcurrency ?? 32,
+        32,
+        4,
+        64
+      );
+      const proxyUrlRefreshMinutes = elInt(
+        'megaProxyUrlRefreshMinutesInput',
+        curMega.proxyUrlRefreshMinutes ?? 15,
+        15,
+        5,
+        1440
+      );
+      const usePublicProxyFallback = elChk('megaUsePublicProxyFallback', curMega.usePublicProxyFallback !== false);
+      const rawProxiesInput = elTxt('megaCustomProxiesInput', '');
+      const rawProxiesAction = elTxt('megaCustomProxiesActionFlag', 'keep');
+      const customProxiesAction = rawProxiesAction === 'clear'
+        ? 'clear'
+        : (rawProxiesInput.trim().length > 0 ? 'replace' : 'keep');
+      const rawProxyUrlInput = elTxt('megaCustomProxyUrlInput', '').trim();
+      const rawProxyUrlAction = elTxt('megaCustomProxyUrlActionFlag', 'keep');
+      const customProxyUrlAction = rawProxyUrlAction === 'clear'
+        ? 'clear'
+        : (rawProxyUrlInput.length > 0 ? 'replace' : 'keep');
+      return {
+        ...curMega,
+        maxConcurrentFiles: elInt('megaMaxConcurrentFilesInput', curMega.maxConcurrentFiles ?? 12, 12, 1, 25),
+        maxActiveMegaDownloads: elInt('megaMaxActiveDownloadsInput', curMega.maxActiveMegaDownloads ?? 2, 2, 1, 4),
+        maxDiskGb: elInt('megaMaxDiskGbInput', curMega.maxDiskGb ?? 80, 80, 5, 250),
+        directConcurrency: elInt('megaDirectConcurrencyInput', curMega.directConcurrency ?? 8, 8, 1, 16),
+        directChunkSizeMb: elInt('megaDirectChunkSizeMbInput', curMega.directChunkSizeMb ?? 16, 16, 2, 32),
+        downloadMode,
+        proxyMaxParallelSlots,
+        proxyConcurrency: proxyMaxParallelSlots,
+        proxyUrlRefreshMinutes,
+        usePublicProxyFallback,
+        smartProxyEnabled: downloadMode !== 'direct-only',
+        customProxiesAction,
+        customProxiesInput: customProxiesAction === 'replace' ? rawProxiesInput : '',
+        clearCustomProxies: customProxiesAction === 'clear',
+        customProxyUrlAction,
+        customProxyUrlInput: customProxyUrlAction === 'replace' ? rawProxyUrlInput : '',
+        clearCustomProxyUrl: customProxyUrlAction === 'clear',
+        preferVoeNative: elChk('megaPreferVoeNativeInput', curMega.preferVoeNative === true),
+        byseViaVoeChain: elChk('megaByseViaVoeChainInput', curMega.byseViaVoeChain === true),
+        realDebridApiKey: elTxt('megaRealDebridApiKeyInput', '').trim(),
+        clearRealDebridApiKey: elTxt('megaClearRealDebridFlag', '0') === '1',
+        clearCloudDropBridgeToken: elTxt('cloudDropBridgeClearTokenFlag', '0') === '1',
+        cloudDropBridge: {
+          ...(curMega.cloudDropBridge || {}),
+          enabled: elChk('cloudDropBridgeEnabledInput', curMega.cloudDropBridge?.enabled === true),
+          token: elTxt('cloudDropBridgeTokenInput', '').trim(),
+          clearToken: elTxt('cloudDropBridgeClearTokenFlag', '0') === '1',
+          baseUrl: elTxt('cloudDropBridgeBaseUrlInput', curMega.cloudDropBridge?.baseUrl || 'https://clouddrop.cc').trim() || 'https://clouddrop.cc',
+          clientName: elTxt('cloudDropBridgeClientNameInput', curMega.cloudDropBridge?.clientName || '').trim(),
+          autoStart: elChk('cloudDropBridgeAutoStartInput', curMega.cloudDropBridge?.autoStart !== false),
+          skipDuplicates: elChk('cloudDropBridgeSkipDuplicatesInput', curMega.cloudDropBridge?.skipDuplicates === true),
+          hosters: document.querySelector('.clouddrop-bridge-hoster-checkbox')
+            ? Array.from(document.querySelectorAll('.clouddrop-bridge-hoster-checkbox:checked')).map(el => el.dataset.bridgeHoster)
+            : (Array.isArray(curMega.cloudDropBridge?.hosters) ? curMega.cloudDropBridge.hosters : [])
+        }
+      };
+    })()
   };
 
   // Always on top setting
@@ -8351,6 +9634,48 @@ async function performSaveSettings(options = {}) {
         } else if (bridgeClearBtn) {
           bridgeClearBtn.remove();
         }
+
+        const customProxiesInput = document.getElementById('megaCustomProxiesInput');
+        const customProxiesFlag = document.getElementById('megaCustomProxiesActionFlag');
+        if (customProxiesInput && (customProxiesInput.value.trim() !== '' || (customProxiesFlag && customProxiesFlag.value !== 'keep'))) {
+          rebaselineSecrets = true;
+          customProxiesInput.value = '';
+        }
+        if (customProxiesFlag) customProxiesFlag.value = 'keep';
+
+        const customProxyUrlInput = document.getElementById('megaCustomProxyUrlInput');
+        const customProxyUrlFlag = document.getElementById('megaCustomProxyUrlActionFlag');
+        if (customProxyUrlInput && (customProxyUrlInput.value.trim() !== '' || (customProxyUrlFlag && customProxyUrlFlag.value !== 'keep'))) {
+          rebaselineSecrets = true;
+          customProxyUrlInput.value = '';
+        }
+        if (customProxyUrlFlag) customProxyUrlFlag.value = 'keep';
+
+        const downloadModeEl = document.getElementById('megaDownloadMode');
+        const normalizedSavedMode = _normalizeMegaDownloadMode(refreshedMega.downloadMode, refreshedMega.smartProxyEnabled);
+        if (downloadModeEl && downloadModeEl.value !== normalizedSavedMode) {
+          downloadModeEl.value = normalizedSavedMode;
+          rebaselineSecrets = true;
+        }
+        const slotsEl = document.getElementById('megaProxyMaxParallelSlots');
+        const savedSlots = String(Math.max(4, Math.min(64, Number(refreshedMega.proxyMaxParallelSlots ?? refreshedMega.proxyConcurrency ?? 32) || 32)));
+        if (slotsEl && slotsEl.value !== savedSlots) {
+          slotsEl.value = savedSlots;
+          rebaselineSecrets = true;
+        }
+        const refreshEl = document.getElementById('megaProxyUrlRefreshMinutesInput');
+        const savedRefresh = String(Math.max(5, Math.min(1440, Number(refreshedMega.proxyUrlRefreshMinutes ?? 15) || 15)));
+        if (refreshEl && refreshEl.value !== savedRefresh) {
+          refreshEl.value = savedRefresh;
+          rebaselineSecrets = true;
+        }
+        const publicFallbackEl = document.getElementById('megaUsePublicProxyFallback');
+        const savedPublicFallback = refreshedMega.usePublicProxyFallback !== false;
+        if (publicFallbackEl && publicFallbackEl.checked !== savedPublicFallback) {
+          publicFallbackEl.checked = savedPublicFallback;
+          rebaselineSecrets = true;
+        }
+        _syncMegaProxyCardState(refreshedMega);
       }
     } catch {}
   }
@@ -8519,6 +9844,8 @@ function renderAccounts() {
   const container = document.getElementById('accountsList');
   if (!container) return;
   ensureAccountStatusEntries();
+  _invalidateEnabledAccountCount();
+  _queueRenderEpoch++;
 
   const allAccounts = getAllAccountsFlat();
   updateAccountSidebarSummary(allAccounts);
@@ -9932,7 +11259,7 @@ function renderHistoryTable(container) {
 
   container.innerHTML = `<table class="results-table history-table"><thead><tr>
     ${headerCell('date', 'Datum')}${headerCell('filename', 'Dateiname')}${headerCell('host', 'Hoster')}${headerCell('link', 'Ergebnis')}
-  </tr></thead><tbody id="historyBody"></tbody></table>`;
+  </tr></thead><tbody id="historyBody" data-i18n-ignore="1"></tbody></table>`;
 
   if (!_historyListenersBound) {
     _historyListenersBound = true;
@@ -11160,6 +12487,7 @@ function loadAutoCheckPreference() {
 // all ideals (fullscreen → windowed). We never overwrite ideals just because
 // the window shrunk — only an explicit drag updates the ideal for that column.
 const _idealColumnWidths = {};
+let _hasCustomColumnWidths = false;
 let _lastFittedQueueWidth = 0;
 const _DEFAULT_QUEUE_COL_RATIOS = {
   filename: 0.30,
@@ -11183,16 +12511,15 @@ function restoreQueueColumnWidths() {
         }
       }
     }
+    _hasCustomColumnWidths = Object.keys(_idealColumnWidths).length > 0;
     _applyFittedColumnWidths();
   } catch {}
 }
 
 function saveDraggedColumnWidth(col, width) {
-  // Called from the resizer onUp: the dragged column's new width becomes its
-  // new ideal. Other columns keep their saved ideals untouched (so a drag
-  // while the window is small doesn't bake the scaled values in).
   if (!col || typeof width !== 'number' || width < 40) return;
   _idealColumnWidths[col] = width;
+  _hasCustomColumnWidths = true;
   try { localStorage.setItem(QUEUE_COL_WIDTHS_KEY, JSON.stringify(_idealColumnWidths)); } catch {}
   _applyFittedColumnWidths();
 }
@@ -11203,7 +12530,8 @@ function _applyFittedColumnWidths() {
   const ths = document.querySelectorAll('#queueTable th[data-col]');
   if (!ths.length) return;
 
-  if (Object.keys(_idealColumnWidths).length === 0) {
+  _hasCustomColumnWidths = Object.keys(_idealColumnWidths).length > 0;
+  if (!_hasCustomColumnWidths) {
     _lastFittedQueueWidth = 0;
     ths.forEach(th => {
       if (th.style.width) th.style.width = '';
@@ -12042,6 +13370,7 @@ async function handleCloudDropBridgeEnqueue(payload) {
             previewJob.bytesTotal = Number(file.fileSize);
             previewJob.sourceSize = Number(file.fileSize);
           }
+          _touchJobRev(previewJob);
           if (autoStart && !jobsToStartIds.has(previewJob.id)) {
             jobsToStart.push(previewJob);
             jobsToStartIds.add(previewJob.id);
@@ -12056,7 +13385,11 @@ async function handleCloudDropBridgeEnqueue(payload) {
         for (const oldJob of existingList) {
           removedJobIds.add(oldJob.id);
           selectedJobIds.delete(oldJob.id);
+          _deletedJobIds.add(oldJob.id);
+          if (oldJob.uploadId) _deletedJobIds.add(oldJob.uploadId);
         }
+        _completedUploadKeys.delete(pairKey);
+        _suppressedPreviewKeys.delete(pairKey);
         const job = {
           id: createMegaBridgeJobId(),
           file: file.canonicalFileKey,

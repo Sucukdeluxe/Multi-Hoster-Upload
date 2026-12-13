@@ -1017,10 +1017,70 @@
     ['Alle abbrechen', 'Cancel all'],
     ['Hoster entfernen?', 'Remove host?'],
     ['Unbekannt', 'Unknown'],
-    ['Verlauf', 'History']
+    ['Verlauf', 'History'],
+    ['Parallele MEGA-Downloads', 'Parallel MEGA downloads'],
+    ['Mega SmartProxy (Suche Proxys…)', 'Mega SmartProxy (Searching proxies…)'],
+    ['Upload wird gerade abgeschlossen', 'Upload is currently finishing'],
+    ['Einstellungen werden gerade importiert', 'Settings are currently being imported'],
+    ['CloudDrop-Bridge, Remote-Upload, Temp-Cache und Proxy-Schwarm', 'CloudDrop Bridge, remote upload, temp cache and Proxy Swarm'],
+    ['Steuerung für CloudDrop-Bridge, Mega-Links, VOE Remote-Upload, lokalen Temp-Cache und Proxy-Schwarm.', 'Controls for CloudDrop Bridge, Mega links, VOE remote upload, local temp cache and Proxy Swarm.'],
+    ['Beschleunigung und Proxy-Schwarm', 'Acceleration and Proxy Swarm'],
+    ['Proxy-Schwarm', 'Proxy Swarm'],
+    ['Download-Modus', 'Download mode'],
+    ['Automatisch (Direkt + Proxy-Schwarm bei 509)', 'Automatic (Direct + Proxy Swarm on 509)'],
+    ['Proxy-Schwarm (Unlimited-Bündelung)', 'Proxy Swarm (Unlimited bundling)'],
+    ['Hybrid (Direkt + Proxy-Schwarm gleichzeitig)', 'Hybrid (Direct + Proxy Swarm simultaneously)'],
+    ['Nur Direkt', 'Direct only'],
+    ['Startet direkt und wechselt bei Mega 509 automatisch auf den Proxy-Schwarm.', 'Starts direct and switches automatically to Proxy Swarm on Mega 509.'],
+    ['Lädt alle Dateien gebündelt über den Proxy-Schwarm ohne Direkt-Limit.', 'Downloads all files bundled through the Proxy Swarm without direct limits.'],
+    ['Kombiniert Direkt-Verbindung und Proxy-Schwarm gleichzeitig für maximale Geschwindigkeit.', 'Combines direct connection and Proxy Swarm simultaneously for maximum speed.'],
+    ['Nutzt ausschließlich die direkte Verbindung ohne Proxys.', 'Uses only the direct connection without proxies.'],
+    ['Parallele Proxy-Verbindungen', 'Parallel proxy connections'],
+    ['4 bis 64 parallele Proxy-Verbindungen pro Datei (Standard: 32, z. B. 32-48 für Gigabit-Leitungen)', '4 to 64 parallel proxy connections per file (default: 32, e.g. 32-48 for gigabit lines)'],
+    ['Eigene Proxy-Liste (DPAPI-verschlüsselt)', 'Custom proxy list (DPAPI encrypted)'],
+    ['.txt importieren', 'Import .txt'],
+    ['Liste leeren', 'Clear list'],
+    ['Ein Proxy pro Zeile (ip:port, user:pass@ip:port, ip:port:user:pass, http://, https://, socks5://). Wird lokal mit DPAPI verschlüsselt gespeichert.', 'One proxy per line (ip:port, user:pass@ip:port, ip:port:user:pass, http://, https://, socks5://). Stored locally with DPAPI encryption.'],
+    ['Keine eigene Liste gespeichert', 'No custom list saved'],
+    ['Wird beim Speichern geleert', 'Will be cleared on save'],
+    ['Wird beim Speichern entfernt', 'Will be removed on save'],
+    ['Gespeichert (leer lassen zum Behalten)', 'Saved (leave empty to keep)'],
+    ['Private Proxy-Listen-URL (optional)', 'Private proxy list URL (optional)'],
+    ['Auto-Refresh (Min.)', 'Auto-refresh (min)'],
+    ['5 bis 1.440 Minuten (Standard: 15)', '5 to 1,440 minutes (default: 15)'],
+    ['Öffentliche Proxys nur als Reserve nutzen', 'Use public proxies only as reserve'],
+    ['Private Proxys haben immer Vorrang. Deaktivieren, um ausschließlich eigene Proxys zu verwenden.', 'Private proxies always take priority. Disable to use only your own proxies.'],
+    ['Proxys testen', 'Test proxies'],
+    ['Test abbrechen', 'Cancel test'],
+    ['Prüfe Proxys…', 'Testing proxies…'],
+    ['Noch nicht geprüft', 'Not tested yet'],
+    ['Whitelist prüfen', 'Check whitelist'],
+    ['Keine Proxys aktiv', 'No active proxies'],
+    ['Aktiv / Geprüft', 'Active / Tested'],
+    ['Durchschnitt / Bündelung', 'Average / Bundled'],
+    ['Top-Lane', 'Top lane'],
+    ['509-gesperrt', '509 blocked'],
+    ['IP kopieren', 'Copy IP'],
+    ['IP kopiert', 'IP copied'],
+    ['Keine aktiven Proxys erreichbar.', 'No active proxies reachable.'],
+    ['Proxy-Test abgebrochen.', 'Proxy test canceled.'],
+    ['Proxy-Test fehlgeschlagen', 'Proxy test failed'],
+    ['Proxy-Auth/Whitelist fehlt - bitte die Server-IP beim Proxy-Anbieter freischalten oder Zugangsdaten (user:pass@ip:port) angeben.', 'Proxy auth/whitelist missing - please whitelist the server IP at your proxy provider or provide credentials (user:pass@ip:port).'],
+    ['Importiere…', 'Importing…'],
+    ['Keine gültigen Proxys gefunden.', 'No valid proxies found.'],
+    ['MDD-Proxy-Liste nicht gefunden.', 'MDD proxy list not found.'],
+    ['Mega Proxy-Schwarm (prüfe Proxys…)', 'Mega Proxy Swarm (testing proxies…)']
   ];
   const deToEn = new Map(pairs);
   const enToDe = new Map(pairs.map(([de, en]) => [en, de]));
+  const TRANSLATE_CACHE_LIMIT = 2000;
+  const translateCacheByLang = { de: new Map(), en: new Map() };
+  const HAS_LETTER_RE = /[A-Za-zÄÖÜäöüß]/;
+
+  function clearTranslateCache() {
+    translateCacheByLang.de.clear();
+    translateCacheByLang.en.clear();
+  }
 
   function normalizeLanguage(value) {
     return value === 'de' ? 'de' : 'en';
@@ -1028,13 +1088,24 @@
 
   function translateText(value, language) {
     const text = String(value ?? '');
+    if (!text || !HAS_LETTER_RE.test(text)) return text;
     const target = normalizeLanguage(language);
+    const cache = translateCacheByLang[target];
+    const cached = cache.get(text);
+    if (cached !== undefined) {
+      cache.delete(text);
+      cache.set(text, cached);
+      return cached;
+    }
     const leading = text.match(/^\s*/)?.[0] || '';
     const trailing = text.match(/\s*$/)?.[0] || '';
     const core = text.slice(leading.length, text.length - trailing.length);
     const exact = target === 'en' ? deToEn.get(core) : enToDe.get(core);
-    if (exact) return `${leading}${exact}${trailing}`;
-    const patterns = target === 'en'
+    let result = text;
+    if (exact) {
+      result = `${leading}${exact}${trailing}`;
+    } else {
+      const patterns = target === 'en'
       ? [
           [/^Update v([\d.]+) verfügbar \(([^)]+)\)$/, 'Update v$1 available ($2)'],
           [/^Update v(.+) verfügbar$/, 'Update v$1 available'],
@@ -1151,7 +1222,41 @@
           [/^Zugangsdaten für (.+) bearbeiten und prüfen\.$/, 'Edit and verify credentials for $1.'],
           [/^Läuft (\d+)$/, 'Running $1'],
           [/^Fehler (\d+)$/, 'Failed $1'],
-          [/^Update v(.+) verfügbar\. Klicken zum Installieren\.$/, 'Update v$1 available. Click to install.']
+          [/^Update v(.+) verfügbar\. Klicken zum Installieren\.$/, 'Update v$1 available. Click to install.'],
+          [/^Mega SmartProxy \((\d+) aktiv\) (\d+) %$/, 'Mega SmartProxy ($1 active) $2 %'],
+          [/^Mega-Download (\d+) % · (.+)$/, 'Mega download $1 % · $2'],
+          [/^Mega-Download (\d+) %$/, 'Mega download $1 %'],
+          [/^Mega Proxy-Schwarm \((\d+) aktiv · (.+)\) (\d+) %$/, 'Mega Proxy Swarm ($1 active · $2) $3 %'],
+          [/^Mega Proxy-Schwarm \((\d+) aktiv\) (\d+) %$/, 'Mega Proxy Swarm ($1 active) $2 %'],
+          [/^Mega Proxy-Schwarm \(prüfe Proxys…\) (\d+) %$/, 'Mega Proxy Swarm (testing proxies…) $1 %'],
+          [/^Mega Proxy-Schwarm \(prüfe Proxys\.\.\.\) (\d+) %$/, 'Mega Proxy Swarm (testing proxies…) $1 %'],
+          [/^Mega Hybrid \(Direkt \+ 1 Proxy · (.+)\) (\d+) %$/, 'Mega Hybrid (Direct + 1 proxy · $1) $2 %'],
+          [/^Mega Hybrid \(Direkt \+ 1 Proxy\) (\d+) %$/, 'Mega Hybrid (Direct + 1 proxy) $1 %'],
+          [/^Mega Hybrid \(Direkt \+ (\d+) Proxys · (.+)\) (\d+) %$/, 'Mega Hybrid (Direct + $1 proxies · $2) $3 %'],
+          [/^Mega Hybrid \(Direkt \+ (\d+) Proxys\) (\d+) %$/, 'Mega Hybrid (Direct + $1 proxies) $2 %'],
+          [/^Mega Hybrid \(Direkt · (.+)\) (\d+) %$/, 'Mega Hybrid (Direct · $1) $2 %'],
+          [/^Mega Hybrid \(Direkt\) (\d+) %$/, 'Mega Hybrid (Direct) $1 %'],
+          [/^Gespeichert \(([\d.,]+) Proxy\)$/, 'Saved ($1 proxy)'],
+          [/^Gespeichert \(([\d.,]+) Proxys\)$/, 'Saved ($1 proxies)'],
+          [/^([\d.,]+) Proxy bereit zum Speichern$/, '$1 proxy ready to save'],
+          [/^([\d.,]+) Proxys bereit zum Speichern$/, '$1 proxies ready to save'],
+          [/^MDD-Proxys übernehmen \(([\d.,]+)\)$/, 'Import MDD proxies ($1)'],
+          [/^([\d.,]+) \/ ([\d.,]+) aktiv$/, '$1 / $2 active'],
+          [/^~([\d.,]+) MB\/s bei ([\d.,]+) Slots$/, '~$1 MB/s at $2 slots'],
+          [/^([\d.,]+) schneller Proxy$/, '$1 fast proxy'],
+          [/^([\d.,]+) schnelle Proxys$/, '$1 fast proxies'],
+          [/^([\d.,]+) Auth-Fehler$/, '$1 auth errors'],
+          [/^Geprüft in ([\d.,]+) s$/, 'Tested in $1 s'],
+          [/^Proxy-Auth\/Whitelist fehlt für Server-IP (.+) - bitte beim Proxy-Anbieter freischalten oder Zugangsdaten \(user:pass@ip:port\) angeben\.$/, 'Proxy auth/whitelist missing for server IP $1 - please whitelist it at your proxy provider or provide credentials (user:pass@ip:port).'],
+          [/^([\d.,]+) Proxys verschlüsselt gespeichert - leer lassen zum Behalten oder neue Liste einfügen$/, '$1 proxies stored encrypted - leave empty to keep or paste a new list'],
+          [/^1 Proxy verschlüsselt gespeichert - leer lassen zum Behalten oder neue Liste einfügen$/, '1 proxy stored encrypted - leave empty to keep or paste a new list'],
+          [/^Gespeichert: (.+) \(leer lassen zum Behalten\)$/, 'Saved: $1 (leave empty to keep)'],
+          [/^([\d.,]+) Proxys aus (.+) importiert$/, '$1 proxies imported from $2'],
+          [/^1 Proxy aus (.+) importiert$/, '1 proxy imported from $1'],
+          [/^([\d.,]+) Proxys aus Multi-Debrid-Downloader übernommen$/, '$1 proxies imported from Multi-Debrid-Downloader'],
+          [/^1 Proxy aus Multi-Debrid-Downloader übernommen$/, '1 proxy imported from Multi-Debrid-Downloader'],
+          [/^Proxy-Import fehlgeschlagen: (.+)$/, 'Proxy import failed: $1'],
+          [/^Proxy-Test fehlgeschlagen: (.+)$/, 'Proxy test failed: $1']
         ]
       : [
           [/^Update v([\d.]+) available \(([^)]+)\)$/, 'Update v$1 verfügbar ($2)'],
@@ -1169,12 +1274,62 @@
           [/^Success rate across this host's last (\d+) uploads$/, 'Erfolgsrate aus den letzten $1 Uploads dieses Hosters'],
           [/^Running (\d+)$/, 'Läuft $1'],
           [/^Failed (\d+)$/, 'Fehler $1'],
-          [/^Update v(.+) available\. Click to install\.$/, 'Update v$1 verfügbar. Klicken zum Installieren.']
+          [/^Update v(.+) available\. Click to install\.$/, 'Update v$1 verfügbar. Klicken zum Installieren.'],
+          [/^Mega SmartProxy \((\d+) active\) (\d+) %$/, 'Mega SmartProxy ($1 aktiv) $2 %'],
+          [/^Mega download (\d+) % · (.+)$/, 'Mega-Download $1 % · $2'],
+          [/^Mega download (\d+) %$/, 'Mega-Download $1 %'],
+          [/^Mega Proxy Swarm \((\d+) active · (.+)\) (\d+) %$/, 'Mega Proxy-Schwarm ($1 aktiv · $2) $3 %'],
+          [/^Mega Proxy Swarm \((\d+) active\) (\d+) %$/, 'Mega Proxy-Schwarm ($1 aktiv) $2 %'],
+          [/^Mega Proxy Swarm \(testing proxies…\) (\d+) %$/, 'Mega Proxy-Schwarm (prüfe Proxys…) $1 %'],
+          [/^Mega Proxy Swarm \(testing proxies\.\.\.\) (\d+) %$/, 'Mega Proxy-Schwarm (prüfe Proxys…) $1 %'],
+          [/^Mega Hybrid \(Direct \+ 1 proxy · (.+)\) (\d+) %$/, 'Mega Hybrid (Direkt + 1 Proxy · $1) $2 %'],
+          [/^Mega Hybrid \(Direct \+ 1 proxy\) (\d+) %$/, 'Mega Hybrid (Direkt + 1 Proxy) $1 %'],
+          [/^Mega Hybrid \(Direct \+ (\d+) proxies · (.+)\) (\d+) %$/, 'Mega Hybrid (Direkt + $1 Proxys · $2) $3 %'],
+          [/^Mega Hybrid \(Direct \+ (\d+) proxies\) (\d+) %$/, 'Mega Hybrid (Direkt + $1 Proxys) $2 %'],
+          [/^Mega Hybrid \(Direct · (.+)\) (\d+) %$/, 'Mega Hybrid (Direkt · $1) $2 %'],
+          [/^Mega Hybrid \(Direct\) (\d+) %$/, 'Mega Hybrid (Direkt) $1 %'],
+          [/^Saved \(([\d.,]+) proxy\)$/, 'Gespeichert ($1 Proxy)'],
+          [/^Saved \(([\d.,]+) proxies\)$/, 'Gespeichert ($1 Proxys)'],
+          [/^([\d.,]+) proxy ready to save$/, '$1 Proxy bereit zum Speichern'],
+          [/^([\d.,]+) proxies ready to save$/, '$1 Proxys bereit zum Speichern'],
+          [/^Import MDD proxies \(([\d.,]+)\)$/, 'MDD-Proxys übernehmen ($1)'],
+          [/^([\d.,]+) \/ ([\d.,]+) active$/, '$1 / $2 aktiv'],
+          [/^~([\d.,]+) MB\/s at ([\d.,]+) slots$/, '~$1 MB/s bei $2 Slots'],
+          [/^([\d.,]+) fast proxy$/, '$1 schneller Proxy'],
+          [/^([\d.,]+) fast proxies$/, '$1 schnelle Proxys'],
+          [/^([\d.,]+) auth errors$/, '$1 Auth-Fehler'],
+          [/^Tested in ([\d.,]+) s$/, 'Geprüft in $1 s'],
+          [/^Proxy auth\/whitelist missing for server IP (.+) - please whitelist it at your proxy provider or provide credentials \(user:pass@ip:port\)\.$/, 'Proxy-Auth/Whitelist fehlt für Server-IP $1 - bitte beim Proxy-Anbieter freischalten oder Zugangsdaten (user:pass@ip:port) angeben.'],
+          [/^([\d.,]+) proxies stored encrypted - leave empty to keep or paste a new list$/, '$1 Proxys verschlüsselt gespeichert - leer lassen zum Behalten oder neue Liste einfügen'],
+          [/^1 proxy stored encrypted - leave empty to keep or paste a new list$/, '1 Proxy verschlüsselt gespeichert - leer lassen zum Behalten oder neue Liste einfügen'],
+          [/^Saved: (.+) \(leave empty to keep\)$/, 'Gespeichert: $1 (leer lassen zum Behalten)'],
+          [/^([\d.,]+) proxies imported from Multi-Debrid-Downloader$/, '$1 Proxys aus Multi-Debrid-Downloader übernommen'],
+          [/^1 proxy imported from Multi-Debrid-Downloader$/, '1 Proxy aus Multi-Debrid-Downloader übernommen'],
+          [/^([\d.,]+) proxies imported from (.+)$/, '$1 Proxys aus $2 importiert'],
+          [/^1 proxy imported from (.+)$/, '1 Proxy aus $1 importiert'],
+          [/^Proxy import failed: (.+)$/, 'Proxy-Import fehlgeschlagen: $1'],
+          [/^Proxy test failed: (.+)$/, 'Proxy-Test fehlgeschlagen: $1']
         ];
-    for (const [pattern, replacement] of patterns) {
-      if (pattern.test(core)) return `${leading}${core.replace(pattern, replacement)}${trailing}`;
+      for (const [pattern, replacement] of patterns) {
+        if (pattern.test(core)) {
+          result = `${leading}${core.replace(pattern, replacement)}${trailing}`;
+          break;
+        }
+      }
     }
-    return text;
+    if (cache.size >= TRANSLATE_CACHE_LIMIT) {
+      cache.delete(cache.keys().next().value);
+    }
+    cache.set(text, result);
+    return result;
+  }
+
+  function isIgnoredNode(node) {
+    if (!node) return true;
+    const element = node.nodeType === 1 ? node : node.parentElement;
+    if (!element) return false;
+    if (typeof element.closest === 'function') return Boolean(element.closest('[data-i18n-ignore]'));
+    return Boolean(element.hasAttribute && element.hasAttribute('data-i18n-ignore'));
   }
 
   function createDomLocalizer(documentRef) {
@@ -1186,6 +1341,7 @@
     let observer = null;
 
     function renderTextNode(node) {
+      if (isIgnoredNode(node)) return;
       const current = node.nodeValue || '';
       if (!textSources.has(node) || current !== textRendered.get(node)) textSources.set(node, current);
       const source = textSources.get(node);
@@ -1195,6 +1351,7 @@
     }
 
     function renderAttributes(element) {
+      if (!element || isIgnoredNode(element)) return;
       let sources = attributeSources.get(element);
       if (!sources) {
         sources = new Map();
@@ -1219,8 +1376,16 @@
         return;
       }
       if (node.nodeType !== 1 && node.nodeType !== 9 && node.nodeType !== 11) return;
-      if (node.nodeType === 1) renderAttributes(node);
-      const walker = documentRef.createTreeWalker(node, 5);
+      if (node.nodeType === 1) {
+        if (isIgnoredNode(node)) return;
+        renderAttributes(node);
+      }
+      const walker = documentRef.createTreeWalker(node, 5, {
+        acceptNode(candidate) {
+          if (candidate.nodeType === 1 && candidate.hasAttribute && candidate.hasAttribute('data-i18n-ignore')) return 2;
+          return 1;
+        }
+      });
       let current = walker.nextNode();
       while (current) {
         if (current.nodeType === 3) renderTextNode(current);
@@ -1230,7 +1395,9 @@
     }
 
     function setLanguage(value) {
-      language = normalizeLanguage(value);
+      const next = normalizeLanguage(value);
+      if (next !== language) clearTranslateCache();
+      language = next;
       documentRef.documentElement.lang = language;
       renderNode(documentRef.body || documentRef.documentElement);
       return language;
@@ -1241,9 +1408,13 @@
       if (!observer && documentRef.defaultView?.MutationObserver) {
         observer = new documentRef.defaultView.MutationObserver(records => {
           for (const record of records) {
-            if (record.type === 'characterData') renderTextNode(record.target);
-            else if (record.type === 'attributes') renderAttributes(record.target);
-            else record.addedNodes.forEach(renderNode);
+            if (record.type === 'characterData') {
+              if (!isIgnoredNode(record.target)) renderTextNode(record.target);
+            } else if (record.type === 'attributes') {
+              if (!isIgnoredNode(record.target)) renderAttributes(record.target);
+            } else if (!isIgnoredNode(record.target)) {
+              record.addedNodes.forEach(renderNode);
+            }
           }
         });
         observer.observe(documentRef.documentElement, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: attributes });
@@ -1254,5 +1425,5 @@
     return { start, setLanguage, translate: renderNode, getLanguage: () => language };
   }
 
-  return { normalizeLanguage, translateText, createDomLocalizer };
+  return { normalizeLanguage, translateText, clearTranslateCache, createDomLocalizer };
 });
