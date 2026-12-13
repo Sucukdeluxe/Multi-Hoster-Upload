@@ -1091,6 +1091,7 @@
     ['Kein Token gespeichert', 'No token saved'],
     ['Getrennt', 'Disconnected'],
     ['Verbindung wird hergestellt…', 'Connecting…'],
+    ['Verbindung wird wiederhergestellt…', 'Reconnecting…'],
     ['Token ungültig', 'Invalid token'],
     ['Verbindungsfehler', 'Connection error'],
     ['Verbindung erfolgreich.', 'Connection successful.'],
@@ -1102,6 +1103,11 @@
     ['Überspringt Dateien, die bereits im Upload-Log oder im Verlauf vorhanden sind.', 'Skips files already present in the upload log or history.'],
     ['Ziel-Hoster', 'Target hosts'],
     ['Ohne Auswahl werden automatisch alle aktiven Hoster genutzt.', 'If none are selected, all active hosts are used automatically.'],
+    ['Änderungen werden sofort gespeichert und mit CloudDrop synchronisiert. Mindestens ein aktiver Hoster bleibt ausgewählt.', 'Changes are saved immediately and synced with CloudDrop. At least one active host remains selected.'],
+    ['Mindestens ein aktiver Ziel-Hoster muss ausgewählt bleiben.', 'At least one active target host must remain selected.'],
+    ['Ziel-Hoster konnten nicht gespeichert werden.', 'Target hosts could not be saved.'],
+    ['Kein aktiver Hoster', 'No active host'],
+    ['(kein Account)', '(no account)'],
     ['Konto', 'Account'],
     ['Client', 'Client'],
     ['Zuletzt aktiv', 'Last active'],
@@ -1200,7 +1206,15 @@
     ['Sitzungsbericht konnte nicht exportiert werden.', 'Session report could not be exported.'],
     ['Jobs sind bereits im laufenden Batch.', 'Jobs are already in the active batch.'],
     ['Keine Jobs zum laufenden Batch hinzugefügt.', 'No jobs added to the active batch.'],
-    ['Keine Upload-Aufgaben gestartet.', 'No upload tasks started.']
+    ['Keine Upload-Aufgaben gestartet.', 'No upload tasks started.'],
+    ['Vorab-Queue', 'Pre-stage queue'],
+    ['MEGA startet', 'MEGA starting'],
+    ['MEGA lädt', 'MEGA loading'],
+    ['MEGA bereit · Wartet', 'MEGA ready · Queued'],
+    ['Lädt hoch', 'Uploading'],
+    ['MEGA-Vorab', 'MEGA pre-stage'],
+    ['Proxy-Auth prüfen', 'Check proxy auth'],
+    ['Ein Upload-Start läuft bereits - bitte kurz warten.', 'An upload start is already in progress - please wait a moment.']
   ];
   const deToEn = new Map(pairs);
   const enToDe = new Map(pairs.map(([de, en]) => [en, de]));
@@ -1430,7 +1444,17 @@
           [/^([\d.,]+) Proxys aus Multi-Debrid-Downloader übernommen$/, '$1 proxies imported from Multi-Debrid-Downloader'],
           [/^1 Proxy aus Multi-Debrid-Downloader übernommen$/, '1 proxy imported from Multi-Debrid-Downloader'],
           [/^Proxy-Import fehlgeschlagen: (.+)$/, 'Proxy import failed: $1'],
-          [/^Proxy-Test fehlgeschlagen: (.+)$/, 'Proxy test failed: $1']
+          [/^Proxy-Test fehlgeschlagen: (.+)$/, 'Proxy test failed: $1'],
+          [/^MEGA startet · ([\d.,]+)%$/, 'MEGA starting · $1%'],
+          [/^MEGA lädt · ([\d.,]+)%$/, 'MEGA loading · $1%'],
+          [/^Lädt hoch · ([\d.,]+)%(.*)$/, 'Uploading · $1%$2'],
+          [/^([\d.,]+) von ([\d.,]+) aktiv$/, '$1 of $2 active'],
+          [/^([\d.,]+) aktiv$/, '$1 active'],
+          [/^([\d.,]+) bereit$/, '$1 ready'],
+          [/^([\d.,]+) wartend$/, '$1 waiting'],
+          [/^Hybrid \(([\d.,]+) Slots\)$/, 'Hybrid ($1 slots)'],
+          [/^Proxy-Schwarm \(([\d.,]+) Slots\)$/, 'Proxy Swarm ($1 slots)'],
+          [/^Direkt \(([\d.,]+) Verb\.\)$/, 'Direct ($1 conn.)']
         ]
       : [
           [/^Update v([\d.]+) available \(([^)]+)\)$/, 'Update v$1 verfügbar ($2)'],
@@ -1498,7 +1522,17 @@
           [/^([\d.,]+) proxies imported from (.+)$/, '$1 Proxys aus $2 importiert'],
           [/^1 proxy imported from (.+)$/, '1 Proxy aus $1 importiert'],
           [/^Proxy import failed: (.+)$/, 'Proxy-Import fehlgeschlagen: $1'],
-          [/^Proxy test failed: (.+)$/, 'Proxy-Test fehlgeschlagen: $1']
+          [/^Proxy test failed: (.+)$/, 'Proxy-Test fehlgeschlagen: $1'],
+          [/^MEGA starting · ([\d.,]+)%$/, 'MEGA startet · $1%'],
+          [/^MEGA loading · ([\d.,]+)%$/, 'MEGA lädt · $1%'],
+          [/^Uploading · ([\d.,]+)%(.*)$/, 'Lädt hoch · $1%$2'],
+          [/^([\d.,]+) of ([\d.,]+) active$/, '$1 von $2 aktiv'],
+          [/^([\d.,]+) active$/, '$1 aktiv'],
+          [/^([\d.,]+) ready$/, '$1 bereit'],
+          [/^([\d.,]+) waiting$/, '$1 wartend'],
+          [/^Hybrid \(([\d.,]+) slots\)$/, 'Hybrid ($1 Slots)'],
+          [/^Proxy Swarm \(([\d.,]+) slots\)$/, 'Proxy-Schwarm ($1 Slots)'],
+          [/^Direct \(([\d.,]+) conn\.\)$/, 'Direkt ($1 Verb.)']
         ];
       if (target === 'en' && /^Jobs: /.test(core)) {
         result = `${leading}${core

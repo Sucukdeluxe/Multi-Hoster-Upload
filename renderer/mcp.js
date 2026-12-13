@@ -65,7 +65,31 @@
       await guard();
       for (const job of jobs) {
         if (job.uploadId) { _jobIndexByUploadId.delete(job.uploadId); _deletedJobIds.add(job.uploadId); }
-        Object.assign(job, { status: 'preview', error: null, result: null, bytesUploaded: 0, progress: 0, uploadId: null, mcpAdmission: true });
+        Object.assign(job, {
+          status: 'preview',
+          error: null,
+          result: null,
+          bytesUploaded: 0,
+          speedKbs: 0,
+          elapsed: 0,
+          remaining: 0,
+          progress: 0,
+          uploadId: null,
+          remoteResume: null,
+          statusDetail: null,
+          accountId: null,
+          failureDetails: null,
+          attempt: 0,
+          maxAttempts: 0,
+          mcpAdmission: true
+        });
+        if (typeof window._clearJobMegaRuntimeFields === 'function') {
+          window._clearJobMegaRuntimeFields(job);
+        } else {
+          for (const field of ['activeProxies', 'megaStage', 'megaMode', 'megaPhase', 'megaPct', 'megaWaitReason', 'megaSpeedBytesPerSec', 'megaDirectSlots', 'megaProxySlots', 'megaPoolHealthy', 'megaStageLeader', 'directSlots', 'proxySlots', 'proxyPoolReady', 'distinctProxiesUsed', 'proxyAuthWarning']) {
+            delete job[field];
+          }
+        }
       }
       redraw(); await persistQueueStateNow(); await guard();
       return await startSelectedUpload(jobs, { guard }) || { started: false };

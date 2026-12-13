@@ -1,5 +1,5 @@
 const { monitorEventLoopDelay, PerformanceObserver } = require('perf_hooks');
-const { app, BrowserWindow, ipcMain, dialog, clipboard, nativeTheme, Tray, Menu, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, clipboard, nativeTheme, Tray, Menu, nativeImage, powerMonitor } = require('electron');
 const { relaunchWithThreadpoolSize } = require('./lib/threadpool-relaunch');
 const _hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (!_hasSingleInstanceLock) {
@@ -72,6 +72,9 @@ const { MegaStageCoordinator } = require('./lib/mega-stage-coordinator');
 const {
   CloudDropBridgeClient,
   DEFAULT_CLOUDDROP_BRIDGE_SETTINGS,
+  normalizeHosterList,
+  resolveBridgeSelectedHosters,
+  buildBridgeHosterLabels,
   normalizeCloudDropBridgeSettings,
   redactBridgeSecrets
 } = require('./lib/clouddrop-bridge');
@@ -439,8 +442,9 @@ function getCloudDropBridgeAvailableHosters(cfg) {
   return ordered;
 }
 
-function getCloudDropBridgeSettings() {
-  const mega = configStore.load().globalSettings?.mega;
+function getCloudDropBridgeSettings(cfg) {
+  const loaded = cfg || configStore.load();
+  const mega = loaded.globalSettings?.mega;
   const raw = mega && typeof mega === 'object' ? mega.cloudDropBridge : null;
   const rawBaseUrl = typeof raw?.baseUrl === 'string' ? raw.baseUrl : '';
   const normalized = normalizeCloudDropBridgeSettings(raw || {});
@@ -453,6 +457,58 @@ function getCloudDropBridgeSettings() {
       ? normalized.clientName.trim().slice(0, 64)
       : fallbackName
   };
+}
+
+function buildCloudDropBridgeHostersState(cfg) {
+  const loaded = cfg || configStore.load();
+  const activeHosters = getCloudDropBridgeAvailableHosters(loaded);
+  const bridge = getCloudDropBridgeSettings(loaded);
+  const selectedHosters = resolveBridgeSelectedHosters(bridge.hosters, activeHosters);
+  const hosterLabels = buildBridgeHosterLabels(activeHosters);
+  const status = typeof cloudDropBridge !== 'undefined' && cloudDropBridge ? cloudDropBridge.getStatus() : null;
+  return {
+    activeHosters,
+    selectedHosters,
+    hosterLabels,
+    hostersRev: Number(status?.hostersRev || 0),
+    hostersUpdatedAt: bridge.hostersUpdatedAt || status?.hostersUpdatedAt || null
+  };
+}
+
+function buildCloudDropBridgeStatusPayload(baseStatus) {
+  const status = baseStatus || cloudDropBridge.getStatus();
+  let hosterState = {
+    activeHosters: [],
+    selectedHosters: [],
+    hosterLabels: {},
+    hostersRev: Number(status?.hostersRev || 0),
+    hostersUpdatedAt: status?.hostersUpdatedAt || null
+  };
+  try {
+    hosterState = buildCloudDropBridgeHostersState();
+  } catch {}
+  return {
+    ...status,
+    activeHosters: hosterState.activeHosters,
+    selectedHosters: hosterState.selectedHosters,
+    hosterLabels: hosterState.hosterLabels,
+    hostersRev: Number(status?.hostersRev ?? hosterState.hostersRev ?? 0),
+    hostersUpdatedAt: hosterState.hostersUpdatedAt || status?.hostersUpdatedAt || null
+  };
+}
+
+function emitCloudDropBridgeHostersUpdated(source = 'local', extra = {}) {
+  const state = buildCloudDropBridgeHostersState();
+  const payload = {
+    activeHosters: state.activeHosters,
+    selectedHosters: state.selectedHosters,
+    hosterLabels: state.hosterLabels,
+    hostersRev: extra.hostersRev !== undefined ? Number(extra.hostersRev) : state.hostersRev,
+    hostersUpdatedAt: extra.hostersUpdatedAt !== undefined ? extra.hostersUpdatedAt : state.hostersUpdatedAt,
+    source
+  };
+  safeSend('clouddrop-bridge:hosters-updated', payload);
+  return payload;
 }
 
 const MEGA_DOWNLOAD_MODES = new Set(['auto', 'proxy-swarm', 'hybrid', 'direct-only']);
@@ -888,16 +944,91 @@ function hasMegaProxyConfigChanged(prevMega, nextMega) {
     || resolveMegaProxySlots(prev, null) !== resolveMegaProxySlots(next, null);
 }
 
+let sharedMegaSmartProxyManager = null;
+let sharedMegaSmartProxyConfigKey = '';
+
+function getMegaProxyConfigKey(mega) {
+  const cfg = mega && typeof mega === 'object' ? mega : {};
+  const downloadMode = normalizeMegaDownloadMode(cfg.downloadMode, cfg.smartProxyEnabled);
+  return JSON.stringify({
+    downloadMode,
+    smartProxyEnabled: downloadMode !== 'direct-only',
+    customProxiesEnc: typeof cfg.customProxiesEnc === 'string' ? cfg.customProxiesEnc : '',
+    customProxyUrlEnc: typeof cfg.customProxyUrlEnc === 'string' ? cfg.customProxyUrlEnc : '',
+    smartProxyConfig: typeof cfg.smartProxyConfig === 'string' ? cfg.smartProxyConfig : '',
+    proxyUrlRefreshMinutes: clampMegaInt(cfg.proxyUrlRefreshMinutes, 15, 5, 1440),
+    usePublicProxyFallback: cfg.usePublicProxyFallback !== false,
+    proxyMaxParallelSlots: resolveMegaProxySlots(cfg, null)
+  });
+}
+
+function destroySharedMegaProxyManager() {
+  const stale = sharedMegaSmartProxyManager;
+  sharedMegaSmartProxyManager = null;
+  sharedMegaSmartProxyConfigKey = '';
+  if (!stale) return Promise.resolve();
+  try {
+    if (typeof stale.destroy === 'function') {
+      return Promise.resolve(stale.destroy()).catch(() => {});
+    }
+    if (typeof stale.close === 'function') {
+      return Promise.resolve(stale.close()).catch(() => {});
+    }
+  } catch {}
+  return Promise.resolve();
+}
+
+function getOrCreateSharedMegaProxyManager(megaCfg) {
+  const cfg = megaCfg && typeof megaCfg === 'object' ? megaCfg : {};
+  const downloadMode = normalizeMegaDownloadMode(cfg.downloadMode, cfg.smartProxyEnabled);
+  const smartProxyEnabled = downloadMode !== 'direct-only';
+  if (!smartProxyEnabled) {
+    if (sharedMegaSmartProxyManager) {
+      void destroySharedMegaProxyManager();
+    }
+    return null;
+  }
+  const nextKey = getMegaProxyConfigKey(cfg);
+  if (sharedMegaSmartProxyManager && sharedMegaSmartProxyConfigKey === nextKey) {
+    return sharedMegaSmartProxyManager;
+  }
+  if (sharedMegaSmartProxyManager) {
+    void destroySharedMegaProxyManager();
+  }
+  const proxyMaxParallelSlots = resolveMegaProxySlots(cfg, null);
+  sharedMegaSmartProxyManager = new MegaSmartProxyManager({
+    customProxies: typeof cfg.customProxiesEnc === 'string' ? cfg.customProxiesEnc : '',
+    customProxyUrl: typeof cfg.customProxyUrlEnc === 'string' ? cfg.customProxyUrlEnc : '',
+    proxyUrlRefreshMinutes: clampMegaInt(cfg.proxyUrlRefreshMinutes, 15, 5, 1440),
+    usePublicProxyFallback: cfg.usePublicProxyFallback !== false,
+    rawProxyConfig: typeof cfg.smartProxyConfig === 'string' ? cfg.smartProxyConfig : '',
+    prewarmTargetHealthy: Math.max(16, Math.min(64, proxyMaxParallelSlots))
+  });
+  sharedMegaSmartProxyConfigKey = nextKey;
+  return sharedMegaSmartProxyManager;
+}
+
 function notifyUploadManagerMegaSettingsChanged(prevMega, nextGlobal) {
+  const proxyChanged = hasMegaProxyConfigChanged(prevMega, nextGlobal?.mega);
+  if (proxyChanged) {
+    void destroySharedMegaProxyManager();
+  }
   if (!uploadManager) return;
   try {
     uploadManager.updateSettings(null, nextGlobal);
   } catch (error) {
     debugLog(`mega settings runtime update failed: ${error.message}`);
   }
-  if (!hasMegaProxyConfigChanged(prevMega, nextGlobal?.mega)) return;
+  if (!proxyChanged) return;
   try {
-    if (typeof uploadManager.invalidateMegaProxyManager === 'function') {
+    const replacement = getOrCreateSharedMegaProxyManager(nextGlobal?.mega);
+    if (uploadManager._megaOptions) {
+      uploadManager._megaOptions.proxyManager = replacement;
+    }
+    if (uploadManager._megaProxyManager && !uploadManager._ownsMegaProxyManager) {
+      uploadManager._megaProxyManager = null;
+      uploadManager._megaProxyConfigKey = '';
+    } else if (typeof uploadManager.invalidateMegaProxyManager === 'function') {
       uploadManager.invalidateMegaProxyManager();
     } else if (typeof uploadManager.resetMegaProxyManager === 'function') {
       uploadManager.resetMegaProxyManager();
@@ -1420,21 +1551,115 @@ async function handleCloudDropBridgeJob(job) {
   }
 }
 
+async function handleCloudDropBridgePreferencesUpdate(prefs) {
+  if (!prefs || typeof prefs !== 'object') return null;
+  const cfg = configStore.load();
+  const activeHosters = getCloudDropBridgeAvailableHosters(cfg);
+  const currentBridge = getCloudDropBridgeSettings(cfg);
+  const currentEffective = resolveBridgeSelectedHosters(currentBridge.hosters, activeHosters);
+  const incomingRaw = Array.isArray(prefs.selectedHosters)
+    ? prefs.selectedHosters
+    : (Array.isArray(prefs.defaultHosters)
+      ? prefs.defaultHosters
+      : (Array.isArray(prefs.hosters) ? prefs.hosters : []));
+  const normalizedIncoming = normalizeHosterList(incomingRaw);
+  const activeSet = new Set(activeHosters);
+  const filtered = normalizedIncoming.filter(h => activeSet.has(h));
+  const rev = Number.isFinite(Number(prefs.rev)) ? Math.max(0, Math.floor(Number(prefs.rev))) : 0;
+  const incomingUpdatedAt = typeof prefs.updatedAt === 'string' && Number.isFinite(Date.parse(prefs.updatedAt))
+    ? new Date(Date.parse(prefs.updatedAt)).toISOString()
+    : new Date().toISOString();
+
+  if (activeHosters.length > 0 && filtered.length === 0) {
+    return {
+      applied: false,
+      selectedHosters: currentEffective,
+      activeHosters,
+      hostersUpdatedAt: currentBridge.hostersUpdatedAt,
+      needsReconcileHeartbeat: true
+    };
+  }
+
+  const nextSelected = activeHosters.length > 0 ? filtered : normalizedIncoming;
+  const needsReconcileHeartbeat = filtered.length !== normalizedIncoming.length;
+
+  if (
+    rev === 0
+    && currentBridge.hostersUpdatedAt
+    && Date.parse(incomingUpdatedAt) <= Date.parse(currentBridge.hostersUpdatedAt)
+  ) {
+    return {
+      applied: false,
+      selectedHosters: currentEffective,
+      activeHosters,
+      hostersUpdatedAt: currentBridge.hostersUpdatedAt,
+      needsReconcileHeartbeat: false
+    };
+  }
+
+  const sameEffective = nextSelected.length === currentEffective.length
+    && nextSelected.every((h, idx) => currentEffective[idx] === h);
+  const sameStored = Array.isArray(currentBridge.hosters)
+    && currentBridge.hosters.length === nextSelected.length
+    && currentBridge.hosters.every((h, idx) => nextSelected[idx] === h);
+
+  if (!sameEffective || !sameStored) {
+    if (closeFlushRequested || quitTeardownStarted) {
+      return {
+        applied: false,
+        selectedHosters: currentEffective,
+        activeHosters,
+        hostersUpdatedAt: currentBridge.hostersUpdatedAt,
+        needsReconcileHeartbeat: false
+      };
+    }
+    await configStore.saveMegaSettings((existingMega) => {
+      const existing = existingMega && typeof existingMega === 'object' ? existingMega : {};
+      const existingBridge = normalizeCloudDropBridgeSettings(existing.cloudDropBridge || {});
+      return {
+        ...existing,
+        cloudDropBridge: {
+          ...existingBridge,
+          hosters: nextSelected,
+          hostersUpdatedAt: incomingUpdatedAt
+        }
+      };
+    });
+  }
+
+  cloudDropBridge.applySyncedHostersSnapshot(nextSelected, rev, incomingUpdatedAt, activeHosters);
+  emitCloudDropBridgeHostersUpdated('clouddrop', {
+    hostersRev: rev,
+    hostersUpdatedAt: incomingUpdatedAt
+  });
+  logCloudDropBridge('info', `Hoster-Auswahl von CloudDrop synchronisiert (rev=${rev}): [${nextSelected.join(',')}]`);
+
+  return {
+    applied: true,
+    selectedHosters: nextSelected,
+    activeHosters,
+    hostersUpdatedAt: incomingUpdatedAt,
+    needsReconcileHeartbeat
+  };
+}
+
 const cloudDropBridge = new CloudDropBridgeClient({
-  getSettings: getCloudDropBridgeSettings,
+  getSettings: () => getCloudDropBridgeSettings(),
   getRuntimeInfo: () => {
-    const availableHosters = getCloudDropBridgeAvailableHosters(configStore.load());
-    const bridge = getCloudDropBridgeSettings();
-    const configuredDefaults = Array.isArray(bridge.hosters)
-      ? bridge.hosters.filter(h => h !== 'clouddrop.cc' && availableHosters.includes(h))
-      : [];
+    const cfg = configStore.load();
+    const availableHosters = getCloudDropBridgeAvailableHosters(cfg);
+    const bridge = getCloudDropBridgeSettings(cfg);
+    const selectedHosters = resolveBridgeSelectedHosters(bridge.hosters, availableHosters);
     return {
       appVersion: app.getVersion(),
       availableHosters,
-      defaultHosters: configuredDefaults.length > 0 ? configuredDefaults : availableHosters
+      defaultHosters: selectedHosters,
+      hosterLabels: buildBridgeHosterLabels(availableHosters),
+      hostersUpdatedAt: bridge.hostersUpdatedAt || null
     };
   },
   onJob: handleCloudDropBridgeJob,
+  onPreferencesUpdate: handleCloudDropBridgePreferencesUpdate,
   logger: {
     info: msg => logCloudDropBridge('info', msg),
     warn: msg => logCloudDropBridge('warn', msg),
@@ -1452,7 +1677,7 @@ cloudDropBridge.on('status', status => {
       `status state=${status?.state || 'unknown'} connected=${connected}${status?.lastError ? ` error="${status.lastError}"` : ''}`
     );
   }
-  safeSend('clouddrop-bridge:status', status);
+  safeSend('clouddrop-bridge:status', buildCloudDropBridgeStatusPayload(status));
 });
 configStore.setPerfLog((m) => { try { logInfo(m); } catch {} });
 const onlineBackupKeyring = createOnlineBackupKeyring({
@@ -2972,7 +3197,8 @@ function sanitizeMegaSettingsForRenderer(mega) {
       hasToken: hasBridgeToken,
       autoStart: bridge.autoStart !== false,
       skipDuplicates: bridge.skipDuplicates === true,
-      hosters: Array.isArray(bridge.hosters) ? bridge.hosters.filter(h => h !== 'clouddrop.cc') : []
+      hosters: Array.isArray(bridge.hosters) ? bridge.hosters.filter(h => h !== 'clouddrop.cc') : [],
+      hostersUpdatedAt: bridge.hostersUpdatedAt || null
     }
   };
 }
@@ -3816,6 +4042,15 @@ app.whenReady().then(async () => {
   void runAutomaticUpdateCheck(true);
   updateCheckInterval = setInterval(() => { void runAutomaticUpdateCheck(true); }, 5 * 60 * 1000);
   updateCheckInterval.unref?.();
+  try {
+    powerMonitor?.on?.('resume', () => {
+      if (quitTeardownStarted || closeFlushRequested || !cloudDropBridgeStarted) return;
+      logCloudDropBridge('info', 'System aus Standby zurückgekehrt, stelle Bridge-Verbindung wieder her');
+      try {
+        cloudDropBridge.nudgeReconnect({ abortInFlightPoll: true, reason: 'power-resume' });
+      } catch {}
+    });
+  } catch {}
 }).catch(error => {
   logError('app.whenReady failed', error);
   _writeCrashLog('APP WHENREADY FAILED', error);
@@ -3870,6 +4105,7 @@ app.on('will-quit', () => {
     try { uploadManager.cancel(); } catch {}
     try { uploadManager.dispose?.(); } catch {}
   }
+  try { void destroySharedMegaProxyManager(); } catch {}
   try { _accountCooldowns.dispose?.(); } catch {}
   try { stopFolderMonitor(); } catch {}
   try { destroyDropTargetWindow(); } catch {}
@@ -3944,12 +4180,51 @@ ipcMain.handle('cloud-log:backfill', async event => {
 
 ipcMain.handle('clouddrop-bridge:status', event => {
   if (!isTrustedOnlineBackupIpcEvent(event)) return null;
-  return cloudDropBridge.getStatus();
+  return buildCloudDropBridgeStatusPayload();
+});
+
+ipcMain.handle('clouddrop-bridge:set-hosters', async (event, hosters) => {
+  if (!isTrustedOnlineBackupIpcEvent(event)) {
+    return { ok: false, error: 'Zugriff verweigert' };
+  }
+  assertConfigWriteAllowed();
+  const cfg = configStore.load();
+  const activeHosters = getCloudDropBridgeAvailableHosters(cfg);
+  const normalized = normalizeHosterList(hosters);
+  const activeSet = new Set(activeHosters);
+  const filtered = normalized.filter(h => activeSet.has(h));
+  if (activeHosters.length > 0 && filtered.length === 0) {
+    return {
+      ok: false,
+      error: 'Mindestens ein aktiver Hoster erforderlich',
+      ...buildCloudDropBridgeHostersState(cfg)
+    };
+  }
+  const hostersUpdatedAt = new Date().toISOString();
+  await configStore.saveMegaSettings((existingMega) => {
+    const existing = existingMega && typeof existingMega === 'object' ? existingMega : {};
+    const existingBridge = normalizeCloudDropBridgeSettings(existing.cloudDropBridge || {});
+    return {
+      ...existing,
+      cloudDropBridge: {
+        ...existingBridge,
+        hosters: filtered,
+        hostersUpdatedAt
+      }
+    };
+  });
+  cloudDropBridge.notifyHostersChanged({ forceLocalHosters: true });
+  const payload = emitCloudDropBridgeHostersUpdated('local', { hostersUpdatedAt });
+  return {
+    ok: true,
+    hosters: payload.selectedHosters,
+    ...payload
+  };
 });
 
 ipcMain.handle('clouddrop-bridge:test', async (event, override = {}) => {
   if (!isTrustedOnlineBackupIpcEvent(event)) {
-    return { ok: false, statusCode: 0, error: 'Zugriff verweigert', status: cloudDropBridge.getStatus() };
+    return { ok: false, statusCode: 0, error: 'Zugriff verweigert', status: buildCloudDropBridgeStatusPayload() };
   }
   const current = getCloudDropBridgeSettings();
   const src = override && typeof override === 'object' ? override : {};
@@ -3977,13 +4252,13 @@ ipcMain.handle('clouddrop-bridge:test', async (event, override = {}) => {
   };
   try {
     const result = await cloudDropBridge.testConnection(effectiveOverride);
-    return { ...result, status: cloudDropBridge.getStatus() };
+    return { ...result, status: buildCloudDropBridgeStatusPayload() };
   } catch (error) {
     return {
       ok: false,
       statusCode: 0,
       error: redactBridgeMessage(error?.message || String(error || 'Verbindungstest fehlgeschlagen')),
-      status: cloudDropBridge.getStatus()
+      status: buildCloudDropBridgeStatusPayload()
     };
   }
 });
@@ -4009,6 +4284,10 @@ ipcMain.handle('save-config', async (_event, config) => {
     }
   }
   let prevMega = null;
+  let prevActiveHostersKey = '';
+  try {
+    prevActiveHostersKey = getCloudDropBridgeAvailableHosters(configStore.load()).join(',');
+  } catch {}
   await configStore.save((current) => {
     const existingGlobal = current.globalSettings || {};
     prevMega = existingGlobal.mega ? { ...existingGlobal.mega } : null;
@@ -4039,9 +4318,14 @@ ipcMain.handle('save-config', async (_event, config) => {
     }
     return next;
   });
-  const nextGlobal = configStore.load().globalSettings;
+  const nextConfig = configStore.load();
+  const nextGlobal = nextConfig.globalSettings;
+  const nextActiveHostersKey = getCloudDropBridgeAvailableHosters(nextConfig).join(',');
   notifyUploadManagerMegaSettingsChanged(prevMega, nextGlobal);
   reconfigureCloudDropBridge();
+  if (nextActiveHostersKey !== prevActiveHostersKey) {
+    emitCloudDropBridgeHostersUpdated('accounts');
+  }
   if (config && config.globalSettings) _invalidateLogSettings(nextGlobal);
   try {
     if (config && config.globalSettings && Object.prototype.hasOwnProperty.call(config.globalSettings, 'logVerbose')) {
@@ -4488,7 +4772,8 @@ ipcMain.handle('start-upload', async (_event, payload) => {
   if (!settingsImportGate.canStartUpload()) return { error: 'Einstellungen werden gerade importiert' };
   if (uploadManager) {
     const existingManager = uploadManager;
-    const inTeardown = existingManager._acceptingAdditionalJobs === false || !existingManager.running;
+    const inTeardown = existingManager._hasStartedBatch === true
+      && (existingManager._acceptingAdditionalJobs === false || !existingManager.running);
     if (!inTeardown) {
       debugLog(`start-upload: rejected (existing upload active, running=${Boolean(existingManager.running)}, acceptingAdditionalJobs=${String(existingManager._acceptingAdditionalJobs)})`);
       return { error: 'Ein Upload wird bereits ausgeführt oder abgeschlossen' };
@@ -4562,7 +4847,10 @@ ipcMain.handle('start-upload', async (_event, payload) => {
     return { started: false, taskCount: 0, skippedJobs };
   }
 
+  const sharedMegaProxyManager = getOrCreateSharedMegaProxyManager(config.globalSettings?.mega);
   uploadManager = new UploadManager(config.hosterSettings || {}, config.globalSettings || {}, buildAccountPools(config), {
+    megaProxyManager: sharedMegaProxyManager,
+    keepMegaProxyWarm: true,
     acquireDoodstreamSession: (task) => doodstreamHealthCoordinator.acquire({
       username: String(task.username || '').trim(),
       password: String(task.password || '').trim()
@@ -5356,6 +5644,7 @@ async function syncImportedRuntime(config, prevMega = null) {
   }
   try {
     reconfigureCloudDropBridge();
+    emitCloudDropBridgeHostersUpdated('import');
   } catch (error) {
     debugLog(`backup clouddrop-bridge sync failed: ${error.message}`);
   }
@@ -5997,6 +6286,9 @@ ipcMain.handle('save-mega-settings', async (_event, megaSettings) => {
   const nextGlobal = configStore.load().globalSettings;
   notifyUploadManagerMegaSettingsChanged(prevMega, nextGlobal);
   reconfigureCloudDropBridge();
+  if (JSON.stringify(prevMega?.cloudDropBridge?.hosters || []) !== JSON.stringify(nextGlobal?.mega?.cloudDropBridge?.hosters || [])) {
+    emitCloudDropBridgeHostersUpdated('local');
+  }
   return sanitizeMegaSettingsForRenderer(nextGlobal?.mega);
 });
 
@@ -6469,6 +6761,9 @@ ipcMain.handle('save-global-settings', async (_event, globalSettings) => {
   _invalidateLogSettings(nextGlobal);
   notifyUploadManagerMegaSettingsChanged(prevMega, nextGlobal);
   reconfigureCloudDropBridge();
+  if (JSON.stringify(prevMega?.cloudDropBridge?.hosters || []) !== JSON.stringify(nextGlobal?.mega?.cloudDropBridge?.hosters || [])) {
+    emitCloudDropBridgeHostersUpdated('local');
+  }
   refreshTrayLanguage();
   return true;
 });

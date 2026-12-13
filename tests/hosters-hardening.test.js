@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
+const net = require('node:net');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
@@ -21,6 +22,11 @@ const ClouddropUploader = require('../lib/clouddrop-upload');
 const { uploadViaLease, shutdownLeasePool } = require('../lib/clouddrop-lease');
 const { e64 } = require('../lib/clouddrop-lease-crypto');
 const { createDoodstreamOtpCoordinator } = require('../lib/account-auth');
+const {
+  isHttpParserError,
+  isContentLengthMismatchError,
+  isPrematureCloseError
+} = require('../lib/http-error-utils');
 
 function makeFetchResponse(body, status = 200, headers = {}) {
   const text = typeof body === 'string' ? body : JSON.stringify(body);
@@ -1117,4 +1123,254 @@ test('clouddrop-lease rejects HTTP 200 corrupt or null JSON, clouddrop-upload pr
   }, 200, { 'content-type': 'application/json' });
   const vidmolyCrlf = new VidmolyUploader({ cookies: [['vidmoly_session', 's1']], csrfToken: 'c1', userId: '1' });
   await assert.rejects(() => vidmolyCrlf.getUploadParams(), /Ungültige Upload-Server-Adresse/);
+});
+
+test('HTTPParserError (code=undefined) and UND_ERR_RES_CONTENT_LENGTH_MISMATCH are transient across UploadManager and DoodstreamUploader without account rotation', async () => {
+  const parserErrNoCode = new Error('Response does not match the HTTP/1.1 protocol (Missing expected CR after header value)');
+  parserErrNoCode.name = 'HTTPParserError';
+  parserErrNoCode[Symbol.for('undici.error.UND_ERR_HTTP_PARSER')] = true;
+
+  const parserErrHpe = Object.assign(new Error('parse error'), { code: 'HPE_CR_EXPECTED' });
+  const wrappedParserErr = new TypeError('fetch failed', { cause: parserErrNoCode });
+  const clMismatchErr = Object.assign(
+    new Error('Response body length does not match content-length header'),
+    { name: 'ResponseContentLengthMismatchError', code: 'UND_ERR_RES_CONTENT_LENGTH_MISMATCH' }
+  );
+  const prematureErr = Object.assign(new Error('Premature close'), { code: 'ERR_STREAM_PREMATURE_CLOSE' });
+  const abortErr = Object.assign(new Error('Aborted'), { name: 'AbortError' });
+
+  assert.equal(isHttpParserError(parserErrNoCode), true);
+  assert.equal(isHttpParserError(parserErrHpe), true);
+  assert.equal(isHttpParserError(wrappedParserErr), true);
+  assert.equal(isHttpParserError(abortErr), false);
+  assert.equal(isContentLengthMismatchError(clMismatchErr), true);
+  assert.equal(isPrematureCloseError(prematureErr), true);
+
+  const mgr = new UploadManager(
+    { 'byse.sx': { parallelCount: 1, retries: 1 } },
+    {},
+    {
+      'byse.sx': [
+        { id: 'acc-1', apiKey: 'k1' },
+        { id: 'acc-2', apiKey: 'k2' }
+      ]
+    }
+  );
+  assert.equal(mgr._isTransientNetworkError(parserErrNoCode), true);
+  assert.equal(mgr._isTransientNetworkError(parserErrHpe), true);
+  assert.equal(mgr._isTransientNetworkError(wrappedParserErr), true);
+  assert.equal(mgr._isTransientNetworkError(clMismatchErr), true);
+  assert.equal(mgr._isTransientNetworkError(prematureErr), true);
+  assert.equal(mgr._isTransientNetworkError(abortErr), false);
+
+  const dood = new DoodstreamUploader({ cookies: [['xfsts', 's1']], sessId: 's1' });
+  assert.equal(dood._isTransientLoginError(parserErrNoCode), true);
+  assert.equal(dood._isTransientLoginError(clMismatchErr), true);
+  assert.equal(dood._isTransientLoginError(prematureErr), true);
+  assert.equal(dood._isTransientLoginError(abortErr), false);
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-parser-norot-'));
+  try {
+    const sampleFile = path.join(tmpDir, 'clip.mkv');
+    await fsp.writeFile(sampleFile, Buffer.alloc(1024, 0x33));
+    mgr._sleep = async () => {};
+    let rotated = false;
+    mgr.on('account-failed', () => { rotated = true; });
+    const attemptedAccounts = [];
+    mgr._executeUpload = async (task) => {
+      attemptedAccounts.push(task.accountId);
+      if (attemptedAccounts.length === 1) {
+        throw parserErrNoCode;
+      }
+      return {
+        download_url: 'https://byse.sx/d/ok1',
+        embed_url: 'https://byse.sx/e/ok1',
+        file_code: 'ok1'
+      };
+    };
+
+    let summary = null;
+    mgr.once('batch-done', (s) => { summary = s; });
+    await mgr.startBatch([{
+      jobId: 'j-parser-1',
+      file: sampleFile,
+      hoster: 'byse.sx',
+      accountId: 'acc-1',
+      apiKey: 'k1'
+    }]);
+
+    assert.equal(rotated, false);
+    assert.deepEqual(attemptedAccounts, ['acc-1', 'acc-1']);
+    assert.equal(summary.succeeded, 1);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('hosters, VoeUploader, and VidmolyUploader run baseline recovery or mark transientNetwork on post-body HTTPParserError', async (t) => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-hoster-bare-lf-'));
+  const sampleFile = path.join(tmpDir, 'RecoveredEpisode.mkv');
+  await fsp.writeFile(sampleFile, Buffer.alloc(2048, 0x77));
+
+  const sockets = new Set();
+  const rawServer = net.createServer((sock) => {
+    sockets.add(sock);
+    sock.once('close', () => sockets.delete(sock));
+    let headerBuf = Buffer.alloc(0);
+    let headerParsed = false;
+    let contentLength = 0;
+    let bodyBytes = 0;
+    let responded = false;
+
+    const respondMalformed = () => {
+      if (responded) return;
+      responded = true;
+      sock.end(
+        'HTTP/1.1 200 OK\r\n' +
+        'Content-Length: 16\r\n' +
+        'X-Broken: bad\n' +
+        '\r\n' +
+        '{"status":200}\r\n'
+      );
+    };
+
+    sock.on('data', (chunk) => {
+      if (!headerParsed) {
+        headerBuf = Buffer.concat([headerBuf, chunk]);
+        const idx = headerBuf.indexOf('\r\n\r\n');
+        if (idx === -1) return;
+        headerParsed = true;
+        const headerStr = headerBuf.subarray(0, idx).toString('latin1');
+        const clMatch = /content-length:\s*(\d+)/i.exec(headerStr);
+        contentLength = clMatch ? Number(clMatch[1]) : 0;
+        bodyBytes = headerBuf.length - (idx + 4);
+      } else {
+        bodyBytes += chunk.length;
+      }
+      if (bodyBytes >= contentLength) {
+        respondMalformed();
+      }
+    });
+  });
+
+  const port = await new Promise((resolve, reject) => {
+    rawServer.once('error', reject);
+    rawServer.listen(0, '127.0.0.1', () => {
+      rawServer.off('error', reject);
+      resolve(rawServer.address().port);
+    });
+  });
+
+  const apiServer = createTrackedHttpServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (String(req.url || '').includes('/file/list')) {
+      byseListCount += 1;
+      if (returnMatchInList) {
+        res.end(JSON.stringify({
+          status: 200,
+          result: { files: [{ file_code: 'byseRec1', title: 'RecoveredEpisode' }] }
+        }));
+        return;
+      }
+      res.end(JSON.stringify({ status: 200, result: { files: [] } }));
+      return;
+    }
+    res.end(JSON.stringify({ status: 200, result: {} }));
+  });
+  const apiPort = await apiServer.listen();
+
+  const originalFetch = global.fetch;
+  t.after(async () => {
+    global.fetch = originalFetch;
+    await apiServer.close();
+    for (const s of sockets) s.destroy();
+    sockets.clear();
+    await new Promise((r) => rawServer.close(() => r()));
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  const rawUploadUrl = `http://127.0.0.1:${port}/upload`;
+
+  let byseListCount = 0;
+  let returnMatchInList = true;
+  global.fetch = async (url) => {
+    const s = String(url);
+    if (s.includes('/upload/server')) {
+      return makeFetchResponse({ status: 200, result: rawUploadUrl }, 200, { 'content-type': 'application/json' });
+    }
+    return makeFetchResponse({ status: 200, result: {} }, 200, { 'content-type': 'application/json' });
+  };
+
+  const rewrittenHosters = loadHostersWithUrlRewrite((url) => {
+    if (url.includes('/file/list')) {
+      return `http://127.0.0.1:${apiPort}/file/list`;
+    }
+    return url;
+  });
+  const origByseDelay = rewrittenHosters.__test.BYSE_POLL.delayMs;
+  const origByseAttempts = rewrittenHosters.__test.BYSE_POLL.attempts;
+  rewrittenHosters.__test.BYSE_POLL.delayMs = 5;
+  rewrittenHosters.__test.BYSE_POLL.attempts = 2;
+  t.after(() => {
+    rewrittenHosters.__test.BYSE_POLL.delayMs = origByseDelay;
+    rewrittenHosters.__test.BYSE_POLL.attempts = origByseAttempts;
+  });
+
+  const recoveredByse = await rewrittenHosters.uploadFile('byse.sx', sampleFile, 'byse-key-1', null, null, null, {
+    byseBaseline: new Set()
+  });
+  assert.equal(recoveredByse.file_code, 'byseRec1');
+  assert.ok(byseListCount >= 1);
+
+  returnMatchInList = false;
+  await assert.rejects(
+    () => rewrittenHosters.uploadFile('byse.sx', sampleFile, 'byse-key-2', null, null, null, {
+      byseBaseline: new Set()
+    }),
+    (err) => {
+      assert.equal(err.transientNetwork, true);
+      return true;
+    }
+  );
+
+  const voe = new VoeUploader({ cookies: [['voe_sess', 's1']] });
+  voe._captureFileCodes = async () => new Set(['oldVoe']);
+  voe._getUploadParams = async () => ({ csrfToken: 'csrf-1', storage: null });
+  voe._getDeliveryNode = async () => ({ uploadServer: rawUploadUrl, sessionId: 'sess-1' });
+  let voeShouldRecover = true;
+  voe._resolveUploadedFile = async () => (voeShouldRecover
+    ? { file_code: 'voeRec1', download_url: 'https://voe.sx/voeRec1', embed_url: 'https://voe.sx/e/voeRec1' }
+    : null);
+
+  const recoveredVoe = await voe.upload(sampleFile);
+  assert.equal(recoveredVoe.file_code, 'voeRec1');
+
+  voeShouldRecover = false;
+  await assert.rejects(
+    () => voe.upload(sampleFile),
+    (err) => {
+      assert.equal(err.transientNetwork, true);
+      return true;
+    }
+  );
+
+  const vm = new VidmolyUploader({ cookies: [['vidmoly_session', 's1']], csrfToken: 'c1', userId: '1' });
+  vm.getUploadParams = async () => ({ uploadUrl: rawUploadUrl, params: { sess_id: 's1' }, fileFieldName: 'file' });
+  vm._captureVmFileCodes = async () => new Set(['oldVm']);
+  let vmShouldRecover = true;
+  vm._resolveUploadedFileFromVmApi = async () => (vmShouldRecover
+    ? { file_code: 'vmRec1', download_url: 'https://vidmoly.me/w/vmRec1', embed_url: 'https://vidmoly.me/embed-vmRec1.html' }
+    : null);
+
+  const recoveredVm = await vm.upload(sampleFile);
+  assert.equal(recoveredVm.file_code, 'vmRec1');
+
+  vmShouldRecover = false;
+  await assert.rejects(
+    () => vm.upload(sampleFile),
+    (err) => {
+      assert.equal(err.transientNetwork, true);
+      return true;
+    }
+  );
 });
