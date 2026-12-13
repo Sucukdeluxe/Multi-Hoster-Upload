@@ -142,6 +142,7 @@ const sourceFiles = [
   'tests/build-dependency-compatibility.test.js',
   'tests/clouddrop-bridge.test.js',
   'tests/clouddrop-bridge-stress.test.js',
+  'tests/mass-upload-resilience.test.js',
   'tests/mega-metadata-resilience.test.js',
 ];
 const screenshotFiles = [

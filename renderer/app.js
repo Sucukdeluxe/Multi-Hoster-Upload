@@ -163,6 +163,7 @@ let selectedUploadHosters = [];
 let config = { hosters: {}, hosterSettings: {}, globalSettings: {} };
 let hosterSettings = {};
 let uploading = false;
+let pendingUploadStartCount = 0;
 let healthCheckRunning = false;
 let healthCheckRequestSequence = 0;
 let automationRuntimeStatus = Object.freeze({});
@@ -2527,7 +2528,7 @@ function restoreQueueStateFromConfig() {
 
   selectedFiles = Array.isArray(pending.selectedFiles)
     ? pending.selectedFiles
-      .filter(file => file && file.path)
+      .filter(file => file && file.path && !String(file.path).startsWith('mega://'))
       .map(file => ({
         path: file.path,
         name: file.name || file.path.split(/[\\/]/).pop(),
@@ -2597,10 +2598,14 @@ function restoreQueueStateFromConfig() {
 
 function buildPersistedQueueState() {
   const persistableJobs = queueJobs.filter(job => !['done', 'skipped'].includes(job.status));
-  const selectedFileMap = new Map(selectedFiles.map(file => [file.path, file]));
+  const selectedFileMap = new Map(
+    selectedFiles
+      .filter(file => file && file.path && !String(file.path).startsWith('mega://'))
+      .map(file => [file.path, file])
+  );
 
   for (const job of persistableJobs) {
-    if (job.file && job.sourceType !== 'mega' && job.automationAdmission !== true && job.mcpAdmission !== true && !selectedFileMap.has(job.file)) {
+    if (job.file && job.sourceType !== 'mega' && !String(job.file).startsWith('mega://') && job.automationAdmission !== true && job.mcpAdmission !== true && !selectedFileMap.has(job.file)) {
       selectedFileMap.set(job.file, {
         path: job.file,
         name: job.fileName,
@@ -5002,7 +5007,13 @@ async function startUpload(opts) {
       jobs: jobsToStart.map(serializeUploadJob),
       sourceCleanupGroups: cleanupPreparation.groups
     };
-    const result = await window.api.startUpload(uploadPayload);
+    let result = null;
+    pendingUploadStartCount++;
+    try {
+      result = await window.api.startUpload(uploadPayload);
+    } finally {
+      pendingUploadStartCount = Math.max(0, pendingUploadStartCount - 1);
+    }
     if (result && result.error) {
       restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
       restoreUploadJobStates(originalStates);
@@ -5025,10 +5036,15 @@ async function startUpload(opts) {
       await showAppAlert(error, 'Upload-Start fehlgeschlagen');
       return { ok: false, error };
     }
+    uploading = true;
+    if (!(opts && opts._autoRetry)) _cancelAutoRetry(true);
+    else _cancelAutoRetry(false);
     if (result?.sourceCleanupFingerprints && window.SourceCleanupPolicy) {
       window.SourceCleanupPolicy.applyFingerprints(queueJobs, result.sourceCleanupFingerprints);
     }
     _markSkippedJobs(result);
+    updateQueueActionButtons();
+    updateStatusBar();
     persistQueueStateSoon();
 
     return { ok: true };
@@ -5060,7 +5076,9 @@ function _markSkippedJobs(result) {
 async function startSelectedUpload(explicitJobs, options = {}) {
   if (await isAutomationPaused()) return { ok: false, added: 0, started: false, error: 'Automatik ist pausiert' };
   if (options.guard) await options.guard();
-  const scopedJobs = Array.isArray(explicitJobs) ? explicitJobs : _getVisibleSelectedQueueJobs();
+  _cancelAutoRetry(true);
+  let scopedJobs = Array.isArray(explicitJobs) ? explicitJobs : _getVisibleSelectedQueueJobs();
+  let fellBackFromActiveBatch = false;
   if (uploading) {
     _hydrateMissingJobSizes();
     const addable = scopedJobs.filter(j => isStartableQueueStatus(j.status));
@@ -5090,68 +5108,86 @@ async function startSelectedUpload(explicitJobs, options = {}) {
         return { ok: false, added: 0, started: false, error };
       }
 
-      if (result && result.error === 'Kein Upload aktiv') {
+      const skippedCount = Array.isArray(result?.skippedJobs) ? result.skippedJobs.length : 0;
+      const alreadyCount = Array.isArray(result?.alreadyInBatchJobIds) ? result.alreadyInBatchJobIds.length : 0;
+      const unaddedSendable = addRequest.sendableJobs.length - skippedCount - alreadyCount;
+      const isBatchEnding = !result
+        || result.error === 'Kein Upload aktiv'
+        || result.error === 'batch-ending'
+        || result.rejected === 'batch-ending'
+        || (result.ok === false && !result.error)
+        || (!result.error && addRequest.sendableJobs.length > 0 && Number(result.added) === 0 && unaddedSendable > 0);
+
+      if (isBatchEnding) {
         restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
         restoreUploadJobStates(originalStates);
         uploading = false;
         updateQueueActionButtons();
         updateStatusBar();
-        return startSelectedUpload(addable, options);
-      }
-      if (result && result.error) {
-        restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
-        restoreUploadJobStates(originalStates);
-        renderQueueTable();
-        const error = sanitizeUploadControlError(result.error, 'Jobs konnten nicht hinzugefügt werden.');
-        if (!options.suppressToast) showCopyToast(error, 6000, 'error');
-        return { ok: false, added: 0, started: false, error };
-      }
-      const outcome = applyAddJobsOutcome(addable, result, {
-        analysis: addRequest,
-        cleanupStates: cleanupPreparation.rollbackStates,
-        uploadStates: originalStates
-      });
-      renderQueueTable();
-      if (!outcome.consistent) {
-        persistQueueStateSoon();
-        const error = 'Jobs konnten nicht eindeutig bestätigt werden.';
-        if (!options.suppressToast) showCopyToast(error, 6000, 'error');
-        return { ok: false, added: 0, started: false, error };
-      }
-      applyAddJobsFingerprints(addRequest, result?.sourceCleanupFingerprints);
-      persistQueueStateSoon();
-      const added = outcome.added;
-      const skipped = Array.isArray(result && result.skippedJobs) ? result.skippedJobs.length : 0;
-      const alreadyInBatch = Array.isArray(result && result.alreadyInBatchJobIds)
-        ? result.alreadyInBatchJobIds.length
-        : Math.max(0, addable.length - added - skipped);
-      const toastParts = [];
-      if (added > 0) toastParts.push(`${added} hinzugefügt`);
-      if (alreadyInBatch > 0) toastParts.push(`${alreadyInBatch} bereits im Batch`);
-      if (skipped > 0) toastParts.push(`${skipped} ohne gültigen Account`);
-      if (!options.suppressToast) {
+        scopedJobs = addable;
+        fellBackFromActiveBatch = true;
+      } else {
         if (result && result.error) {
-          showCopyToast(`Jobs konnten nicht hinzugefügt werden: ${result.error}`, 6000, 'error');
-        } else if (toastParts.length > 0) {
-          showCopyToast(`Jobs: ${toastParts.join(', ')}`);
-        } else {
-          showCopyToast('Keine Jobs hinzugefügt');
+          restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
+          restoreUploadJobStates(originalStates);
+          renderQueueTable();
+          const error = sanitizeUploadControlError(result.error, 'Jobs konnten nicht hinzugefügt werden.');
+          if (!options.suppressToast) showCopyToast(error, 6000, 'error');
+          return { ok: false, added: 0, started: false, error };
         }
+        const outcome = applyAddJobsOutcome(addable, result, {
+          analysis: addRequest,
+          cleanupStates: cleanupPreparation.rollbackStates,
+          uploadStates: originalStates
+        });
+        renderQueueTable();
+        if (!outcome.consistent) {
+          persistQueueStateSoon();
+          const error = 'Jobs konnten nicht eindeutig bestätigt werden.';
+          if (!options.suppressToast) showCopyToast(error, 6000, 'error');
+          return { ok: false, added: 0, started: false, error };
+        }
+        applyAddJobsFingerprints(addRequest, result?.sourceCleanupFingerprints);
+        persistQueueStateSoon();
+        const added = outcome.added;
+        const skipped = Array.isArray(result && result.skippedJobs) ? result.skippedJobs.length : 0;
+        const alreadyInBatch = Array.isArray(result && result.alreadyInBatchJobIds)
+          ? result.alreadyInBatchJobIds.length
+          : Math.max(0, addable.length - added - skipped);
+        const toastParts = [];
+        if (added > 0) toastParts.push(`${added} hinzugefügt`);
+        if (alreadyInBatch > 0) toastParts.push(`${alreadyInBatch} bereits im Batch`);
+        if (skipped > 0) toastParts.push(`${skipped} ohne gültigen Account`);
+        if (!options.suppressToast) {
+          if (result && result.error) {
+            showCopyToast(`Jobs konnten nicht hinzugefügt werden: ${result.error}`, 6000, 'error');
+          } else if (toastParts.length > 0) {
+            showCopyToast(`Jobs: ${toastParts.join(', ')}`);
+          } else {
+            showCopyToast('Keine Jobs hinzugefügt');
+          }
+        }
+        if (added <= 0) {
+          const noStartError = skipped > 0
+            ? `${skipped} Job${skipped === 1 ? '' : 's'} ohne gültigen Account übersprungen.`
+            : (alreadyInBatch > 0 ? 'Jobs sind bereits im laufenden Batch.' : 'Keine Jobs zum laufenden Batch hinzugefügt.');
+          return { ok: false, added: 0, started: false, error: noStartError };
+        }
+        return { ok: true, added, started: true };
       }
-      if (added <= 0) {
-        const noStartError = skipped > 0
-          ? `${skipped} Job${skipped === 1 ? '' : 's'} ohne gültigen Account übersprungen.`
-          : (alreadyInBatch > 0 ? 'Jobs sind bereits im laufenden Batch.' : 'Keine Jobs zum laufenden Batch hinzugefügt.');
-        return { ok: false, added: 0, started: false, error: noStartError };
-      }
-      return { ok: true, added, started: true };
     }
+  }
+  if (fellBackFromActiveBatch) {
+    if (await isAutomationPaused()) return { ok: false, added: 0, started: false, error: 'Automatik ist pausiert' };
+    if (options.guard) await options.guard();
+    _cancelAutoRetry(true);
   }
   uploading = true;
   updateQueueActionButtons();
 
-  const hosters = Array.isArray(explicitJobs) && explicitJobs.length > 0
-    ? [...new Set(explicitJobs.map(j => j.hoster).filter(Boolean))]
+  const hosterSourceJobs = fellBackFromActiveBatch ? scopedJobs : explicitJobs;
+  const hosters = Array.isArray(hosterSourceJobs) && hosterSourceJobs.length > 0
+    ? [...new Set(hosterSourceJobs.map(j => j.hoster).filter(Boolean))]
     : getSelectedHosters();
   const jobsToStart = scopedJobs.filter(job => isStartableQueueStatus(job.status));
   if (jobsToStart.length === 0) { uploading = false; updateQueueActionButtons(); return { ok: false, added: 0, started: false, error: 'Keine startbaren Jobs vorhanden.' }; }
@@ -5178,8 +5214,27 @@ async function startSelectedUpload(explicitJobs, options = {}) {
       jobs: jobsToStart.map(serializeUploadJob),
       sourceCleanupGroups: cleanupPreparation.groups
     };
-    if (options.guard) await options.guard();
-    const result = await window.api.startUpload(uploadPayload);
+    let result = null;
+    pendingUploadStartCount++;
+    try {
+      const maxBusyRetries = fellBackFromActiveBatch ? 40 : 0;
+      for (let attempt = 0; attempt <= maxBusyRetries; attempt++) {
+        if (attempt > 0) {
+          await new Promise(resolve => setTimeout(resolve, 250));
+          if (await isAutomationPaused()) {
+            result = { error: 'Automatik ist pausiert' };
+            break;
+          }
+        }
+        if (options.guard) await options.guard();
+        result = await window.api.startUpload(uploadPayload);
+        if (!fellBackFromActiveBatch || result?.error !== 'Ein Upload wird bereits ausgeführt oder abgeschlossen') {
+          break;
+        }
+      }
+    } finally {
+      pendingUploadStartCount = Math.max(0, pendingUploadStartCount - 1);
+    }
     if (result && result.error) {
       restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
       restoreUploadJobStates(originalStates);
@@ -5219,10 +5274,14 @@ async function startSelectedUpload(explicitJobs, options = {}) {
       }
       return { ok: false, added: 0, started: false, error };
     }
+    uploading = true;
+    _cancelAutoRetry(true);
     if (result?.sourceCleanupFingerprints && window.SourceCleanupPolicy) {
       window.SourceCleanupPolicy.applyFingerprints(queueJobs, result.sourceCleanupFingerprints);
     }
     _markSkippedJobs(result);
+    updateQueueActionButtons();
+    updateStatusBar();
     persistQueueStateSoon();
 
     const startedCount = typeof result?.taskCount === 'number' && result.taskCount > 0
@@ -5397,7 +5456,7 @@ function _handleProgressImpl(data) {
 function handleBatchDone(summary) {
   sessionAutomationCompletions.clear();
   invalidateAutomationEvidenceSnapshot();
-  uploading = false;
+  uploading = pendingUploadStartCount > 0;
   applySummaryResults(summary);
   _deletedJobIds.clear(); // Free memory — stale IDs no longer needed after batch completes
   // Prune session-stats sets to current queue contents. Without this, IDs
@@ -5474,10 +5533,12 @@ function handleBatchDone(summary) {
   if (queueJobs.some((job) => !['done', 'skipped'].includes(job.status))) persistQueueStateSoon(true);
   else clearPersistedQueueStateSoon();
 
-  lastUploadStats = { state: 'idle', globalSpeedKbs: 0, totalBytes: lastUploadStats.totalBytes, elapsed: lastUploadStats.elapsed, activeJobs: 0 };
+  if (pendingUploadStartCount === 0) {
+    lastUploadStats = { state: 'idle', globalSpeedKbs: 0, totalBytes: lastUploadStats.totalBytes, elapsed: lastUploadStats.elapsed, activeJobs: 0 };
+  }
   updateStatusBar();
   _refreshSessionFailedSnapshot();
-  _scheduleAutoRetryIfNeeded();
+  if (pendingUploadStartCount === 0) _scheduleAutoRetryIfNeeded();
 }
 
 let _sessionFailedKeys = new Set();
@@ -5507,8 +5568,11 @@ function _scheduleAutoRetryIfNeeded() {
   const waitMin = delayMin * nextRound;
   _autoRetryState.round = nextRound;
   showCopyToast(`Auto-Retry Runde ${nextRound}/${rounds}: ${retryable.length} transiente Fehler werden in ${waitMin} min neu versucht.`, 10000);
-  _autoRetryState.timer = setTimeout(() => {
+  _autoRetryState.timer = setTimeout(async () => {
     _autoRetryState.timer = null;
+    if (uploading || pendingUploadStartCount > 0) return;
+    if (await isAutomationPaused()) return;
+    if (uploading || pendingUploadStartCount > 0) return;
     const jobs = _collectAutoRetryableJobs();
     if (jobs.length === 0) { _autoRetryState.round = 0; return; }
     for (const j of jobs) {
@@ -5925,7 +5989,7 @@ function moveSelectedJobs(direction) {
 function syncSelectedFilesFromQueue() {
   const fileMap = new Map();
   queueJobs
-    .filter((job) => job.automationAdmission !== true && job.mcpAdmission !== true && !['done', 'skipped', 'aborted'].includes(job.status))
+    .filter((job) => job.sourceType !== 'mega' && !String(job.file || '').startsWith('mega://') && job.automationAdmission !== true && job.mcpAdmission !== true && !['done', 'skipped', 'aborted'].includes(job.status))
     .forEach((job) => {
       if (!job.file || fileMap.has(job.file)) return;
       fileMap.set(job.file, {
@@ -5986,17 +6050,22 @@ function maybeAddSessionFile(job) {
 
 function applySummaryResults(summary) {
   const files = Array.isArray(summary?.files) ? summary.files : [];
-  // Build a (fileName + hoster) → job map once so the per-result lookup is O(1)
-  // instead of O(|queueJobs|). Big batches (hundreds of files × multiple hosters)
-  // otherwise become O(n²).
+  const jobById = new Map();
   const jobByKey = new Map();
   for (const j of queueJobs) {
     if (j.status === 'preview') continue;
+    if (j.id) jobById.set(j.id, j);
     jobByKey.set(`${j.fileName}\u0001${j.hoster}`, j);
   }
   for (const file of files) {
     for (const result of file.results || []) {
-      const job = jobByKey.get(`${file.name}\u0001${result.hoster}`);
+      let job = result.jobId ? jobById.get(result.jobId) : null;
+      if (!job) {
+        const fallbackJob = jobByKey.get(`${file.name}\u0001${result.hoster}`);
+        if (fallbackJob && (!result.jobId || !fallbackJob.id)) {
+          job = fallbackJob;
+        }
+      }
       if (!job) continue;
       if (result.status === 'done') {
         job.status = 'done';
