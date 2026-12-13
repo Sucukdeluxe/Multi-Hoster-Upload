@@ -18,18 +18,21 @@
 
     for (const job of items) {
       const status = job?.status;
+      const megaPhase = job?.megaPhase || null;
+      const isMegaWaiting = megaPhase === 'queued' || megaPhase === 'staged-ready';
+      const isMegaActive = megaPhase === 'downloading' || megaPhase === 'starting';
       const totalBytes = Number(job?.bytesTotal) || 0;
       const uploadedBytes = Number(job?.bytesUploaded) || 0;
       const pendingBytes = Math.max(0, totalBytes - uploadedBytes);
       totalSize += totalBytes;
 
-      if (status === 'uploading' || status === 'getting-server' || status === 'retrying') {
+      if (!isMegaWaiting && (status === 'uploading' || status === 'getting-server' || status === 'retrying' || isMegaActive)) {
         inProgress++;
         remaining++;
         inProgressBytes += uploadedBytes;
         bytesRemaining += pendingBytes;
         remainingSize += pendingBytes;
-      } else if (status === 'preview' || status === 'queued') {
+      } else if (isMegaWaiting || status === 'preview' || status === 'queued') {
         remaining++;
         bytesRemaining += pendingBytes;
         remainingSize += pendingBytes;

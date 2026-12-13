@@ -10,7 +10,12 @@ const test = require('node:test');
 
 const {
   CloudDropBridgeClient,
+  CLOUDDROP_BRIDGE_HOSTER_LABELS,
   DEFAULT_CLOUDDROP_BRIDGE_SETTINGS,
+  DEFAULT_POLL_TIMEOUT_SECONDS,
+  DEFAULT_BACKOFF_DELAYS_MS,
+  resolveBridgeSelectedHosters,
+  buildBridgeHosterLabels,
   normalizeCloudDropBridgeSettings,
   validateCloudDropBridgeToken,
   validateCloudDropBridgeBaseUrl,
@@ -91,8 +96,11 @@ test('settings defaults, token/url validation and normalization', () => {
     clientName: '',
     autoStart: true,
     skipDuplicates: false,
-    hosters: []
+    hosters: [],
+    hostersUpdatedAt: null
   });
+  assert.equal(DEFAULT_POLL_TIMEOUT_SECONDS, 20);
+  assert.deepEqual(DEFAULT_BACKOFF_DELAYS_MS, [1000, 2000, 5000, 15000, 30000]);
 
   assert.equal(normalizeCloudDropBridgeSettings({}).skipDuplicates, false);
   assert.equal(normalizeCloudDropBridgeSettings({ skipDuplicates: true }).skipDuplicates, true);
@@ -140,7 +148,8 @@ test('settings defaults, token/url validation and normalization', () => {
     clientName: 'VODSERVER-202',
     autoStart: false,
     skipDuplicates: true,
-    hosters: ['voe.sx', 'byse.sx']
+    hosters: ['voe.sx', 'byse.sx'],
+    hostersUpdatedAt: null
   });
 
   const preserved = normalizeCloudDropBridgeSettings({ enabled: true, token: '' }, existing);
@@ -233,7 +242,18 @@ test('testConnection sends heartbeat contract payload and handles 200, 401 and i
       clientName: 'VODSERVER-202',
       appVersion: '2.1.99',
       availableHosters: ['voe.sx', 'byse.sx', 'vidmoly.me'],
-      defaultHosters: ['voe.sx', 'byse.sx']
+      defaultHosters: ['voe.sx', 'byse.sx'],
+      activeHosters: ['voe.sx', 'byse.sx', 'vidmoly.me'],
+      selectedHosters: ['voe.sx', 'byse.sx'],
+      hosterLabels: {
+        'voe.sx': 'VOE',
+        'byse.sx': 'BYSE',
+        'vidmoly.me': 'Vidmoly'
+      },
+      ackedHostersRev: 0,
+      knownHostersRev: 0,
+      hostersRev: 0,
+      hostersUpdatedAt: null
     });
 
     const unauthResult = await client.testConnection({ token: OTHER_TOKEN });
@@ -528,10 +548,11 @@ test('transient 503 errors back off and recover cleanly to connected', async () 
   try {
     client.start();
     await waitForCondition(() => pollAttempts >= 2 && client.getStatus().state === 'connected');
-    assert.equal(states.includes('error'), true);
+    assert.equal(states.includes('reconnecting'), true);
+    assert.equal(states.includes('error'), false);
     assert.equal(client.getStatus().state, 'connected');
     assert.equal(client.getStatus().lastError, null);
-    assert.ok(heartbeatAttempts >= 4);
+    assert.ok(heartbeatAttempts >= 3);
   } finally {
     await client.stop();
     await server.close();
@@ -772,7 +793,8 @@ test('secret-store, config-store, and settings-backup roundtrip protects bridge 
       clientName: 'VODSERVER-202',
       autoStart: true,
       skipDuplicates: false,
-      hosters: ['voe.sx', 'byse.sx']
+      hosters: ['voe.sx', 'byse.sx'],
+      hostersUpdatedAt: null
     });
 
     await reloadedStore.saveRendererGlobalSettings({
@@ -1299,4 +1321,663 @@ test('extended ack retry window defaults to 5 attempts and succeeds on attempt 4
     await client.stop();
     await server.close();
   }
+});
+
+test('transient 502 and ECONNRESET stay in reconnecting during grace window and escalate to error past threshold then recover', async () => {
+  let pollCalls = 0;
+  let heartbeatCalls = 0;
+  const statusHistory = [];
+
+  const mockFetch = async (url) => {
+    if (String(url).includes('/heartbeat')) {
+      heartbeatCalls += 1;
+      if (heartbeatCalls === 1) {
+        return new Response(JSON.stringify({
+          ok: true,
+          client: { id: 'cli-grace', name: 'grace-node', accountUsername: 'MEGA' },
+          serverTime: '2026-12-13T17:00:00.000Z'
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (heartbeatCalls === 2) {
+        return new Response(JSON.stringify({ error: 'Bad Gateway' }), {
+          status: 502,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (heartbeatCalls === 3) {
+        const cause = Object.assign(new Error('socket reset'), { code: 'ECONNRESET' });
+        throw Object.assign(new TypeError('fetch failed'), { cause });
+      }
+      return new Response(JSON.stringify({
+        ok: true,
+        client: { id: 'cli-grace', name: 'grace-node', accountUsername: 'MEGA' },
+        serverTime: '2026-12-13T17:00:10.000Z'
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (String(url).includes('/poll')) {
+      pollCalls += 1;
+      if (pollCalls === 1) {
+        return new Response(JSON.stringify({ error: 'Bad Gateway' }), {
+          status: 502,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      if (pollCalls === 2) {
+        return new Response(JSON.stringify({ error: 'Service Unavailable' }), {
+          status: 503,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      await new Promise(resolve => setTimeout(resolve, 150));
+      return new Response(JSON.stringify({
+        ok: true,
+        jobs: [],
+        serverTime: '2026-12-13T17:00:11.000Z'
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const client = new CloudDropBridgeClient({
+    getSettings: () => ({ enabled: true, baseUrl: 'https://clouddrop.cc', token: VALID_TOKEN, clientName: 'grace-node' }),
+    fetchImpl: mockFetch,
+    backoffDelaysMs: [15, 20, 25],
+    errorThreshold: 3,
+    jitterRatio: 0,
+    pollTimeoutSeconds: 1,
+    heartbeatIntervalMs: 30000
+  });
+  client.on('status', st => statusHistory.push({ state: st.state, lastError: st.lastError }));
+
+  try {
+    client.start();
+    await waitForCondition(() => pollCalls >= 3 && client.getStatus().state === 'connected');
+    const reconnectingEvents = statusHistory.filter(item => item.state === 'reconnecting');
+    const errorEvents = statusHistory.filter(item => item.state === 'error');
+    assert.ok(reconnectingEvents.length >= 1);
+    assert.equal(reconnectingEvents.every(item => item.lastError === null), true);
+    assert.ok(errorEvents.length >= 1);
+    assert.equal(errorEvents.some(item => item.lastError === 'fetch failed'), false);
+    assert.equal(
+      errorEvents.some(item => String(item.lastError || '').includes('Bad Gateway') || String(item.lastError || '').includes('ECONNRESET')),
+      true
+    );
+    assert.equal(client.getStatus().state, 'connected');
+    assert.equal(client.getStatus().lastError, null);
+  } finally {
+    await client.stop();
+  }
+});
+
+test('HTTP 403 immediately stops bridge as unauthorized without retrying', async () => {
+  let requests = 0;
+  const mockFetch = async () => {
+    requests += 1;
+    return new Response(JSON.stringify({ error: 'Token gesperrt' }), {
+      status: 403,
+      headers: { 'content-type': 'application/json' }
+    });
+  };
+  const client = new CloudDropBridgeClient({
+    getSettings: () => ({ enabled: true, baseUrl: 'https://clouddrop.cc', token: VALID_TOKEN }),
+    fetchImpl: mockFetch,
+    backoffDelaysMs: [10, 10],
+    jitterRatio: 0
+  });
+  try {
+    client.start();
+    await waitForCondition(() => client.getStatus().state === 'unauthorized');
+    await new Promise(resolve => setTimeout(resolve, 100));
+    assert.equal(requests, 1);
+    assert.equal(client.getStatus().state, 'unauthorized');
+  } finally {
+    await client.stop();
+  }
+});
+
+test('server graceful draining response pauses briefly and keeps connected state with zero errors', async () => {
+  let pollCount = 0;
+  const pollTimestamps = [];
+  const states = [];
+
+  const server = await startMockServer(async (req, res, url) => {
+    if (url.pathname === '/api/cloud/mhu-bridge/heartbeat') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        client: { id: 'cli-drain', name: 'drain-node', accountUsername: 'MEGA' },
+        serverTime: new Date().toISOString()
+      }));
+      return;
+    }
+    if (url.pathname === '/api/cloud/mhu-bridge/poll') {
+      pollCount += 1;
+      pollTimestamps.push(Date.now());
+      if (pollCount === 1) {
+        res.writeHead(200, { 'Content-Type': 'application/json', Connection: 'close' });
+        res.end(JSON.stringify({
+          ok: true,
+          jobs: [],
+          draining: true,
+          retryAfterMs: 60,
+          serverTime: new Date().toISOString()
+        }));
+        return;
+      }
+      await new Promise(resolve => {
+        const t = setTimeout(resolve, 250);
+        req.on('close', () => {
+          clearTimeout(t);
+          resolve();
+        });
+      });
+      if (!res.writableEnded) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, jobs: [], serverTime: new Date().toISOString() }));
+      }
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const client = new CloudDropBridgeClient({
+    getSettings: () => ({ enabled: true, baseUrl: server.baseUrl, token: VALID_TOKEN, clientName: 'drain-node' }),
+    pollTimeoutSeconds: 1,
+    heartbeatIntervalMs: 30000,
+    backoffDelaysMs: [500, 1000],
+    jitterRatio: 0
+  });
+  client.on('status', st => states.push(st.state));
+
+  try {
+    client.start();
+    await waitForCondition(() => pollCount >= 2);
+    assert.ok(pollTimestamps[1] - pollTimestamps[0] >= 45);
+    assert.equal(states.includes('error'), false);
+    assert.equal(states.includes('reconnecting'), false);
+    assert.equal(client.getStatus().state, 'connected');
+    assert.equal(client.getStatus().lastError, null);
+  } finally {
+    await client.stop();
+    await server.close();
+  }
+});
+
+test('stale keep-alive socket error on GET /poll performs 1 transparent retry without leaving connected', async () => {
+  let pollAttempts = 0;
+  const states = [];
+
+  const mockFetch = async (url) => {
+    if (String(url).includes('/heartbeat')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        client: { id: 'cli-ka', name: 'ka-node', accountUsername: 'MEGA' },
+        serverTime: new Date().toISOString()
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (String(url).includes('/poll')) {
+      pollAttempts += 1;
+      if (pollAttempts === 1) {
+        const cause = Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' });
+        throw Object.assign(new TypeError('fetch failed'), { cause });
+      }
+      await new Promise(resolve => setTimeout(resolve, 150));
+      return new Response(JSON.stringify({
+        ok: true,
+        jobs: [],
+        serverTime: new Date().toISOString()
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const client = new CloudDropBridgeClient({
+    getSettings: () => ({ enabled: true, baseUrl: 'https://clouddrop.cc', token: VALID_TOKEN, clientName: 'ka-node' }),
+    fetchImpl: mockFetch,
+    pollTimeoutSeconds: 1,
+    heartbeatIntervalMs: 30000,
+    backoffDelaysMs: [200, 400],
+    jitterRatio: 0
+  });
+  client.on('status', st => states.push(st.state));
+
+  try {
+    client.start();
+    await waitForCondition(() => pollAttempts >= 2);
+    await new Promise(resolve => setTimeout(resolve, 60));
+    assert.equal(states.includes('error'), false);
+    assert.equal(states.includes('reconnecting'), false);
+    assert.equal(client.getStatus().state, 'connected');
+    assert.equal(client.getStatus().lastError, null);
+  } finally {
+    await client.stop();
+  }
+});
+
+test('testConnection wakes long backoff immediately and nudgeReconnect recovers cleanly after power resume', async () => {
+  let failHeartbeats = true;
+  let heartbeatCalls = 0;
+  let pollCalls = 0;
+  let pollAbortedCount = 0;
+  const states = [];
+
+  const mockFetch = async (url, init) => {
+    if (String(url).includes('/heartbeat')) {
+      heartbeatCalls += 1;
+      if (failHeartbeats) {
+        return new Response(JSON.stringify({ error: 'Upstream down' }), {
+          status: 502,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      return new Response(JSON.stringify({
+        ok: true,
+        client: { id: 'cli-wake', name: 'wake-node', accountUsername: 'MEGA' },
+        serverTime: new Date().toISOString()
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (String(url).includes('/poll')) {
+      pollCalls += 1;
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 5000);
+        const onAbort = () => {
+          clearTimeout(timer);
+          pollAbortedCount += 1;
+          const abortErr = new Error('aborted');
+          abortErr.name = 'AbortError';
+          reject(abortErr);
+        };
+        if (init?.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        init?.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+      return new Response(JSON.stringify({ ok: true, jobs: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const client = new CloudDropBridgeClient({
+    getSettings: () => ({ enabled: true, baseUrl: 'https://clouddrop.cc', token: VALID_TOKEN, clientName: 'wake-node' }),
+    fetchImpl: mockFetch,
+    errorThreshold: 1,
+    backoffDelaysMs: [30000],
+    jitterRatio: 0,
+    pollTimeoutSeconds: 5,
+    heartbeatIntervalMs: 30000
+  });
+  client.on('status', st => states.push(st.state));
+
+  try {
+    client.start();
+    await waitForCondition(() => client.getStatus().state === 'error' && heartbeatCalls === 1);
+
+    failHeartbeats = false;
+    const t0 = Date.now();
+    const res = await client.testConnection();
+    assert.equal(res.ok, true);
+    assert.equal(client.getStatus().state, 'connected');
+    await waitForCondition(() => pollCalls >= 1, 1500);
+    assert.ok(Date.now() - t0 < 2000);
+
+    const statesBeforeResume = states.length;
+    client.nudgeReconnect({ abortInFlightPoll: true, reason: 'power-resume' });
+    await waitForCondition(() => pollAbortedCount >= 1 && pollCalls >= 2 && client.getStatus().state === 'connected', 2000);
+    const statesAfterResume = states.slice(statesBeforeResume);
+    assert.equal(statesAfterResume.includes('reconnecting'), true);
+    assert.equal(statesAfterResume.includes('error'), false);
+    assert.equal(client.getStatus().state, 'connected');
+  } finally {
+    await client.stop();
+  }
+});
+
+test('hoster resolution defaults to all active hosters, filters disabled accounts, debounces local toggles, and syncs incoming poll hostersSync without echo loop', async () => {
+  const allFour = ['voe.sx', 'byse.sx', 'vidmoly.me', 'doodstream.com'];
+  assert.deepEqual(resolveBridgeSelectedHosters([], allFour), allFour);
+  assert.deepEqual(resolveBridgeSelectedHosters(['voe.sx', 'vidmoly.me', 'clouddrop.cc'], ['voe.sx', 'byse.sx']), ['voe.sx']);
+  assert.deepEqual(resolveBridgeSelectedHosters(['vidmoly.me'], ['voe.sx', 'byse.sx']), ['voe.sx', 'byse.sx']);
+  assert.deepEqual(resolveBridgeSelectedHosters(['voe.sx'], []), []);
+  assert.deepEqual(buildBridgeHosterLabels(allFour), CLOUDDROP_BRIDGE_HOSTER_LABELS);
+
+  const heartbeats = [];
+  const pollQueries = [];
+  const pollTimes = [];
+  const prefUpdates = [];
+  let currentSettings = {
+    enabled: true,
+    baseUrl: '',
+    token: VALID_TOKEN,
+    clientName: 'sync-node',
+    hosters: [],
+    hostersUpdatedAt: null
+  };
+  let releaseSecondPoll = null;
+  let pollCounter = 0;
+
+  const server = await startMockServer(async (req, res, url, body) => {
+    if (req.method === 'POST' && url.pathname === '/api/cloud/mhu-bridge/heartbeat') {
+      heartbeats.push(body);
+      const rev = body.forceLocalHosters ? 6 : 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        hostersRev: rev,
+        client: {
+          id: 'cli-sync',
+          name: body.clientName,
+          accountUsername: 'MEGA',
+          hostersRev: rev
+        },
+        serverTime: '2026-12-13T17:30:00.000Z'
+      }));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/api/cloud/mhu-bridge/poll') {
+      pollCounter += 1;
+      pollQueries.push(url.searchParams.get('ackedHostersRev'));
+      pollTimes.push(Date.now());
+      if (pollCounter === 1) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          jobs: [],
+          hostersSync: {
+            rev: 5,
+            defaultHosters: ['voe.sx', 'byse.sx'],
+            selectedHosters: ['voe.sx', 'byse.sx'],
+            availableHosters: allFour,
+            updatedAt: '2026-12-13T17:30:05.000Z'
+          },
+          serverTime: '2026-12-13T17:30:05.000Z'
+        }));
+        return;
+      }
+      if (pollCounter === 2) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          jobs: [],
+          hostersSync: {
+            rev: 5,
+            defaultHosters: ['voe.sx', 'byse.sx'],
+            selectedHosters: ['voe.sx', 'byse.sx'],
+            updatedAt: '2026-12-13T17:30:05.000Z'
+          },
+          serverTime: '2026-12-13T17:30:06.000Z'
+        }));
+        return;
+      }
+      await new Promise(resolve => {
+        releaseSecondPoll = resolve;
+        const timer = setTimeout(resolve, 1500);
+        req.on('close', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      if (!res.writableEnded) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, jobs: [], serverTime: '2026-12-13T17:30:07.000Z' }));
+      }
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  currentSettings.baseUrl = server.baseUrl;
+  const client = new CloudDropBridgeClient({
+    getSettings: () => currentSettings,
+    getRuntimeInfo: () => ({
+      appVersion: '2.1.109',
+      availableHosters: allFour,
+      defaultHosters: allFour
+    }),
+    onPreferencesUpdate: async (prefs) => {
+      prefUpdates.push(prefs);
+      currentSettings = {
+        ...currentSettings,
+        hosters: prefs.selectedHosters,
+        hostersUpdatedAt: prefs.updatedAt
+      };
+      return {
+        applied: true,
+        selectedHosters: prefs.selectedHosters,
+        activeHosters: allFour,
+        hostersUpdatedAt: prefs.updatedAt,
+        needsReconcileHeartbeat: false
+      };
+    },
+    pollTimeoutSeconds: 5,
+    heartbeatIntervalMs: 30000,
+    hostersHeartbeatDebounceMs: 40,
+    backoffDelaysMs: [500, 1000],
+    jitterRatio: 0
+  });
+
+  try {
+    client.start();
+    await waitForCondition(() => pollQueries.length >= 2 && prefUpdates.length === 1);
+
+    assert.deepEqual(heartbeats[0].availableHosters, allFour);
+    assert.deepEqual(heartbeats[0].defaultHosters, allFour);
+    assert.deepEqual(heartbeats[0].selectedHosters, allFour);
+    assert.deepEqual(heartbeats[0].hosterLabels, CLOUDDROP_BRIDGE_HOSTER_LABELS);
+
+    assert.equal(pollQueries[0], '1');
+    assert.equal(pollQueries[1], '5');
+    assert.ok(pollTimes[1] - pollTimes[0] < 300);
+
+    await new Promise(resolve => setTimeout(resolve, 90));
+    assert.equal(prefUpdates.length, 1);
+    assert.equal(heartbeats.length, 1);
+    assert.equal(client.getStatus().hostersRev, 5);
+
+    currentSettings = {
+      ...currentSettings,
+      hosters: ['voe.sx'],
+      hostersUpdatedAt: '2026-12-13T17:31:00.000Z'
+    };
+    client.notifyHostersChanged();
+    currentSettings = {
+      ...currentSettings,
+      hosters: ['voe.sx', 'doodstream.com'],
+      hostersUpdatedAt: '2026-12-13T17:31:01.000Z'
+    };
+    client.notifyHostersChanged();
+
+    await waitForCondition(() => heartbeats.length === 2);
+    await new Promise(resolve => setTimeout(resolve, 80));
+    assert.equal(heartbeats.length, 2);
+    assert.equal(heartbeats[1].forceLocalHosters, true);
+    assert.deepEqual(heartbeats[1].defaultHosters, ['voe.sx', 'doodstream.com']);
+    assert.deepEqual(heartbeats[1].selectedHosters, ['voe.sx', 'doodstream.com']);
+    assert.equal(heartbeats[1].ackedHostersRev, 5);
+    assert.equal(client.getStatus().hostersRev, 6);
+  } finally {
+    if (releaseSecondPoll) releaseSecondPoll();
+    await client.stop();
+    await server.close();
+  }
+});
+
+test('startup heartbeat applies offline CloudDrop hostersSync update', async () => {
+  const prefUpdates = [];
+  const allFour = ['voe.sx', 'byse.sx', 'vidmoly.me', 'doodstream.com'];
+  const pollRevs = [];
+  let currentSettings = {
+    enabled: true,
+    baseUrl: 'https://clouddrop.cc',
+    token: VALID_TOKEN,
+    clientName: 'offline-sync-node',
+    hosters: allFour,
+    hostersUpdatedAt: null
+  };
+
+  const mockFetch = async (url) => {
+    if (String(url).includes('/heartbeat')) {
+      return new Response(JSON.stringify({
+        ok: true,
+        hostersRev: 9,
+        hostersSync: {
+          rev: 9,
+          hosters: ['byse.sx', 'doodstream.com'],
+          availableHosters: allFour,
+          updatedAt: '2026-12-13T17:40:00.000Z'
+        },
+        client: { id: 'cli-off', name: 'offline-sync-node', accountUsername: 'MEGA', hostersRev: 9 },
+        serverTime: '2026-12-13T17:40:01.000Z'
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (String(url).includes('/poll')) {
+      const parsed = new URL(url);
+      pollRevs.push(parsed.searchParams.get('ackedHostersRev'));
+      await new Promise(resolve => setTimeout(resolve, 200));
+      return new Response(JSON.stringify({ ok: true, jobs: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const client = new CloudDropBridgeClient({
+    getSettings: () => currentSettings,
+    getRuntimeInfo: () => ({
+      appVersion: '2.1.109',
+      availableHosters: allFour,
+      defaultHosters: allFour
+    }),
+    onPreferencesUpdate: async (prefs) => {
+      prefUpdates.push(prefs);
+      currentSettings = { ...currentSettings, hosters: prefs.selectedHosters, hostersUpdatedAt: prefs.updatedAt };
+      return {
+        applied: true,
+        selectedHosters: prefs.selectedHosters,
+        activeHosters: allFour,
+        hostersUpdatedAt: prefs.updatedAt
+      };
+    },
+    fetchImpl: mockFetch,
+    pollTimeoutSeconds: 1,
+    heartbeatIntervalMs: 30000
+  });
+
+  try {
+    client.start();
+    await waitForCondition(() => pollRevs.length >= 1 && prefUpdates.length === 1);
+    assert.deepEqual(prefUpdates[0].selectedHosters, ['byse.sx', 'doodstream.com']);
+    assert.equal(prefUpdates[0].rev, 9);
+    assert.equal(pollRevs[0], '9');
+    assert.equal(client.getStatus().hostersRev, 9);
+  } finally {
+    await client.stop();
+  }
+});
+
+test('unchanged reconfigure wakes backoff, fatal loop error self-restarts, and default undici Agent is created and closed', async () => {
+  let failOnce = true;
+  let hbCount = 0;
+  let pollCount = 0;
+
+  const mockFetch = async (url) => {
+    if (String(url).includes('/heartbeat')) {
+      hbCount += 1;
+      if (failOnce) {
+        return new Response(JSON.stringify({ error: 'Down' }), {
+          status: 502,
+          headers: { 'content-type': 'application/json' }
+        });
+      }
+      return new Response(JSON.stringify({
+        ok: true,
+        client: { id: 'cli-selfheal', name: 'heal-node', accountUsername: 'MEGA' },
+        serverTime: new Date().toISOString()
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (String(url).includes('/poll')) {
+      pollCount += 1;
+      await new Promise(resolve => setTimeout(resolve, 150));
+      return new Response(JSON.stringify({ ok: true, jobs: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const client = new CloudDropBridgeClient({
+    getSettings: () => ({ enabled: true, baseUrl: 'https://clouddrop.cc', token: VALID_TOKEN, clientName: 'heal-node' }),
+    fetchImpl: mockFetch,
+    errorThreshold: 1,
+    backoffDelaysMs: [30000],
+    jitterRatio: 0,
+    pollTimeoutSeconds: 1
+  });
+
+  try {
+    client.start();
+    await waitForCondition(() => client.getStatus().state === 'error' && hbCount === 1);
+
+    failOnce = false;
+    const t0 = Date.now();
+    client.reconfigure();
+    await waitForCondition(() => client.getStatus().state === 'connected' && pollCount >= 1, 1500);
+    assert.ok(Date.now() - t0 < 2000);
+  } finally {
+    await client.stop();
+  }
+
+  let crashFirstPoll = true;
+  let recoveredPolls = 0;
+  const fatalClient = new CloudDropBridgeClient({
+    getSettings: () => ({ enabled: true, baseUrl: 'https://clouddrop.cc', token: VALID_TOKEN, clientName: 'fatal-node' }),
+    fetchImpl: async (url) => {
+      if (String(url).includes('/heartbeat')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          client: { id: 'cli-fatal', name: 'fatal-node', accountUsername: 'MEGA' },
+          serverTime: new Date().toISOString()
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      recoveredPolls += 1;
+      await new Promise(resolve => setTimeout(resolve, 120));
+      return new Response(JSON.stringify({ ok: true, jobs: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      });
+    },
+    backoffDelaysMs: [100],
+    jitterRatio: 0,
+    pollTimeoutSeconds: 1
+  });
+  const originalProcessSync = fatalClient._processIncomingHosterSync.bind(fatalClient);
+  fatalClient._processIncomingHosterSync = async (data, source) => {
+    if (source === 'poll' && crashFirstPoll) {
+      crashFirstPoll = false;
+      throw new Error('Unexpected loop crash');
+    }
+    return originalProcessSync(data, source);
+  };
+
+  try {
+    fatalClient.start();
+    await waitForCondition(() => recoveredPolls >= 2 && fatalClient.getStatus().state === 'connected', 2500);
+    assert.equal(fatalClient.getStatus().state, 'connected');
+    assert.equal(fatalClient.getStatus().lastError, null);
+  } finally {
+    await fatalClient.stop();
+  }
+
+  const defaultClient = new CloudDropBridgeClient();
+  const agent = defaultClient._getDispatcher();
+  assert.ok(agent);
+  await defaultClient.stop();
+  assert.equal(defaultClient._dispatcher, null);
 });

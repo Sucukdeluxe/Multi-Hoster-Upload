@@ -18,6 +18,7 @@ let _statusLabelCacheLang = '';
 let _statusLabelCache = null;
 let _uiNumberFormatLocale = '';
 let _uiNumberFormatter = null;
+const _uiDecimalFormatters = new Map();
 let _lastQueueHosterFilterSig = '';
 
 function _formatUiInteger(value) {
@@ -32,10 +33,17 @@ function _formatUiInteger(value) {
 function _formatUiDecimal(value, digits = 1) {
   const num = Number(value);
   if (!Number.isFinite(num)) return '0';
-  return new Intl.NumberFormat(getUiLocale(), {
-    minimumFractionDigits: digits,
-    maximumFractionDigits: digits
-  }).format(num);
+  const locale = getUiLocale();
+  const key = `${locale}|${digits}`;
+  let formatter = _uiDecimalFormatters.get(key);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(locale, {
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits
+    });
+    _uiDecimalFormatters.set(key, formatter);
+  }
+  return formatter.format(num);
 }
 
 async function _copyTextWithToast(text, toastMessage) {
@@ -55,6 +63,7 @@ function setUiLanguage(value) {
   _statusLabelCache = null;
   _uiNumberFormatLocale = '';
   _uiNumberFormatter = null;
+  _uiDecimalFormatters.clear();
   _lastQueueHosterFilterSig = '';
   _queueRenderEpoch++;
   if (document.body && typeof queueJobs !== 'undefined') refreshLocalizedRuntimeUi();
@@ -86,10 +95,12 @@ function refreshLocalizedRuntimeUi() {
   const historyContainer = document.getElementById('historyContainer');
   if (historyContainer && historyRowsData.length) renderHistoryTable(historyContainer);
   updateStatusBar();
+  updateMegaStageStrip();
   refreshAutomationControlCenter();
   refreshAutomationTestOverlay();
   renderCloudLogStatus(cloudLogLastStatus);
   renderCloudDropBridgeStatus(cloudDropBridgeLastStatus);
+  _renderCloudDropBridgeHostersDom();
   refreshMegaProxyCardUi();
   const activeRecentTab = document.querySelector('.recent-tab.active');
   const hint = document.getElementById('recentFilesHint');
@@ -223,6 +234,35 @@ let _applyingHosterSelection = false;
 let _jobLogRequestGen = 0;
 let _queueStructureRev = 0;
 let pendingUploadStartCount = 0;
+let _rendererBatchGen = 0;
+const _inFlightRetryJobIds = new Set();
+const _inFlightRetryCounts = new Map();
+
+function _markInFlightRetryJobs(jobs, batchGen = null) {
+  if (!Array.isArray(jobs)) return;
+  for (let i = 0; i < jobs.length; i++) {
+    const j = jobs[i];
+    if (!j || !j.id) continue;
+    _inFlightRetryCounts.set(j.id, (_inFlightRetryCounts.get(j.id) || 0) + 1);
+    _inFlightRetryJobIds.add(j.id);
+    if (batchGen !== null) j._batchGen = batchGen;
+  }
+}
+
+function _releaseInFlightRetryJobs(jobs) {
+  if (!Array.isArray(jobs)) return;
+  for (let i = 0; i < jobs.length; i++) {
+    const j = jobs[i];
+    if (!j || !j.id) continue;
+    const next = (_inFlightRetryCounts.get(j.id) || 0) - 1;
+    if (next <= 0) {
+      _inFlightRetryCounts.delete(j.id);
+      _inFlightRetryJobIds.delete(j.id);
+    } else {
+      _inFlightRetryCounts.set(j.id, next);
+    }
+  }
+}
 let healthCheckRunning = false;
 let healthCheckRequestSequence = 0;
 let automationRuntimeStatus = Object.freeze({});
@@ -512,7 +552,7 @@ const settingsSaveCoordinator = window.SerializedRunner.createSerializedRunner(p
 let settingsBaseline = '';
 let settingsDirty = false;
 let settingsSaving = false;
-let lastUploadStats = { state: 'idle', globalSpeedKbs: 0, totalBytes: 0, elapsed: 0, activeJobs: 0 };
+let lastUploadStats = { state: 'idle', globalSpeedKbs: 0, totalBytes: 0, elapsed: 0, activeJobs: 0, megaStage: null };
 const uploadSpeedState = window.SpeedHistory.createInitialSpeedHistoryState();
 let uploadSpeedTimer = null;
 const AUTO_CHECK_PREF_KEY = 'autoHealthCheckBeforeUpload';
@@ -2340,6 +2380,7 @@ function syncSelectedUploadHosters() {
       return Array.isArray(accounts) && accounts.some(a => a.enabled !== false && accountHasCreds(name, a));
     });
   }
+  _syncCloudDropBridgeHostersFromAccounts();
 }
 
 function getSelectedHosters() {
@@ -3353,14 +3394,117 @@ function _touchJobRev(job) {
 
 let _sortedJobsCache = [];
 const VIRTUAL_ROW_HEIGHT = 28;
-const VIRTUAL_SCROLL_THRESHOLD = 40;
-const VIRTUAL_OVERSCAN = 6;
-let _lastVisibleRange = { start: -1, end: -1 };
+const VIRTUAL_SCROLL_THRESHOLD = 150;
+const VIRTUAL_OVERSCAN = 24;
+const VIRTUAL_REWINDOW_MARGIN = 6;
+let _lastVisibleRange = { start: -1, end: -1, total: -1 };
+let _vPoolTbody = null;
+let _vPoolTop = null;
+let _vPoolBot = null;
+let _vPoolRows = [];
+let _vPoolStart = -1;
+let _vPoolEnd = -1;
+let _vPoolTotal = -1;
+let _hoveredQueueRow = null;
 let _queueListenersBound = false;
 let _lastQueueSortHeaderSig = '';
 let _lastRetryFailedVisible = null;
 let _lastQueueHadOverflow = false;
 let _pendingColumnFitRaf = 0;
+
+function _resetVirtualRowPool() {
+  _vPoolTbody = null;
+  _vPoolTop = null;
+  _vPoolBot = null;
+  _vPoolRows = [];
+  _vPoolStart = -1;
+  _vPoolEnd = -1;
+  _vPoolTotal = -1;
+  _lastVisibleRange = { start: -1, end: -1, total: -1 };
+}
+
+function _invalidateVirtualWindow() {
+  _vPoolTotal = -1;
+  _lastVisibleRange = { start: -1, end: -1, total: -1 };
+}
+
+function _createVirtualSpacerRow() {
+  const tr = document.createElement('tr');
+  tr.className = 'virtual-spacer';
+  tr.style.height = '0px';
+  const td = document.createElement('td');
+  td.colSpan = 8;
+  tr.appendChild(td);
+  return tr;
+}
+
+function _createPoolRowElement() {
+  const tr = document.createElement('tr');
+  tr.className = 'queue-row';
+  tr.tabIndex = 0;
+  tr.setAttribute('aria-selected', 'false');
+  tr.style.height = `${VIRTUAL_ROW_HEIGHT}px`;
+
+  const tdFilename = document.createElement('td');
+  tdFilename.className = 'col-filename';
+
+  const tdSize = document.createElement('td');
+  tdSize.className = 'col-size';
+
+  const tdHost = document.createElement('td');
+  tdHost.className = 'col-host';
+
+  const tdStatus = document.createElement('td');
+  tdStatus.className = 'col-status';
+  const badge = document.createElement('span');
+  badge.className = 'status-badge';
+  const label = document.createElement('span');
+  label.className = 'status-badge-label';
+  badge.appendChild(label);
+  tdStatus.appendChild(badge);
+
+  const tdElapsed = document.createElement('td');
+  tdElapsed.className = 'col-elapsed';
+
+  const tdRemaining = document.createElement('td');
+  tdRemaining.className = 'col-remaining';
+
+  const tdSpeed = document.createElement('td');
+  tdSpeed.className = 'col-speed';
+
+  const tdProgress = document.createElement('td');
+  tdProgress.className = 'col-progress';
+  const progressCell = document.createElement('div');
+  progressCell.className = 'progress-cell';
+  const barBg = document.createElement('div');
+  barBg.className = 'progress-bar-bg';
+  const fill = document.createElement('div');
+  fill.className = 'progress-bar-fill';
+  fill.dataset.lastPct = '0';
+  fill.style.transform = 'scaleX(0)';
+  barBg.appendChild(fill);
+  const pct = document.createElement('span');
+  pct.className = 'progress-pct';
+  progressCell.append(barBg, pct);
+  tdProgress.appendChild(progressCell);
+
+  tr.append(tdFilename, tdSize, tdHost, tdStatus, tdElapsed, tdRemaining, tdSpeed, tdProgress);
+  _getRowRefs(tr);
+  return tr;
+}
+
+function _syncRowStatusTooltip(tr, explicitJob = null) {
+  if (!tr) return;
+  const refs = _getRowRefs(tr);
+  if (!refs) return;
+  const job = explicitJob || (tr.dataset.jobId ? _jobIndexById.get(tr.dataset.jobId) : null);
+  if (!job) return;
+  const tip = getStatusTooltip(job);
+  if (refs.lastTitle !== tip) {
+    refs.statusCell.title = tip;
+    refs.lastTitle = tip;
+  }
+}
 
 const UI_UPDATE_INTERVAL = 200;
 const _uiDirty = { table: false, stats: false, actions: false };
@@ -3494,36 +3638,76 @@ function _formatUploadedSize(job) {
   return `${formatSize(bu)} / ${formatSize(bt)}`;
 }
 
-function buildRowHtml(job) {
-  const statusClass = `status-${job.status}`;
-  const isSelected = selectedJobIds.has(job.id);
-  const rowClass = `queue-row ${statusClass}${isSelected ? ' selected' : ''}`;
-  const uploadedSize = _formatUploadedSize(job);
-  const statusText = getStatusText(job);
-  const elapsed = formatTime(job.elapsed);
-  const remaining = formatTime(job.remaining);
-  const speed = job.speedKbs > 0 ? `${formatSpeed(job.speedKbs)}` : '';
-  const progress = Math.min(1, Math.max(0, Number(job.progress) || 0));
-  const pct = Math.round(progress * 100);
-  const link = job.result ? (job.result.download_url || job.result.embed_url || '') : '';
+function _resolveJobMegaPhase(job) {
+  if (!job) return null;
+  if (job.status === 'done' || job.status === 'error' || job.status === 'aborted' || job.status === 'skipped' || job.status === 'preview') {
+    return null;
+  }
+  if (job.megaPhase === 'queued' || job.megaPhase === 'starting' || job.megaPhase === 'downloading' || job.megaPhase === 'staged-ready') {
+    return job.megaPhase;
+  }
+  if (job.megaStage === 'staged-ready') return 'staged-ready';
+  if (job.megaStage === 'queued' || job.megaStage === 'waiting-budget' || job.megaStage === 'waiting-download') return 'queued';
+  if (job.status === 'uploading' || job.status === 'getting-server') {
+    if (job.megaStage === 'preparing') return 'starting';
+    if (job.megaStage || job.megaMode || _isMegaStatusDetail(job.statusDetail)) {
+      const pct = _getJobMegaPct(job);
+      const bps = Number(job.megaSpeedBytesPerSec ?? job.megaSpeedBps) || 0;
+      const speedKbs = Number(job.speedKbs) || 0;
+      return pct <= 0 && bps <= 0 && speedKbs <= 0 ? 'starting' : 'downloading';
+    }
+  }
+  return null;
+}
 
-  return `<tr class="${rowClass}" data-job-id="${job.id}" data-link="${escapeAttr(link)}" tabindex="0" aria-selected="${isSelected}" style="height:${VIRTUAL_ROW_HEIGHT}px">
-    <td class="col-filename" title="${escapeAttr(job.fileName)}">${escapeHtml(job.fileName)}</td>
-    <td class="col-size">${uploadedSize}</td>
-    <td class="col-host">${escapeHtml(job.hoster)}</td>
-    <td class="col-status" title="${escapeAttr(statusText)}"><span class="status-badge ${statusClass}"><span class="status-badge-label">${escapeHtml(statusText)}</span></span></td>
-    <td class="col-elapsed">${elapsed}</td>
-    <td class="col-remaining">${remaining}</td>
-    <td class="col-speed">${speed}</td>
-    <td class="col-progress">
-      <div class="progress-cell">
-        <div class="progress-bar-bg">
-          <div class="progress-bar-fill ${statusClass}" data-last-pct="${progress}" style="transform:scaleX(${progress})"></div>
-        </div>
-        <span class="progress-pct">${job.status === 'preview' ? '' : pct + '%'}</span>
-      </div>
-    </td>
-  </tr>`;
+function _getJobMegaPct(job) {
+  if (!job) return 0;
+  if (job.megaPct !== undefined && job.megaPct !== null && Number.isFinite(Number(job.megaPct))) {
+    return Math.min(100, Math.max(0, Math.round(Number(job.megaPct))));
+  }
+  if (job.megaPhase === 'staged-ready' || job.megaStage === 'staged-ready') return 100;
+  if (typeof job.statusDetail === 'string') {
+    const match = job.statusDetail.match(/(\d{1,3})\s*%/);
+    if (match) return Math.min(100, Math.max(0, Number(match[1]) || 0));
+  }
+  return 0;
+}
+
+function _getRowVisualStatus(job) {
+  const phase = _resolveJobMegaPhase(job);
+  if (phase === 'queued') return 'mega-queued';
+  if (phase === 'starting' || phase === 'downloading') return 'mega-downloading';
+  if (phase === 'staged-ready') return 'mega-ready';
+  return job?.status || 'preview';
+}
+
+function _getRowDisplayProgress(job) {
+  const phase = _resolveJobMegaPhase(job);
+  if (phase === 'downloading') return Math.min(1, Math.max(0, _getJobMegaPct(job) / 100));
+  if (phase === 'starting' || phase === 'queued' || phase === 'staged-ready') return 0;
+  return Math.min(1, Math.max(0, Number(job?.progress) || 0));
+}
+
+function _getRowDisplaySpeed(job) {
+  const phase = _resolveJobMegaPhase(job);
+  if (phase === 'queued' || phase === 'staged-ready') return '';
+  return job && job.speedKbs > 0 ? `${formatSpeed(job.speedKbs)}` : '';
+}
+
+function _isJobActiveForStats(job) {
+  if (!job) return false;
+  const phase = _resolveJobMegaPhase(job);
+  if (phase === 'queued' || phase === 'staged-ready') return false;
+  if (phase === 'downloading' || phase === 'starting') return true;
+  return job.status === 'uploading' || job.status === 'getting-server' || job.status === 'retrying';
+}
+
+function _isJobWaitingForStats(job) {
+  if (!job) return false;
+  const phase = _resolveJobMegaPhase(job);
+  if (phase === 'queued' || phase === 'staged-ready') return true;
+  if (phase === 'downloading' || phase === 'starting') return false;
+  return job.status === 'preview' || job.status === 'queued';
 }
 
 const _pendingNoTransitionFills = new Set();
@@ -3569,7 +3753,8 @@ function _getRowRefs(tr) {
     lastLink: tr.dataset.link || '',
     lastBadgeClass: badge ? badge.className : '',
     lastFillClass: fill ? fill.className : '',
-    lastTransform: fill ? fill.style.transform : ''
+    lastTransform: fill ? fill.style.transform : '',
+    lastTitle: statusCell.title || ''
   };
   tr._refs = refs;
   return refs;
@@ -3593,15 +3778,20 @@ function _updateRowInPlace(tr, job) {
     if (refs.filename.title !== fileName) refs.filename.title = fileName;
     const hoster = job.hoster || '';
     if (refs.host.textContent !== hoster) refs.host.textContent = hoster;
+    if (refs.lastTitle) {
+      refs.statusCell.removeAttribute('title');
+      refs.lastTitle = '';
+    }
   }
 
-  const statusClass = `status-${job.status}`;
+  const visualStatus = _getRowVisualStatus(job);
+  const statusClass = `status-${visualStatus}`;
   const uploadedSize = _formatUploadedSize(job);
   const statusText = getStatusText(job);
   const elapsed = formatTime(job.elapsed);
   const remaining = formatTime(job.remaining);
-  const speed = job.speedKbs > 0 ? `${formatSpeed(job.speedKbs)}` : '';
-  const progress = Math.min(1, Math.max(0, Number(job.progress) || 0));
+  const speed = _getRowDisplaySpeed(job);
+  const progress = _getRowDisplayProgress(job);
   const pct = Math.round(progress * 100);
   const link = job.result ? (job.result.download_url || job.result.embed_url || '') : '';
 
@@ -3628,7 +3818,9 @@ function _updateRowInPlace(tr, job) {
     }
     if (refs.label && refs.label.textContent !== statusText) refs.label.textContent = statusText;
   }
-  if (refs.statusCell.title !== statusText) refs.statusCell.title = statusText;
+  if (tr === _hoveredQueueRow) {
+    _syncRowStatusTooltip(tr, job);
+  }
   if (refs.elapsed.textContent !== elapsed) refs.elapsed.textContent = elapsed;
   if (refs.remaining.textContent !== remaining) refs.remaining.textContent = remaining;
   if (refs.speed.textContent !== speed) refs.speed.textContent = speed;
@@ -3672,23 +3864,9 @@ function _updateRowInPlace(tr, job) {
   return true;
 }
 
-function _hydrateRenderedRows(tbody, jobs, startIdx) {
-  const rows = tbody.getElementsByClassName('queue-row');
-  for (let i = 0; i < rows.length; i++) {
-    const job = jobs[startIdx + i];
-    if (!job) break;
-    const tr = rows[i];
-    _getRowRefs(tr);
-    tr._renderedJob = job;
-    tr._renderedRev = job._rev || 0;
-    tr._renderedEpoch = _queueRenderEpoch;
-    tr._renderedSelected = selectedJobIds.has(job.id);
-  }
-}
-
 function _matchesUploadSidebarFilter(job, filter = uploadSidebarFilter) {
-  if (filter === 'active') return job.status === 'uploading' || job.status === 'getting-server' || job.status === 'retrying';
-  if (filter === 'waiting') return job.status === 'preview' || job.status === 'queued';
+  if (filter === 'active') return _isJobActiveForStats(job);
+  if (filter === 'waiting') return _isJobWaitingForStats(job);
   if (filter === 'done') return job.status === 'done';
   if (filter === 'error') return job.status === 'error';
   return true;
@@ -3697,8 +3875,8 @@ function _matchesUploadSidebarFilter(job, filter = uploadSidebarFilter) {
 function _matchesQueueDetailFilter(job) {
   if (queueSearchQuery && !String(job.fileName || '').toLocaleLowerCase(getUiLocale()).includes(queueSearchQuery)) return false;
   if (queueHosterFilter && job.hoster !== queueHosterFilter) return false;
-  if (queueStatusFilter === 'active') return ['uploading', 'getting-server', 'retrying'].includes(job.status);
-  if (queueStatusFilter === 'waiting') return ['preview', 'queued'].includes(job.status);
+  if (queueStatusFilter === 'active') return _isJobActiveForStats(job);
+  if (queueStatusFilter === 'waiting') return _isJobWaitingForStats(job);
   if (queueStatusFilter === 'done') return job.status === 'done';
   return !queueStatusFilter || job.status === queueStatusFilter;
 }
@@ -3766,25 +3944,60 @@ function renderQueueTable() {
 
   if (totalRows < VIRTUAL_SCROLL_THRESHOLD) {
     const existingRows = tbody.getElementsByClassName('queue-row');
-    const hasVirtualSpacers = tbody.getElementsByClassName('virtual-spacer').length > 0;
+    const hasVirtualSpacers = _vPoolTbody !== null || tbody.getElementsByClassName('virtual-spacer').length > 0;
+    if (hasVirtualSpacers) _resetVirtualRowPool();
     if (!hasVirtualSpacers && existingRows.length === totalRows && totalRows > 0) {
+      let rebuilt = false;
       for (let i = 0; i < totalRows; i++) {
-        const tr = existingRows[i];
-        const job = _sortedJobsCache[i];
-        if (!_updateRowInPlace(tr, job)) {
-          tbody.innerHTML = _sortedJobsCache.map(buildRowHtml).join('');
-          _lastVisibleRange = { start: -1, end: -1 };
-          _hydrateRenderedRows(tbody, _sortedJobsCache, 0);
+        if (!_updateRowInPlace(existingRows[i], _sortedJobsCache[i])) {
+          rebuilt = true;
           break;
         }
       }
+      if (rebuilt) {
+        const frag = document.createDocumentFragment();
+        for (let i = 0; i < totalRows; i++) {
+          const tr = _createPoolRowElement();
+          _updateRowInPlace(tr, _sortedJobsCache[i]);
+          frag.appendChild(tr);
+        }
+        tbody.replaceChildren(frag);
+        _lastVisibleRange = { start: -1, end: -1, total: totalRows };
+      }
+    } else if (totalRows === 0) {
+      tbody.replaceChildren();
+      _lastVisibleRange = { start: -1, end: -1, total: 0 };
+    } else if (!hasVirtualSpacers && existingRows.length > 0) {
+      const reused = Math.min(existingRows.length, totalRows);
+      for (let i = 0; i < reused; i++) {
+        _updateRowInPlace(existingRows[i], _sortedJobsCache[i]);
+      }
+      if (existingRows.length < totalRows) {
+        const frag = document.createDocumentFragment();
+        for (let i = reused; i < totalRows; i++) {
+          const tr = _createPoolRowElement();
+          _updateRowInPlace(tr, _sortedJobsCache[i]);
+          frag.appendChild(tr);
+        }
+        tbody.appendChild(frag);
+      } else {
+        while (tbody.children.length > totalRows) {
+          tbody.lastElementChild.remove();
+        }
+      }
+      _lastVisibleRange = { start: -1, end: -1, total: totalRows };
     } else {
-      tbody.innerHTML = _sortedJobsCache.map(buildRowHtml).join('');
-      _lastVisibleRange = { start: -1, end: -1 };
-      _hydrateRenderedRows(tbody, _sortedJobsCache, 0);
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < totalRows; i++) {
+        const tr = _createPoolRowElement();
+        _updateRowInPlace(tr, _sortedJobsCache[i]);
+        frag.appendChild(tr);
+      }
+      tbody.replaceChildren(frag);
+      _lastVisibleRange = { start: -1, end: -1, total: totalRows };
     }
   } else {
-    _renderVirtualRows(tbody);
+    _renderVirtualRows(tbody, false);
   }
 
   const hasOverflow = totalRows >= VIRTUAL_SCROLL_THRESHOLD;
@@ -3805,6 +4018,23 @@ function renderQueueTable() {
     tbody.addEventListener('click', (e) => {
       const row = e.target.closest('.queue-row');
       if (row) handleRowClick(e, row);
+    });
+    tbody.addEventListener('pointerover', (e) => {
+      const row = e.target.closest('.queue-row');
+      if (!row || row === _hoveredQueueRow) return;
+      _hoveredQueueRow = row;
+      _syncRowStatusTooltip(row);
+    });
+    tbody.addEventListener('pointerout', (e) => {
+      if (!_hoveredQueueRow) return;
+      const next = e.relatedTarget && typeof e.relatedTarget.closest === 'function'
+        ? e.relatedTarget.closest('.queue-row')
+        : null;
+      if (next !== _hoveredQueueRow) _hoveredQueueRow = null;
+    });
+    tbody.addEventListener('focusin', (e) => {
+      const row = e.target.closest('.queue-row');
+      if (row) _syncRowStatusTooltip(row);
     });
     tbody.addEventListener('contextmenu', (e) => {
       const row = e.target.closest('.queue-row');
@@ -3833,6 +4063,7 @@ function renderQueueTable() {
     if (retryFailedBtn) retryFailedBtn.style.display = hasFailedJobs ? 'inline-block' : 'none';
   }
   syncQueueSortHeaders();
+  updateMegaStageStrip();
 }
 
 function syncQueueSortHeaders() {
@@ -3845,44 +4076,134 @@ function syncQueueSortHeaders() {
   });
 }
 
-function _renderVirtualRows(tbody) {
+function _renderVirtualRows(tbody, fromScroll = false) {
   const scrollContainer = document.getElementById('queueContainer');
   if (!scrollContainer) return;
 
   const totalRows = _sortedJobsCache.length;
   const scrollTop = scrollContainer.scrollTop;
   const viewportHeight = Math.max(scrollContainer.clientHeight, 200);
+  const visStart = Math.max(0, Math.floor(scrollTop / VIRTUAL_ROW_HEIGHT));
+  const visEnd = Math.min(totalRows, Math.ceil((scrollTop + viewportHeight) / VIRTUAL_ROW_HEIGHT));
 
-  const startIdx = Math.max(0, Math.floor(scrollTop / VIRTUAL_ROW_HEIGHT) - VIRTUAL_OVERSCAN);
-  const endIdx = Math.min(totalRows, Math.ceil((scrollTop + viewportHeight) / VIRTUAL_ROW_HEIGHT) + VIRTUAL_OVERSCAN);
-
-  if (startIdx === _lastVisibleRange.start && endIdx === _lastVisibleRange.end && _lastVisibleRange.total === totalRows) {
-    const rows = tbody.getElementsByClassName('queue-row');
-    if (rows.length === endIdx - startIdx) {
-      let ok = true;
-      for (let i = 0; i < rows.length; i++) {
-        if (!_updateRowInPlace(rows[i], _sortedJobsCache[startIdx + i])) {
-          ok = false;
-          break;
-        }
+  const poolMounted = _vPoolTbody === tbody && _vPoolTop && _vPoolBot && _vPoolTop.parentNode === tbody && _vPoolBot.parentNode === tbody;
+  if (poolMounted && _vPoolTotal === totalRows) {
+    const coversStart = _vPoolStart === 0 || _vPoolStart <= visStart - VIRTUAL_REWINDOW_MARGIN;
+    const coversEnd = _vPoolEnd === totalRows || _vPoolEnd >= visEnd + VIRTUAL_REWINDOW_MARGIN;
+    if (coversStart && coversEnd) {
+      if (fromScroll) return;
+      for (let i = 0; i < _vPoolRows.length; i++) {
+        const job = _sortedJobsCache[_vPoolStart + i];
+        if (job) _updateRowInPlace(_vPoolRows[i], job);
       }
-      if (ok) return;
+      return;
     }
   }
-  _lastVisibleRange = { start: startIdx, end: endIdx, total: totalRows };
 
-  const topPad = startIdx * VIRTUAL_ROW_HEIGHT;
-  const bottomPad = Math.max(0, (totalRows - endIdx) * VIRTUAL_ROW_HEIGHT);
+  const startIdx = Math.max(0, visStart - VIRTUAL_OVERSCAN);
+  const endIdx = Math.min(totalRows, visEnd + VIRTUAL_OVERSCAN);
+  const needed = Math.max(0, endIdx - startIdx);
+  const topPad = `${startIdx * VIRTUAL_ROW_HEIGHT}px`;
+  const botPad = `${Math.max(0, (totalRows - endIdx) * VIRTUAL_ROW_HEIGHT)}px`;
 
-  let html = '';
-  if (topPad > 0) html += `<tr class="virtual-spacer" style="height:${topPad}px"><td colspan="8"></td></tr>`;
-  for (let i = startIdx; i < endIdx; i++) {
-    html += buildRowHtml(_sortedJobsCache[i]);
+  if (!poolMounted) {
+    const topSpacer = _createVirtualSpacerRow();
+    const botSpacer = _createVirtualSpacerRow();
+    topSpacer.style.height = topPad;
+    botSpacer.style.height = botPad;
+    const frag = document.createDocumentFragment();
+    frag.appendChild(topSpacer);
+    const rows = new Array(needed);
+    for (let i = 0; i < needed; i++) {
+      const tr = _createPoolRowElement();
+      _updateRowInPlace(tr, _sortedJobsCache[startIdx + i]);
+      rows[i] = tr;
+      frag.appendChild(tr);
+    }
+    frag.appendChild(botSpacer);
+    tbody.replaceChildren(frag);
+    _vPoolTbody = tbody;
+    _vPoolTop = topSpacer;
+    _vPoolBot = botSpacer;
+    _vPoolRows = rows;
+    _vPoolStart = startIdx;
+    _vPoolEnd = endIdx;
+    _vPoolTotal = totalRows;
+    _lastVisibleRange = { start: startIdx, end: endIdx, total: totalRows };
+    return;
   }
-  if (bottomPad > 0) html += `<tr class="virtual-spacer" style="height:${bottomPad}px"><td colspan="8"></td></tr>`;
 
-  tbody.innerHTML = html;
-  _hydrateRenderedRows(tbody, _sortedJobsCache, startIdx);
+  const sameTotal = _vPoolTotal === totalRows;
+  const overlapStart = Math.max(_vPoolStart, startIdx);
+  const overlapEnd = Math.min(_vPoolEnd, endIdx);
+  if (sameTotal && overlapEnd > overlapStart && _vPoolStart >= 0) {
+    const dropTop = overlapStart - _vPoolStart;
+    const dropBot = _vPoolEnd - overlapEnd;
+    const kept = _vPoolRows.slice(dropTop, _vPoolRows.length - dropBot);
+    const recycled = [];
+    for (let i = 0; i < dropTop; i++) recycled.push(_vPoolRows[i]);
+    for (let i = _vPoolRows.length - dropBot; i < _vPoolRows.length; i++) recycled.push(_vPoolRows[i]);
+
+    const addHead = overlapStart - startIdx;
+    const addTail = endIdx - overlapEnd;
+    const headRows = [];
+    const tailRows = [];
+
+    if (addHead > 0) {
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < addHead; i++) {
+        const tr = recycled.length > 0 ? recycled.pop() : _createPoolRowElement();
+        _updateRowInPlace(tr, _sortedJobsCache[startIdx + i]);
+        headRows.push(tr);
+        frag.appendChild(tr);
+      }
+      tbody.insertBefore(frag, _vPoolTop.nextSibling);
+    }
+    if (addTail > 0) {
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < addTail; i++) {
+        const tr = recycled.length > 0 ? recycled.pop() : _createPoolRowElement();
+        _updateRowInPlace(tr, _sortedJobsCache[overlapEnd + i]);
+        tailRows.push(tr);
+        frag.appendChild(tr);
+      }
+      tbody.insertBefore(frag, _vPoolBot);
+    }
+    for (let i = 0; i < recycled.length; i++) {
+      recycled[i].remove();
+    }
+    if (!fromScroll) {
+      for (let i = 0; i < kept.length; i++) {
+        _updateRowInPlace(kept[i], _sortedJobsCache[overlapStart + i]);
+      }
+    }
+    _vPoolRows = headRows.concat(kept, tailRows);
+  } else {
+    if (_vPoolRows.length < needed) {
+      const frag = document.createDocumentFragment();
+      for (let i = _vPoolRows.length; i < needed; i++) {
+        const tr = _createPoolRowElement();
+        _vPoolRows.push(tr);
+        frag.appendChild(tr);
+      }
+      tbody.insertBefore(frag, _vPoolBot);
+    } else if (_vPoolRows.length > needed) {
+      for (let i = needed; i < _vPoolRows.length; i++) {
+        _vPoolRows[i].remove();
+      }
+      _vPoolRows.length = needed;
+    }
+    for (let i = 0; i < needed; i++) {
+      _updateRowInPlace(_vPoolRows[i], _sortedJobsCache[startIdx + i]);
+    }
+  }
+
+  if (_vPoolTop.style.height !== topPad) _vPoolTop.style.height = topPad;
+  if (_vPoolBot.style.height !== botPad) _vPoolBot.style.height = botPad;
+  _vPoolStart = startIdx;
+  _vPoolEnd = endIdx;
+  _vPoolTotal = totalRows;
+  _lastVisibleRange = { start: startIdx, end: endIdx, total: totalRows };
 }
 
 let _queueScrollQueued = false;
@@ -3893,7 +4214,7 @@ function _onQueueScroll() {
   requestAnimationFrame(() => {
     _queueScrollQueued = false;
     const tbody = document.getElementById('queueBody');
-    if (tbody) _renderVirtualRows(tbody);
+    if (tbody) _renderVirtualRows(tbody, true);
   });
 }
 
@@ -3943,9 +4264,9 @@ function sortQueueJobs(jobs) {
     if (key === 'filename') cmp = _collatorDE.compare(a.fileName, b.fileName);
     else if (key === 'size') cmp = (a.bytesTotal || 0) - (b.bytesTotal || 0);
     else if (key === 'host') cmp = _collatorSimple.compare(a.hoster, b.hoster);
-    else if (key === 'status') cmp = getStatusOrder(a.status) - getStatusOrder(b.status);
+    else if (key === 'status') cmp = getStatusOrder(a) - getStatusOrder(b);
     else if (key === 'speed') cmp = (a.speedKbs || 0) - (b.speedKbs || 0);
-    else if (key === 'progress') cmp = (a.progress || 0) - (b.progress || 0);
+    else if (key === 'progress') cmp = _getRowDisplayProgress(a) - _getRowDisplayProgress(b);
     return cmp * factor;
   });
   if (sig) _queueSortCache = { sig, result: sorted, jobsRef: jobs };
@@ -3953,9 +4274,24 @@ function sortQueueJobs(jobs) {
   return sorted;
 }
 
-function getStatusOrder(status) {
-  const order = { uploading: 0, 'getting-server': 1, retrying: 2, queued: 3, preview: 4, done: 5, aborted: 6, error: 7, skipped: 8 };
-  return order[status] ?? 4;
+function getStatusOrder(jobOrStatus) {
+  const status = typeof jobOrStatus === 'string' ? jobOrStatus : jobOrStatus?.status;
+  const phase = typeof jobOrStatus === 'object' && jobOrStatus ? _resolveJobMegaPhase(jobOrStatus) : null;
+  if (phase === 'downloading' || phase === 'starting') return 2;
+  if (phase === 'staged-ready') return 3;
+  if (phase === 'queued') return 5;
+  const order = {
+    uploading: 0,
+    'getting-server': 1,
+    retrying: 4,
+    queued: 6,
+    preview: 7,
+    done: 8,
+    aborted: 9,
+    error: 10,
+    skipped: 11
+  };
+  return order[status] ?? 7;
 }
 
 function _getStatusLabelCache() {
@@ -3969,13 +4305,16 @@ function _getStatusLabelCache() {
     queued: localizeUiText('Wartet'),
     server: localizeUiText('Server…'),
     upload: localizeUiText('Upload'),
+    uploading: localizeUiText('Lädt hoch'),
     done: localizeUiText('Fertig'),
     aborted: localizeUiText('Abgebrochen'),
     error: localizeUiText('Fehlgeschlagen'),
     skipped: localizeUiText('Übersprungen'),
     primary: localizeUiText('Primär'),
-    megaSearching: localizeUiText('Mega SmartProxy (Suche Proxys…)'),
-    megaProxyTesting: localizeUiText('Mega Proxy-Schwarm (prüfe Proxys…)')
+    megaQueued: localizeUiText('Vorab-Queue'),
+    megaStarting: localizeUiText('MEGA startet'),
+    megaLoading: localizeUiText('MEGA lädt'),
+    megaReady: localizeUiText('MEGA bereit · Wartet')
   };
   return _statusLabelCache;
 }
@@ -3985,13 +4324,25 @@ function _clearJobMegaRuntimeFields(job) {
   delete job.activeProxies;
   delete job.megaStage;
   delete job.megaMode;
+  delete job.megaPhase;
+  delete job.megaPct;
+  delete job.megaWaitReason;
   delete job.megaSpeedBytesPerSec;
+  delete job.megaSpeedBps;
+  delete job.megaDirectSlots;
+  delete job.megaProxySlots;
+  delete job.megaPoolHealthy;
+  delete job.megaStageLeader;
   delete job.directSlots;
   delete job.proxySlots;
+  delete job.proxyPoolReady;
+  delete job.distinctProxiesUsed;
+  delete job.proxyAuthWarning;
 }
+window._clearJobMegaRuntimeFields = _clearJobMegaRuntimeFields;
 
 function _isMegaStatusDetail(detail) {
-  return typeof detail === 'string' && /^Mega(?:[\s-]|$)/i.test(detail.trim());
+  return typeof detail === 'string' && /^(?:Mega|Vorab-Queue)(?:[\s-]|$)/i.test(detail.trim());
 }
 
 function _formatMegaSpeedLabel(bytesPerSec) {
@@ -4003,87 +4354,19 @@ function _formatMegaSpeedLabel(bytesPerSec) {
   return '';
 }
 
-function _extractMegaSpeedFromDetail(raw) {
-  const parts = String(raw || '').split('·');
-  for (let i = 1; i < parts.length; i++) {
-    const seg = parts[i].split(')')[0].trim();
-    const spaceIdx = seg.indexOf(' ');
-    if (spaceIdx <= 0) continue;
-    const unit = seg.slice(spaceIdx + 1);
-    if (unit !== 'MB/s' && unit !== 'KB/s' && unit !== 'B/s') continue;
-    const num = Number(seg.slice(0, spaceIdx).replace(',', '.'));
-    if (Number.isFinite(num) && num > 0) return seg;
-  }
-  return '';
+function _formatMegaGbValue(bytes) {
+  const gb = (Number(bytes) || 0) / (1024 * 1024 * 1024);
+  if (!Number.isFinite(gb) || gb <= 0) return '0';
+  if (gb >= 100 || Math.abs(gb - Math.round(gb)) < 0.05) return _formatUiInteger(Math.round(gb));
+  return _formatUiDecimal(gb, 1);
 }
 
-function _formatStatusDetail(job, labels) {
-  const raw = String(job.statusDetail || '').trim();
-  const stage = typeof job.megaStage === 'string' ? job.megaStage : '';
-  const mode = typeof job.megaMode === 'string' ? job.megaMode : '';
-  if (!raw && !stage && !mode) return '';
-
-  const pctMatch = raw.match(/(\d+)\s*%/);
-  const pct = pctMatch
-    ? Math.min(100, Math.max(0, Number(pctMatch[1]) || 0))
-    : Math.round(Math.min(1, Math.max(0, Number(job.progress) || 0)) * 100);
-  const speedLabel = _extractMegaSpeedFromDetail(raw) || _formatMegaSpeedLabel(job.megaSpeedBytesPerSec);
-  const speedPart = speedLabel ? ` · ${speedLabel}` : '';
-  const isEn = labels.lang === 'en';
-
-  if (stage === 'real-debrid' || /^Mega Real-Debrid\b/i.test(raw)) {
-    return `Mega Real-Debrid ${pct} %${speedPart}`;
-  }
-
-  if (mode === 'hybrid' || stage === 'hybrid' || /^Mega Hybrid\b/i.test(raw)) {
-    const hybridCountMatch = raw.match(/\+\s*(\d+)\s*Prox/i);
-    const count = hybridCountMatch
-      ? (Number(hybridCountMatch[1]) || 0)
-      : Math.max(0, Number(job.activeProxies) || 0);
-    if (count > 0) {
-      if (isEn) return `Mega Hybrid (Direct + ${count} ${count === 1 ? 'proxy' : 'proxies'}${speedPart}) ${pct} %`;
-      return `Mega Hybrid (Direkt + ${count} ${count === 1 ? 'Proxy' : 'Proxys'}${speedPart}) ${pct} %`;
-    }
-    return isEn ? `Mega Hybrid (Direct${speedPart}) ${pct} %` : `Mega Hybrid (Direkt${speedPart}) ${pct} %`;
-  }
-
-  if (mode === 'proxy-swarm' || stage === 'proxy-swarm' || stage === 'preparing' || /^Mega (?:Proxy-Schwarm|Proxy Swarm)\b/i.test(raw)) {
-    const isProbing = stage === 'preparing' || /prüfe Proxys|testing proxies|Suche Proxys|Searching proxies/i.test(raw);
-    const activeMatch = raw.match(/\((\d+)\s*(?:aktiv|active|Proxys)/i);
-    const count = activeMatch
-      ? (Number(activeMatch[1]) || 0)
-      : (typeof job.activeProxies === 'number' ? Math.max(0, job.activeProxies) : 0);
-    if (isProbing || count === 0) {
-      return isEn ? `Mega Proxy Swarm (testing proxies…) ${pct} %` : `Mega Proxy-Schwarm (prüfe Proxys…) ${pct} %`;
-    }
-    return isEn
-      ? `Mega Proxy Swarm (${count} active${speedPart}) ${pct} %`
-      : `Mega Proxy-Schwarm (${count} aktiv${speedPart}) ${pct} %`;
-  }
-
-  if (/^Mega SmartProxy\b/i.test(raw) || stage === 'smart-proxy') {
-    const match = raw.match(/^Mega SmartProxy \((\d+) (?:Proxys|aktiv|active)/i);
-    if (match) {
-      const count = Number(match[1]) || 0;
-      if (count === 0) return labels.megaSearching;
-      return isEn
-        ? `Mega SmartProxy (${count} active${speedPart}) ${pct} %`
-        : `Mega SmartProxy (${count} aktiv${speedPart}) ${pct} %`;
-    }
-    if (/Suche Proxys|Searching proxies/i.test(raw)) return labels.megaSearching;
-    if (typeof job.activeProxies === 'number') {
-      if (job.activeProxies === 0) return labels.megaSearching;
-      return isEn
-        ? `Mega SmartProxy (${job.activeProxies} active${speedPart}) ${pct} %`
-        : `Mega SmartProxy (${job.activeProxies} aktiv${speedPart}) ${pct} %`;
-    }
-  }
-
-  if (mode === 'direct' || stage === 'direct' || /^Mega(?:-Download| download| Direkt)\b/i.test(raw)) {
-    return isEn ? `Mega download ${pct} %${speedPart}` : `Mega-Download ${pct} %${speedPart}`;
-  }
-
-  return localizeUiText(raw);
+function _formatMegaModeLabel(mode, isEn) {
+  if (mode === 'hybrid') return 'Hybrid';
+  if (mode === 'proxy-swarm' || mode === 'smart-proxy') return isEn ? 'Proxy Swarm' : 'Proxy-Schwarm';
+  if (mode === 'direct' || mode === 'direct-only') return isEn ? 'Direct' : 'Direkt';
+  if (mode === 'real-debrid') return 'Real-Debrid';
+  return '';
 }
 
 function getAccountLabel(job) {
@@ -4097,17 +4380,37 @@ function getAccountLabel(job) {
 
 function getStatusText(job) {
   const labels = _getStatusLabelCache();
+  const phase = _resolveJobMegaPhase(job);
+  if (phase === 'queued') return labels.megaQueued;
+  if (phase === 'starting') return `${labels.megaStarting} · 0%`;
+  if (phase === 'downloading') {
+    const pct = _getJobMegaPct(job);
+    const bps = Number(job.megaSpeedBytesPerSec ?? job.megaSpeedBps) || 0;
+    const speedKbs = Number(job.speedKbs) || 0;
+    if (pct === 0 && bps <= 0 && speedKbs <= 0) return `${labels.megaStarting} · 0%`;
+    return `${labels.megaLoading} · ${pct}%`;
+  }
+  if (phase === 'staged-ready') return labels.megaReady;
+
   const shortErr = job.error ? String(job.error).replace(/\s+/g, ' ').slice(0, 100) : '';
-  const isMegaDetail = _isMegaStatusDetail(job.statusDetail) || Boolean(job.megaStage) || Boolean(job.megaMode);
-  const acc = isMegaDetail ? '' : getAccountLabel(job);
-  const accSuffix = acc ? ` · ${acc}` : '';
+  const acc = getAccountLabel(job);
+  const fallbackSuffix = acc && acc !== labels.primary ? ` · ${acc}` : '';
   switch (job.status) {
     case 'preview': return job.interrupted ? labels.interrupted : labels.ready;
     case 'queued': return labels.queued;
-    case 'getting-server': return (job.statusDetail || isMegaDetail) ? `${_formatStatusDetail(job, labels)}${accSuffix}` : `${labels.server}${accSuffix}`;
-    case 'uploading': return (job.statusDetail || isMegaDetail) ? `${_formatStatusDetail(job, labels)}${accSuffix}` : `${labels.upload}${accSuffix}`;
+    case 'getting-server':
+      return job.statusDetail && !_isMegaStatusDetail(job.statusDetail)
+        ? `${localizeUiText(job.statusDetail)}${fallbackSuffix}`
+        : `${labels.server}${fallbackSuffix}`;
+    case 'uploading': {
+      if (job.statusDetail && !_isMegaStatusDetail(job.statusDetail)) {
+        return `${localizeUiText(job.statusDetail)}${fallbackSuffix}`;
+      }
+      const pct = Math.round(Math.min(1, Math.max(0, Number(job.progress) || 0)) * 100);
+      return `${labels.uploading} · ${pct}%${fallbackSuffix}`;
+    }
     case 'retrying': {
-      const base = `Retry ${job.attempt}/${job.maxAttempts}${accSuffix}`;
+      const base = `Retry ${job.attempt}/${job.maxAttempts}${fallbackSuffix}`;
       return shortErr ? `${base}: ${localizeUiText(shortErr)}` : base;
     }
     case 'done': return labels.done;
@@ -4121,6 +4424,317 @@ function getStatusText(job) {
     }
     case 'skipped': return shortErr ? `${labels.skipped}: ${localizeUiText(shortErr)}` : labels.skipped;
     default: return localizeUiText(job.status);
+  }
+}
+
+function getStatusTooltip(job) {
+  if (!job) return '';
+  const labels = _getStatusLabelCache();
+  const isEn = labels.lang === 'en';
+  const base = getStatusText(job);
+  const phase = _resolveJobMegaPhase(job);
+  if (phase === 'queued') {
+    const reason = job.megaWaitReason === 'disk-budget'
+      ? (isEn ? 'Waiting for free temp cache space' : 'Wartet auf freien Zwischenspeicher')
+      : (isEn ? 'Waiting for a free MEGA download slot' : 'Wartet auf freien MEGA-Download-Slot');
+    return `${base} - ${reason}`;
+  }
+  if (phase === 'starting' || phase === 'downloading') {
+    const parts = [base];
+    const mode = typeof job.megaMode === 'string' && job.megaMode !== 'preparing' ? job.megaMode : '';
+    const modeName = _formatMegaModeLabel(mode, isEn);
+    if (modeName) parts.push(`${isEn ? 'Mode' : 'Modus'}: ${modeName}`);
+    const directSlots = Math.max(0, Number(job.directSlots ?? job.megaDirectSlots) || 0);
+    const proxySlots = Math.max(0, Number(job.proxySlots ?? job.megaProxySlots) || 0);
+    const poolReady = Math.max(0, Number(job.proxyPoolReady ?? job.megaPoolHealthy ?? job.activeProxies) || 0);
+    const slotParts = [];
+    if (directSlots > 0) {
+      slotParts.push(isEn
+        ? `${_formatUiInteger(directSlots)} direct ${directSlots === 1 ? 'connection' : 'connections'}`
+        : `${_formatUiInteger(directSlots)} ${directSlots === 1 ? 'Direkt-Verbindung' : 'Direkt-Verbindungen'}`);
+    }
+    if (proxySlots > 0) {
+      slotParts.push(isEn
+        ? `${_formatUiInteger(proxySlots)} active proxy ${proxySlots === 1 ? 'slot' : 'slots'}`
+        : `${_formatUiInteger(proxySlots)} ${proxySlots === 1 ? 'aktiver Proxy-Slot' : 'aktive Proxy-Slots'}`);
+    }
+    if (poolReady > 0 && mode !== 'direct' && mode !== 'direct-only' && mode !== 'real-debrid') {
+      const poolText = isEn
+        ? `${_formatUiInteger(poolReady)} verified proxies in pool`
+        : `${_formatUiInteger(poolReady)} geprüfte Proxys im Pool`;
+      if (slotParts.length > 0) slotParts[slotParts.length - 1] += ` (${poolText})`;
+      else slotParts.push(poolText);
+    }
+    if (slotParts.length > 0) parts.push(slotParts.join(', '));
+    const speedLabel = _formatMegaSpeedLabel(job.megaSpeedBytesPerSec ?? job.megaSpeedBps ?? ((Number(job.speedKbs) || 0) * 1000));
+    if (speedLabel) parts.push(speedLabel);
+    if (job.megaStageLeader === false) {
+      parts.push(isEn ? 'Shared MEGA pre-stage download' : 'Gemeinsamer MEGA-Vorab-Download');
+    }
+    if (job.proxyAuthWarning === true) {
+      parts.push(isEn ? 'Check proxy auth/whitelist (HTTP 407/403)' : 'Proxy-Auth/Whitelist prüfen (HTTP 407/403)');
+    }
+    return parts.join(' - ');
+  }
+  if (phase === 'staged-ready') {
+    const hosterLabel = getHosterLabel(job.hoster);
+    const parts = [
+      base,
+      isEn
+        ? `File ready in temp cache - waiting for upload slot (${hosterLabel})`
+        : `Datei im Zwischenspeicher bereit - wartet auf Upload-Slot (${hosterLabel})`
+    ];
+    if (job.bytesTotal > 0) parts.push(formatSize(job.bytesTotal));
+    return parts.join(' - ');
+  }
+  const acc = getAccountLabel(job);
+  if (job.status === 'error' && job.error) {
+    return acc ? `${job.error} - Account: ${acc}` : String(job.error);
+  }
+  return acc ? `${base} - Account: ${acc}` : base;
+}
+
+const _megaStageStripCache = {
+  hidden: true,
+  state: '',
+  title: '',
+  counts: '',
+  mode: '',
+  warnHidden: true,
+  warn: '',
+  disk: '',
+  speed: '',
+  tooltip: ''
+};
+
+function _deriveFallbackMegaStageStats() {
+  const files = new Map();
+  for (let i = 0; i < queueJobs.length; i++) {
+    const j = queueJobs[i];
+    if (!j || (j.sourceType !== 'mega' && !String(j.file || '').startsWith('mega://'))) continue;
+    if (j.status === 'done' || j.status === 'error' || j.status === 'aborted' || j.status === 'skipped') continue;
+    const key = j.file || j.id;
+    let entry = files.get(key);
+    if (!entry) {
+      entry = { phase: 'preview', speedBps: 0, mode: '', directSlots: 0, proxySlots: 0, poolReady: 0, authWarn: false };
+      files.set(key, entry);
+    }
+    const phase = _resolveJobMegaPhase(j);
+    if (phase === 'downloading' || phase === 'starting') {
+      entry.phase = 'downloading';
+      const bps = Number(j.megaSpeedBytesPerSec ?? j.megaSpeedBps) || ((Number(j.speedKbs) || 0) * 1000);
+      if (bps > entry.speedBps) entry.speedBps = bps;
+      if (j.megaMode && j.megaMode !== 'preparing') entry.mode = j.megaMode;
+      entry.directSlots = Math.max(entry.directSlots, Number(j.directSlots ?? j.megaDirectSlots) || 0);
+      entry.proxySlots = Math.max(entry.proxySlots, Number(j.proxySlots ?? j.megaProxySlots) || 0);
+      entry.poolReady = Math.max(entry.poolReady, Number(j.proxyPoolReady ?? j.megaPoolHealthy ?? j.activeProxies) || 0);
+      if (j.proxyAuthWarning === true) entry.authWarn = true;
+    } else if (phase === 'staged-ready' && entry.phase !== 'downloading') {
+      entry.phase = 'staged-ready';
+    } else if (phase === 'queued' && entry.phase === 'preview') {
+      entry.phase = 'queued';
+    } else if (!phase && (j.status === 'uploading' || j.status === 'getting-server')) {
+      entry.phase = 'hoster-active';
+    }
+  }
+  if (files.size === 0) return null;
+  let activeDownloads = 0;
+  let readyFiles = 0;
+  let waitingFiles = 0;
+  let previewFiles = 0;
+  let speedBytesPerSec = 0;
+  let activeDirectSlots = 0;
+  let activeProxySlots = 0;
+  let proxyPoolReady = 0;
+  let mode = '';
+  let proxyAuthWarning = false;
+  for (const entry of files.values()) {
+    if (entry.phase === 'downloading') {
+      activeDownloads++;
+      speedBytesPerSec += entry.speedBps;
+      activeDirectSlots += entry.directSlots;
+      activeProxySlots += entry.proxySlots;
+      proxyPoolReady = Math.max(proxyPoolReady, entry.poolReady);
+      if (!mode && entry.mode) mode = entry.mode;
+      if (entry.authWarn) proxyAuthWarning = true;
+    } else if (entry.phase === 'staged-ready') {
+      readyFiles++;
+    } else if (entry.phase === 'queued') {
+      waitingFiles++;
+    } else if (entry.phase === 'preview') {
+      previewFiles++;
+    }
+  }
+  if (activeDownloads === 0 && readyFiles === 0 && waitingFiles === 0 && previewFiles === 0) return null;
+  return {
+    activeDownloads,
+    readyFiles,
+    waitingFiles,
+    previewFiles,
+    totalFiles: activeDownloads + readyFiles + waitingFiles + previewFiles,
+    speedBytesPerSec,
+    reservedDiskBytes: 0,
+    maxDiskBytes: 0,
+    mode,
+    activeDirectSlots,
+    activeProxySlots,
+    proxyPoolReady,
+    proxyAuthWarning
+  };
+}
+
+function updateMegaStageStrip() {
+  const strip = document.getElementById('megaStageStrip');
+  if (!strip) return;
+  const raw = lastUploadStats && lastUploadStats.megaStage && typeof lastUploadStats.megaStage === 'object'
+    ? lastUploadStats.megaStage
+    : null;
+  const rawActive = raw ? Math.max(0, Number(raw.activeDownloads ?? raw.downloadingFiles) || 0) : 0;
+  const rawReady = raw ? Math.max(0, Number(raw.readyFiles ?? raw.stagedReady) || 0) : 0;
+  const rawWaiting = raw ? Math.max(0, Number(raw.waitingFiles ?? raw.queuedFiles) || 0) : 0;
+  const useBackend = Boolean(raw && (rawActive > 0 || rawReady > 0 || rawWaiting > 0));
+  const fallback = useBackend ? null : _deriveFallbackMegaStageStats();
+  if (!useBackend && !fallback) {
+    if (!_megaStageStripCache.hidden) {
+      strip.hidden = true;
+      _megaStageStripCache.hidden = true;
+    }
+    return;
+  }
+
+  const isEn = uiLocalizer.getLanguage() === 'en';
+  const activeDownloads = useBackend ? rawActive : fallback.activeDownloads;
+  const readyFiles = useBackend ? rawReady : fallback.readyFiles;
+  const waitingFiles = useBackend ? rawWaiting : fallback.waitingFiles;
+  const previewFiles = useBackend ? 0 : fallback.previewFiles;
+  const speedBps = useBackend
+    ? Math.max(0, Number(raw.speedBytesPerSec ?? raw.combinedDownloadSpeedBps) || 0)
+    : fallback.speedBytesPerSec;
+  const reservedDiskBytes = useBackend ? Math.max(0, Number(raw.reservedDiskBytes ?? raw.usedDiskBytes) || 0) : 0;
+  const maxDiskBytes = useBackend ? Math.max(0, Number(raw.maxDiskBytes) || 0) : 0;
+  const mode = useBackend ? String(raw.mode || raw.dominantMode || '') : fallback.mode;
+  const activeDirectSlots = useBackend ? Math.max(0, Number(raw.activeDirectSlots ?? raw.directSlots) || 0) : fallback.activeDirectSlots;
+  const activeProxySlots = useBackend ? Math.max(0, Number(raw.activeProxySlots ?? raw.proxySlots) || 0) : fallback.activeProxySlots;
+  const proxyPoolReady = useBackend ? Math.max(0, Number(raw.proxyPoolReady ?? raw.poolHealthy ?? raw.activeProxies) || 0) : fallback.proxyPoolReady;
+  const proxyAuthWarning = useBackend ? raw.proxyAuthWarning === true : fallback.proxyAuthWarning;
+
+  const titleText = isEn ? 'MEGA pre-stage' : 'MEGA-Vorab';
+  let countsText = '';
+  if (activeDownloads > 0 || readyFiles > 0 || waitingFiles > 0) {
+    countsText = isEn
+      ? `${_formatUiInteger(activeDownloads)} active · ${_formatUiInteger(readyFiles)} ready · ${_formatUiInteger(waitingFiles)} waiting`
+      : `${_formatUiInteger(activeDownloads)} aktiv · ${_formatUiInteger(readyFiles)} bereit · ${_formatUiInteger(waitingFiles)} wartend`;
+  } else {
+    countsText = isEn
+      ? `${_formatUiInteger(previewFiles)} ${previewFiles === 1 ? 'file' : 'files'} · ready for pre-stage`
+      : `${_formatUiInteger(previewFiles)} ${previewFiles === 1 ? 'Datei' : 'Dateien'} · bereit zum Vorab-Download`;
+  }
+
+  let modeText = '';
+  if (activeDownloads > 0 && mode) {
+    if (mode === 'hybrid') {
+      modeText = activeProxySlots > 0
+        ? `Hybrid (${_formatUiInteger(activeProxySlots)} ${isEn ? 'slots' : 'Slots'})`
+        : (activeDirectSlots > 0
+          ? `Hybrid (${isEn ? 'Direct' : 'Direkt'} · ${_formatUiInteger(activeDirectSlots)})`
+          : 'Hybrid');
+    } else if (mode === 'proxy-swarm' || mode === 'smart-proxy') {
+      modeText = isEn
+        ? `Proxy Swarm (${_formatUiInteger(activeProxySlots)} slots)`
+        : `Proxy-Schwarm (${_formatUiInteger(activeProxySlots)} Slots)`;
+    } else if (mode === 'direct' || mode === 'direct-only') {
+      modeText = isEn
+        ? `Direct (${_formatUiInteger(activeDirectSlots)} conn.)`
+        : `Direkt (${_formatUiInteger(activeDirectSlots)} Verb.)`;
+    } else if (mode === 'real-debrid') {
+      modeText = 'Real-Debrid';
+    }
+  }
+
+  const diskText = maxDiskBytes > 0
+    ? `${_formatMegaGbValue(reservedDiskBytes)} / ${_formatMegaGbValue(maxDiskBytes)} GB`
+    : '';
+  const speedText = speedBps > 0 ? _formatMegaSpeedLabel(speedBps) : '';
+  const warnText = proxyAuthWarning ? (isEn ? 'Check proxy auth' : 'Proxy-Auth prüfen') : '';
+  const state = activeDownloads > 0 ? 'downloading' : (readyFiles > 0 ? 'ready' : 'queued');
+
+  const tooltipParts = [];
+  const modeName = _formatMegaModeLabel(mode, isEn);
+  if (modeName) tooltipParts.push(`${isEn ? 'Mode' : 'Modus'}: ${modeName}`);
+  const detailSlots = [];
+  if (activeDirectSlots > 0) {
+    detailSlots.push(isEn
+      ? `${_formatUiInteger(activeDirectSlots)} direct connections`
+      : `${_formatUiInteger(activeDirectSlots)} Direkt-Verbindungen`);
+  }
+  if (activeProxySlots > 0) {
+    detailSlots.push(isEn
+      ? `${_formatUiInteger(activeProxySlots)} active proxy slots`
+      : `${_formatUiInteger(activeProxySlots)} aktive Proxy-Slots`);
+  }
+  if (proxyPoolReady > 0 && mode !== 'direct' && mode !== 'direct-only' && mode !== 'real-debrid') {
+    const poolStr = isEn
+      ? `${_formatUiInteger(proxyPoolReady)} verified proxies in pool`
+      : `${_formatUiInteger(proxyPoolReady)} geprüfte Proxys im Pool`;
+    if (detailSlots.length > 0) detailSlots[detailSlots.length - 1] += ` (${poolStr})`;
+    else detailSlots.push(poolStr);
+  }
+  if (detailSlots.length > 0) tooltipParts.push(detailSlots.join(', '));
+  if (maxDiskBytes > 0) {
+    tooltipParts.push(`${isEn ? 'Temp cache' : 'Zwischenspeicher'}: ${_formatMegaGbValue(reservedDiskBytes)} GB / ${_formatMegaGbValue(maxDiskBytes)} GB`);
+  }
+  const tooltipText = tooltipParts.length > 0 ? tooltipParts.join(' - ') : `${titleText} - ${countsText}`;
+
+  if (_megaStageStripCache.hidden) {
+    strip.hidden = false;
+    _megaStageStripCache.hidden = false;
+  }
+  if (_megaStageStripCache.state !== state) {
+    strip.dataset.state = state;
+    _megaStageStripCache.state = state;
+  }
+  if (_megaStageStripCache.tooltip !== tooltipText) {
+    strip.title = tooltipText;
+    _megaStageStripCache.tooltip = tooltipText;
+  }
+  const titleEl = document.getElementById('megaStageTitleText');
+  if (titleEl && _megaStageStripCache.title !== titleText) {
+    titleEl.textContent = titleText;
+    _megaStageStripCache.title = titleText;
+  }
+  const countsEl = document.getElementById('megaStageCounts');
+  if (countsEl && _megaStageStripCache.counts !== countsText) {
+    countsEl.textContent = countsText;
+    _megaStageStripCache.counts = countsText;
+  }
+  const modeEl = document.getElementById('megaStageMode');
+  if (modeEl && _megaStageStripCache.mode !== modeText) {
+    modeEl.textContent = modeText;
+    modeEl.hidden = !modeText;
+    _megaStageStripCache.mode = modeText;
+  }
+  const warnEl = document.getElementById('megaStageWarn');
+  if (warnEl) {
+    const warnHidden = !warnText;
+    if (_megaStageStripCache.warnHidden !== warnHidden) {
+      warnEl.hidden = warnHidden;
+      _megaStageStripCache.warnHidden = warnHidden;
+    }
+    if (_megaStageStripCache.warn !== warnText) {
+      warnEl.textContent = warnText;
+      _megaStageStripCache.warn = warnText;
+    }
+  }
+  const diskEl = document.getElementById('megaStageDisk');
+  if (diskEl && _megaStageStripCache.disk !== diskText) {
+    diskEl.textContent = diskText;
+    diskEl.hidden = !diskText;
+    _megaStageStripCache.disk = diskText;
+  }
+  const speedEl = document.getElementById('megaStageSpeed');
+  if (speedEl && _megaStageStripCache.speed !== speedText) {
+    speedEl.textContent = speedText;
+    _megaStageStripCache.speed = speedText;
   }
 }
 
@@ -5507,6 +6121,8 @@ async function startUpload(opts) {
     }
     const originalStates = captureUploadJobStates(jobsToStart);
     let cleanupPreparation = { groups: [], rollbackStates: [] };
+    const startBatchGen = ++_rendererBatchGen;
+    _markInFlightRetryJobs(jobsToStart, startBatchGen);
 
     try {
       cleanupPreparation = prepareSourceCleanup(jobsToStart);
@@ -5525,6 +6141,7 @@ async function startUpload(opts) {
         j.failureDetails = null;
         j.attempt = 0;
         j.maxAttempts = 0;
+        j.remoteResume = null;
         _clearJobMegaRuntimeFields(j);
         _touchJobRev(j);
       });
@@ -5597,6 +6214,8 @@ async function startUpload(opts) {
       const error = sanitizeUploadControlError(err, 'Upload konnte nicht gestartet werden.');
       await showAppAlert(error, 'Upload-Start fehlgeschlagen');
       return { ok: false, error };
+    } finally {
+      _releaseInFlightRetryJobs(jobsToStart);
     }
   } finally {
     _uploadStartInFlight = false;
@@ -5757,6 +6376,8 @@ async function startSelectedUpload(explicitJobs, options = {}) {
     }
     const originalStates = captureUploadJobStates(jobsToStart);
     let cleanupPreparation = { groups: [], rollbackStates: [] };
+    const startBatchGen = ++_rendererBatchGen;
+    _markInFlightRetryJobs(jobsToStart, startBatchGen);
 
     try {
       cleanupPreparation = prepareSourceCleanup(jobsToStart);
@@ -5882,6 +6503,8 @@ async function startSelectedUpload(explicitJobs, options = {}) {
         await showAppAlert(error, 'Upload-Start fehlgeschlagen');
       }
       return { ok: false, added: 0, started: false, error };
+    } finally {
+      _releaseInFlightRetryJobs(jobsToStart);
     }
   } finally {
     _uploadStartInFlight = false;
@@ -5973,6 +6596,7 @@ function _handleProgressImpl(data) {
   if (job.status === 'done' || job.status === 'skipped') return;
 
   const prevStatus = job.status;
+  const prevMegaPhase = job.megaPhase || null;
   const prevAutomationPaused = job.automationPaused === true;
   let persistableChanged = isNewJob || prevStatus !== data.status;
 
@@ -5997,22 +6621,62 @@ function _handleProgressImpl(data) {
   job.maxAttempts = data.maxAttempts || 0;
   job.progress = data.progress || 0;
   job.statusDetail = data.statusDetail || null;
-  const isActiveMegaProgress = (data.status === 'uploading' || data.status === 'getting-server')
-    && (Boolean(data.megaStage) || Boolean(data.megaMode) || _isMegaStatusDetail(data.statusDetail));
+  const incomingMegaPhase = typeof data.megaPhase === 'string' && data.megaPhase ? data.megaPhase : null;
+  const isMegaQueuedPhase = data.status === 'queued' && (
+    incomingMegaPhase === 'queued'
+    || incomingMegaPhase === 'staged-ready'
+    || incomingMegaPhase === 'starting'
+    || data.megaStage === 'queued'
+    || data.megaStage === 'staged-ready'
+  );
+  const isActiveMegaProgress = isMegaQueuedPhase || (
+    (data.status === 'uploading' || data.status === 'getting-server')
+    && data.megaPhase !== null
+    && (Boolean(incomingMegaPhase) || Boolean(data.megaStage) || Boolean(data.megaMode) || _isMegaStatusDetail(data.statusDetail))
+  );
   if (isActiveMegaProgress) {
+    if (incomingMegaPhase) job.megaPhase = incomingMegaPhase;
+    else delete job.megaPhase;
     if (typeof data.megaStage === 'string') job.megaStage = data.megaStage;
     else delete job.megaStage;
     if (typeof data.megaMode === 'string') job.megaMode = data.megaMode;
     else delete job.megaMode;
-    if (typeof data.activeProxies === 'number') job.activeProxies = data.activeProxies;
-    else delete job.activeProxies;
+    if (data.megaPct !== undefined && data.megaPct !== null && Number.isFinite(Number(data.megaPct))) {
+      job.megaPct = Math.min(100, Math.max(0, Number(data.megaPct)));
+    } else {
+      delete job.megaPct;
+    }
+    if (typeof data.megaWaitReason === 'string' && data.megaWaitReason) job.megaWaitReason = data.megaWaitReason;
+    else delete job.megaWaitReason;
+    const poolReady = data.proxyPoolReady ?? data.megaPoolHealthy ?? data.activeProxies;
+    if (typeof poolReady === 'number' && Number.isFinite(poolReady)) {
+      job.proxyPoolReady = poolReady;
+      job.activeProxies = poolReady;
+    } else {
+      delete job.proxyPoolReady;
+      delete job.activeProxies;
+    }
     const megaBps = Number(data.megaSpeedBytesPerSec ?? data.megaSpeedBps);
     if (Number.isFinite(megaBps) && megaBps >= 0) job.megaSpeedBytesPerSec = megaBps;
     else delete job.megaSpeedBytesPerSec;
-    if (typeof data.directSlots === 'number') job.directSlots = data.directSlots;
+    const directSlots = data.directSlots ?? data.megaDirectSlots;
+    if (typeof directSlots === 'number' && Number.isFinite(directSlots)) job.directSlots = directSlots;
     else delete job.directSlots;
-    if (typeof data.proxySlots === 'number') job.proxySlots = data.proxySlots;
+    const proxySlots = data.proxySlots ?? data.megaProxySlots;
+    if (typeof proxySlots === 'number' && Number.isFinite(proxySlots)) job.proxySlots = proxySlots;
     else delete job.proxySlots;
+    if (typeof data.distinctProxiesUsed === 'number' && Number.isFinite(data.distinctProxiesUsed)) {
+      job.distinctProxiesUsed = data.distinctProxiesUsed;
+    } else {
+      delete job.distinctProxiesUsed;
+    }
+    if (typeof data.megaStageLeader === 'boolean') job.megaStageLeader = data.megaStageLeader;
+    else delete job.megaStageLeader;
+    if (data.proxyAuthWarning === true) job.proxyAuthWarning = true;
+    else delete job.proxyAuthWarning;
+    if (incomingMegaPhase === 'queued' || incomingMegaPhase === 'staged-ready') {
+      job.speedKbs = 0;
+    }
   } else {
     _clearJobMegaRuntimeFields(job);
   }
@@ -6060,12 +6724,17 @@ function _handleProgressImpl(data) {
     }
   }
 
-  if (data.status === 'uploading') {
+  const nextMegaPhase = job.megaPhase || null;
+  if (
+    (data.status === 'uploading' && prevMegaPhase === nextMegaPhase)
+    || (data.status === 'getting-server' && prevStatus === 'getting-server' && prevMegaPhase === nextMegaPhase)
+    || (data.status === 'queued' && prevStatus === 'queued' && prevMegaPhase === nextMegaPhase)
+  ) {
     scheduleThrottledUIUpdate();
   } else {
     scheduleStatusChangeUpdate();
   }
-  if (persistableChanged || data.status === 'done' || data.status === 'error' || data.status === 'aborted' || data.status === 'queued' || data.status === 'preview' || data.status === 'skipped') {
+  if (persistableChanged || data.status === 'done' || data.status === 'error' || data.status === 'aborted' || data.status === 'skipped') {
     persistQueueStateSoon();
   }
 }
@@ -6086,7 +6755,7 @@ function handleBatchDone(summary) {
   }
 
   for (const job of queueJobs) {
-    if (job.status === 'aborted') {
+    if (job.status === 'aborted' && !_inFlightRetryJobIds.has(job.id)) {
       job.status = 'queued';
       job.progress = 0;
       job.bytesUploaded = 0;
@@ -6148,7 +6817,7 @@ function handleBatchDone(summary) {
   else clearPersistedQueueStateSoon();
 
   if (pendingUploadStartCount === 0) {
-    lastUploadStats = { state: 'idle', globalSpeedKbs: 0, totalBytes: lastUploadStats.totalBytes, elapsed: lastUploadStats.elapsed, activeJobs: 0 };
+    lastUploadStats = { state: 'idle', globalSpeedKbs: 0, totalBytes: lastUploadStats.totalBytes, elapsed: lastUploadStats.elapsed, activeJobs: 0, megaStage: null };
     if (statsRunTimer) {
       clearInterval(statsRunTimer);
       statsRunTimer = null;
@@ -6156,6 +6825,7 @@ function handleBatchDone(summary) {
     statsStartTime = 0;
   }
   updateStatusBar();
+  updateMegaStageStrip();
   _refreshSessionFailedSnapshot();
   if (pendingUploadStartCount === 0) _scheduleAutoRetryIfNeeded();
 }
@@ -6293,7 +6963,8 @@ function _handleStatsImpl(data) {
     globalSpeedKbs: data.globalSpeedKbs || 0,
     totalBytes: data.totalBytes || 0,
     elapsed: data.elapsed || 0,
-    activeJobs: data.activeJobs || 0
+    activeJobs: data.activeJobs || 0,
+    megaStage: data.megaStage && typeof data.megaStage === 'object' ? data.megaStage : null
   };
   _scheduleUiFlush({ stats: true }, false);
   if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
@@ -6304,11 +6975,12 @@ function _handleStatsImpl(data) {
     _resetRendererPerf();
   }
 
-  // Track run time
   if (data.state === 'uploading' || data.state === 'stopping') {
     if (!statsStartTime) {
       statsStartTime = Date.now();
       statsRunTimer = setInterval(() => {
+        const statsTab = document.getElementById('statsTab');
+        if (!statsTab || !statsTab.classList.contains('active')) return;
         const el = document.getElementById('statRunTime');
         if (el) el.textContent = formatDuration(Math.round((Date.now() - statsStartTime) / 1000));
       }, 1000);
@@ -6424,6 +7096,10 @@ async function copyJobLogToClipboard() {
 }
 
 async function retrySelectedJobs(explicitJobs = null) {
+  if (_uploadStartInFlight) {
+    showCopyToast('Ein Upload-Start läuft bereits - bitte kurz warten.', 3500, 'warning');
+    return { ok: false, error: 'Upload-Start läuft bereits.' };
+  }
   let retryJobs;
   if (Array.isArray(explicitJobs)) {
     retryJobs = explicitJobs.filter(j => j && ['error', 'done', 'aborted', 'skipped'].includes(j.status));
@@ -6431,67 +7107,78 @@ async function retrySelectedJobs(explicitJobs = null) {
     _normalizeQueueSelectionToVisible();
     retryJobs = queueJobs.filter(j => selectedJobIds.has(j.id) && ['error', 'done', 'aborted', 'skipped'].includes(j.status));
   }
-  if (retryJobs.length === 0) return;
+  if (retryJobs.length === 0) return { ok: false, error: 'Keine wiederholbaren Jobs ausgewählt.' };
 
+  const previousSelection = new Set(selectedJobIds);
+  const previousAnchor = selectionAnchorJobId;
   const rollbackStates = captureUploadJobStates(retryJobs);
   const existingFilePaths = new Set();
   for (const f of selectedFiles) existingFilePaths.add(f.path);
 
   const removedCompletedKeys = [];
   const removedSuppressedKeys = [];
-  for (const j of retryJobs) {
-    if (j.uploadId) {
-      _jobIndexByUploadId.delete(j.uploadId);
-      _deletedJobIds.add(j.uploadId);
-    }
-    j.status = uploading ? 'queued' : 'preview';
-    j.error = null;
-    j.result = null;
-    j.bytesUploaded = 0;
-    j.speedKbs = 0;
-    j.elapsed = 0;
-    j.remaining = 0;
-    j.progress = 0;
-    j.uploadId = null;
-    j.statusDetail = null;
-    j.accountId = null;
-    j.failureDetails = null;
-    j.attempt = 0;
-    j.maxAttempts = 0;
-    j.remoteResume = null;
-    _clearJobMegaRuntimeFields(j);
-    _touchJobRev(j);
-    if (j.file && j.sourceType !== 'mega' && !String(j.file).startsWith('mega://') && !existingFilePaths.has(j.file)) {
-      selectedFiles.push({ path: j.file, name: j.fileName, size: j.bytesTotal });
-      existingFilePaths.add(j.file);
-    }
-    if (j.file && j.hoster) {
-      const key = `${j.file}|${j.hoster}`;
-      if (_completedUploadKeys.delete(key)) removedCompletedKeys.push(key);
-      if (_suppressedPreviewKeys.delete(key)) removedSuppressedKeys.push(key);
-    }
-  }
-
-  selectedJobIds.clear();
-  retryJobs.forEach(j => selectedJobIds.add(j.id));
-  selectionAnchorJobId = retryJobs[0]?.id || null;
-  const startResult = await startSelectedUpload(retryJobs);
-  if (!startResult || startResult.ok !== true) {
-    const toRestore = retryJobs.filter(j => j.status !== 'skipped');
-    restoreUploadJobStates(rollbackStates, toRestore);
-    for (const j of toRestore) {
+  _markInFlightRetryJobs(retryJobs);
+  try {
+    for (const j of retryJobs) {
       if (j.uploadId) {
-        _deletedJobIds.delete(j.uploadId);
-        _jobIndexByUploadId.set(j.uploadId, j);
+        _jobIndexByUploadId.delete(j.uploadId);
+        _deletedJobIds.add(j.uploadId);
+      }
+      j.status = uploading ? 'queued' : 'preview';
+      j.error = null;
+      j.result = null;
+      j.bytesUploaded = 0;
+      j.speedKbs = 0;
+      j.elapsed = 0;
+      j.remaining = 0;
+      j.progress = 0;
+      j.uploadId = null;
+      j.statusDetail = null;
+      j.accountId = null;
+      j.failureDetails = null;
+      j.attempt = 0;
+      j.maxAttempts = 0;
+      j.remoteResume = null;
+      _clearJobMegaRuntimeFields(j);
+      _touchJobRev(j);
+      if (j.file && j.sourceType !== 'mega' && !String(j.file).startsWith('mega://') && !existingFilePaths.has(j.file)) {
+        selectedFiles.push({ path: j.file, name: j.fileName, size: j.bytesTotal });
+        existingFilePaths.add(j.file);
+      }
+      if (j.file && j.hoster) {
+        const key = `${j.file}|${j.hoster}`;
+        if (_completedUploadKeys.delete(key)) removedCompletedKeys.push(key);
+        if (_suppressedPreviewKeys.delete(key)) removedSuppressedKeys.push(key);
       }
     }
-    for (const key of removedCompletedKeys) _completedUploadKeys.add(key);
-    for (const key of removedSuppressedKeys) _suppressedPreviewKeys.add(key);
-    renderQueueTable();
-    updateQueueActionButtons();
-    updateStatusBar();
+
+    selectedJobIds.clear();
+    retryJobs.forEach(j => selectedJobIds.add(j.id));
+    selectionAnchorJobId = retryJobs[0]?.id || null;
+    const startResult = await startSelectedUpload(retryJobs);
+    if (!startResult || startResult.ok !== true) {
+      const toRestore = retryJobs.filter(j => j.status !== 'skipped');
+      restoreUploadJobStates(rollbackStates, toRestore);
+      for (const j of toRestore) {
+        if (j.uploadId) {
+          _deletedJobIds.delete(j.uploadId);
+          _jobIndexByUploadId.set(j.uploadId, j);
+        }
+      }
+      for (const key of removedCompletedKeys) _completedUploadKeys.add(key);
+      for (const key of removedSuppressedKeys) _suppressedPreviewKeys.add(key);
+      selectedJobIds.clear();
+      for (const id of previousSelection) selectedJobIds.add(id);
+      selectionAnchorJobId = previousAnchor;
+      renderQueueTable();
+      updateQueueActionButtons();
+      updateStatusBar();
+    }
+    persistQueueStateSoon();
+    return startResult || { ok: false };
+  } finally {
+    _releaseInFlightRetryJobs(retryJobs);
   }
-  persistQueueStateSoon();
 }
 
 async function abortSelectedJobs() {
@@ -6566,7 +7253,7 @@ function moveSelectedJobs(direction) {
   _queueFilterCache = { filter: '', source: null, result: [] };
   _queueSortCache = { sig: '', result: [], jobsRef: null };
   _dynamicSortCache.clear();
-  _lastVisibleRange = { start: -1, end: -1 };
+  _invalidateVirtualWindow();
   rebuildJobIndex();
   renderQueueTable();
   updateQueueActionButtons();
@@ -6637,10 +7324,13 @@ function maybeAddSessionFile(job) {
 
 function applySummaryResults(summary) {
   const files = Array.isArray(summary?.files) ? summary.files : [];
+  const summaryBatchGen = pendingUploadStartCount > 0 ? Math.max(0, _rendererBatchGen - 1) : _rendererBatchGen;
   const jobById = new Map();
   const jobByKey = new Map();
   for (const j of queueJobs) {
     if (j.status === 'preview') continue;
+    if (j.id && _inFlightRetryJobIds.has(j.id)) continue;
+    if (Number.isFinite(j._batchGen) && j._batchGen > summaryBatchGen) continue;
     if (j.id) jobById.set(j.id, j);
     jobByKey.set(`${j.fileName}\u0001${j.hoster}`, j);
   }
@@ -6748,7 +7438,7 @@ function setUploadSidebarFilter(value) {
   _syncSidebarFilterButtons('[data-upload-sidebar-target]', 'uploadSidebarTarget', value);
   _queueFilterCache = { filter: '', source: null, result: [] };
   _normalizeQueueSelectionToVisible();
-  _lastVisibleRange = { start: -1, end: -1 };
+  _invalidateVirtualWindow();
   const container = document.getElementById('queueContainer');
   if (container) container.scrollTop = 0;
   syncQueueFilterResetAction();
@@ -6761,7 +7451,7 @@ function applyQueueDetailFilters() {
   queueStatusFilter = String(document.getElementById('queueStatusFilter')?.value || '');
   _queueFilterCache = { filter: '', source: null, result: [] };
   _normalizeQueueSelectionToVisible();
-  _lastVisibleRange = { start: -1, end: -1 };
+  _invalidateVirtualWindow();
   syncQueueFilterResetAction();
   renderQueueTable();
 }
@@ -6802,7 +7492,7 @@ function resetQueueFilters() {
   _syncSidebarFilterButtons('[data-upload-sidebar-target]', 'uploadSidebarTarget', 'all');
   _queueFilterCache = { filter: '', source: null, result: [] };
   _normalizeQueueSelectionToVisible();
-  _lastVisibleRange = { start: -1, end: -1 };
+  _invalidateVirtualWindow();
   const container = document.getElementById('queueContainer');
   if (container) container.scrollTop = 0;
   syncQueueFilterResetAction();
@@ -7248,6 +7938,7 @@ function updateStatusBar() {
   updateUploadSpeedDisplays();
   _setUploadTelemetryText('uploadTelemetryEta', etaSeconds > 0 ? formatTime(etaSeconds) : '--:--');
   updateUploadSidebarSummary(stats);
+  updateMegaStageStrip();
 }
 
 // --- Health Check ---
@@ -7542,7 +8233,172 @@ const CLOUDDROP_BRIDGE_HOSTERS = [
   { id: 'doodstream.com', label: 'Doodstream' }
 ];
 let cloudDropBridgeLastStatus = null;
+let cloudDropBridgeLastHostersState = null;
 let cloudDropBridgeTestBusy = false;
+let cloudDropBridgeHostersSyncSeq = 0;
+
+function getActiveBridgeHosters() {
+  const available = new Set(
+    getAvailableHosters()
+      .map(item => item && item.name)
+      .filter(name => typeof name === 'string' && name && name !== 'clouddrop.cc')
+  );
+  const ordered = CLOUDDROP_BRIDGE_HOSTERS.map(item => item.id).filter(id => available.has(id));
+  for (const name of available) {
+    if (!ordered.includes(name)) ordered.push(name);
+  }
+  return ordered;
+}
+
+function resolveBridgeSelectedHosters(configuredHosters, activeHosters) {
+  const active = Array.isArray(activeHosters)
+    ? [...new Set(activeHosters.filter(h => typeof h === 'string' && h && h !== 'clouddrop.cc'))]
+    : [];
+  if (active.length === 0) return [];
+  const activeSet = new Set(active);
+  const configured = Array.isArray(configuredHosters)
+    ? [...new Set(configuredHosters.filter(h => typeof h === 'string' && activeSet.has(h)))]
+    : [];
+  return configured.length > 0 ? configured : active.slice();
+}
+
+function _formatBridgeHostersCountText(selectedCount, activeCount) {
+  if (activeCount <= 0) return localizeUiText('Kein aktiver Hoster');
+  return localizeUiText(`${_formatUiInteger(selectedCount)} von ${_formatUiInteger(activeCount)} aktiv`);
+}
+
+function _getEffectiveBridgeHostersState() {
+  const activeHosters = Array.isArray(cloudDropBridgeLastHostersState?.activeHosters)
+    ? cloudDropBridgeLastHostersState.activeHosters.slice()
+    : getActiveBridgeHosters();
+  const configured = Array.isArray(cloudDropBridgeLastHostersState?.selectedHosters)
+    ? cloudDropBridgeLastHostersState.selectedHosters
+    : config?.globalSettings?.mega?.cloudDropBridge?.hosters;
+  const selectedHosters = resolveBridgeSelectedHosters(configured, activeHosters);
+  return { activeHosters, selectedHosters };
+}
+
+function _renderCloudDropBridgeHostersDom() {
+  const checkboxes = document.querySelectorAll('.clouddrop-bridge-hoster-checkbox');
+  if (!checkboxes.length) return;
+  const { activeHosters, selectedHosters } = _getEffectiveBridgeHostersState();
+  const activeSet = new Set(activeHosters);
+  const selectedSet = new Set(selectedHosters);
+  const noAccountText = localizeUiText('(kein Account)');
+  checkboxes.forEach((cb) => {
+    const hosterId = cb.dataset.bridgeHoster;
+    const isActive = activeSet.has(hosterId);
+    const isChecked = isActive && selectedSet.has(hosterId);
+    cb.disabled = !isActive;
+    cb.checked = isChecked;
+    const option = cb.closest('.clouddrop-bridge-hoster-option');
+    if (option) {
+      option.classList.toggle('is-disabled', !isActive);
+      const note = option.querySelector('.clouddrop-bridge-hoster-note');
+      if (note) {
+        note.hidden = isActive;
+        if (!isActive && note.textContent !== noAccountText) note.textContent = noAccountText;
+      }
+    }
+  });
+  const countEl = document.getElementById('cloudDropBridgeHostersCount');
+  if (countEl) {
+    const nextText = _formatBridgeHostersCountText(selectedHosters.length, activeHosters.length);
+    if (countEl.textContent !== nextText) countEl.textContent = nextText;
+  }
+}
+
+function _syncCloudDropBridgeHostersFromAccounts() {
+  const activeHosters = getActiveBridgeHosters();
+  const currentConfigured = Array.isArray(cloudDropBridgeLastHostersState?.selectedHosters)
+    ? cloudDropBridgeLastHostersState.selectedHosters
+    : config?.globalSettings?.mega?.cloudDropBridge?.hosters;
+  const selectedHosters = resolveBridgeSelectedHosters(currentConfigured, activeHosters);
+  cloudDropBridgeLastHostersState = {
+    ...(cloudDropBridgeLastHostersState || {}),
+    activeHosters,
+    selectedHosters
+  };
+  _renderCloudDropBridgeHostersDom();
+}
+
+function applyCloudDropBridgeHostersUpdate(payload) {
+  if (!payload || typeof payload !== 'object') return;
+  const hasActive = Array.isArray(payload.activeHosters) || Array.isArray(payload.availableHosters);
+  const hasSelected = Array.isArray(payload.selectedHosters) || Array.isArray(payload.defaultHosters) || Array.isArray(payload.hosters);
+  if (!hasActive && !hasSelected) return;
+  const activeHosters = Array.isArray(payload.activeHosters)
+    ? payload.activeHosters.filter(h => typeof h === 'string' && h && h !== 'clouddrop.cc')
+    : (Array.isArray(payload.availableHosters)
+      ? payload.availableHosters.filter(h => typeof h === 'string' && h && h !== 'clouddrop.cc')
+      : getActiveBridgeHosters());
+  const rawSelected = Array.isArray(payload.selectedHosters)
+    ? payload.selectedHosters
+    : (Array.isArray(payload.defaultHosters)
+      ? payload.defaultHosters
+      : (Array.isArray(payload.hosters)
+        ? payload.hosters
+        : config?.globalSettings?.mega?.cloudDropBridge?.hosters));
+  const selectedHosters = resolveBridgeSelectedHosters(rawSelected, activeHosters);
+  cloudDropBridgeLastHostersState = {
+    activeHosters,
+    selectedHosters,
+    hosterLabels: payload.hosterLabels || cloudDropBridgeLastHostersState?.hosterLabels || null,
+    hostersUpdatedAt: payload.hostersUpdatedAt ?? cloudDropBridgeLastHostersState?.hostersUpdatedAt ?? null,
+    hostersRev: payload.hostersRev ?? cloudDropBridgeLastHostersState?.hostersRev ?? null
+  };
+  if (config && config.globalSettings) {
+    if (!config.globalSettings.mega || typeof config.globalSettings.mega !== 'object') {
+      config.globalSettings.mega = {};
+    }
+    if (!config.globalSettings.mega.cloudDropBridge || typeof config.globalSettings.mega.cloudDropBridge !== 'object') {
+      config.globalSettings.mega.cloudDropBridge = {};
+    }
+    config.globalSettings.mega.cloudDropBridge.hosters = selectedHosters.slice();
+    if (payload.hostersUpdatedAt !== undefined) {
+      config.globalSettings.mega.cloudDropBridge.hostersUpdatedAt = payload.hostersUpdatedAt;
+    }
+  }
+  _renderCloudDropBridgeHostersDom();
+}
+
+async function handleCloudDropBridgeHosterCheckboxChange(checkbox) {
+  if (!checkbox) return;
+  const { activeHosters, selectedHosters: previousSelected } = _getEffectiveBridgeHostersState();
+  const nextSelected = Array.from(document.querySelectorAll('.clouddrop-bridge-hoster-checkbox:checked:not(:disabled)'))
+    .map(el => el.dataset.bridgeHoster)
+    .filter(Boolean);
+  if (activeHosters.length > 0 && nextSelected.length === 0) {
+    checkbox.checked = true;
+    showCopyToast('Mindestens ein aktiver Ziel-Hoster muss ausgewählt bleiben.', 3500, 'warning');
+    _renderCloudDropBridgeHostersDom();
+    return;
+  }
+  const reqSeq = ++cloudDropBridgeHostersSyncSeq;
+  applyCloudDropBridgeHostersUpdate({ activeHosters, selectedHosters: nextSelected });
+  if (typeof window.api?.setCloudDropBridgeHosters !== 'function') return;
+  try {
+    const res = await window.api.setCloudDropBridgeHosters(nextSelected);
+    if (reqSeq !== cloudDropBridgeHostersSyncSeq) return;
+    if (res && res.ok === false) {
+      applyCloudDropBridgeHostersUpdate({
+        activeHosters: Array.isArray(res.activeHosters) ? res.activeHosters : activeHosters,
+        selectedHosters: Array.isArray(res.selectedHosters) ? res.selectedHosters : previousSelected,
+        hostersRev: res.hostersRev,
+        hostersUpdatedAt: res.hostersUpdatedAt
+      });
+      showCopyToast(res.error || 'Ziel-Hoster konnten nicht gespeichert werden.', 5000, 'error');
+      return;
+    }
+    if (res && typeof res === 'object') {
+      applyCloudDropBridgeHostersUpdate(res);
+    }
+  } catch (err) {
+    if (reqSeq !== cloudDropBridgeHostersSyncSeq) return;
+    applyCloudDropBridgeHostersUpdate({ activeHosters, selectedHosters: previousSelected });
+    showCopyToast(err?.message || 'Ziel-Hoster konnten nicht gespeichert werden.', 5000, 'error');
+  }
+}
 
 function formatCloudDropBridgeTime(iso) {
   if (!iso) return '-';
@@ -7586,20 +8442,32 @@ function formatCloudDropBridgeLastJob(status) {
 }
 
 function renderCloudDropBridgeStatus(status) {
-  if (status) cloudDropBridgeLastStatus = status;
+  if (status) {
+    cloudDropBridgeLastStatus = status;
+    if (
+      Array.isArray(status.activeHosters)
+      || Array.isArray(status.selectedHosters)
+      || Array.isArray(status.availableHosters)
+      || Array.isArray(status.defaultHosters)
+    ) {
+      applyCloudDropBridgeHostersUpdate(status);
+    }
+  }
   const stateEl = document.getElementById('cloudDropBridgeState');
   if (!stateEl) return;
+  const bridgeCfg = config?.globalSettings?.mega?.cloudDropBridge || {};
+  const fallbackState = bridgeCfg.enabled === true && bridgeCfg.hasToken === true ? 'connecting' : 'disabled';
   const s = status || cloudDropBridgeLastStatus || {
-    state: 'disabled',
-    enabled: false,
+    state: fallbackState,
+    enabled: bridgeCfg.enabled === true,
     accountUsername: '',
     lastSeenAt: null,
     lastError: null,
     lastJobAt: null,
     lastJobSummary: null,
-    hasToken: config?.globalSettings?.mega?.cloudDropBridge?.hasToken === true
+    hasToken: bridgeCfg.hasToken === true
   };
-  const state = s.state || 'disabled';
+  const state = s.state || fallbackState;
   stateEl.dataset.state = state;
   const stateTextEl = document.getElementById('cloudDropBridgeStateText');
   let stateLabel = 'Getrennt';
@@ -7607,6 +8475,8 @@ function renderCloudDropBridgeStatus(status) {
     stateLabel = s.accountUsername ? `Verbunden mit Konto ${s.accountUsername}` : 'Verbunden';
   } else if (state === 'connecting') {
     stateLabel = 'Verbindung wird hergestellt…';
+  } else if (state === 'reconnecting') {
+    stateLabel = 'Verbindung wird wiederhergestellt…';
   } else if (state === 'unauthorized') {
     stateLabel = 'Token ungültig';
   } else if (state === 'error') {
@@ -7635,7 +8505,8 @@ function renderCloudDropBridgeStatus(status) {
 
   const errorEl = document.getElementById('cloudDropBridgeError');
   if (errorEl) {
-    const errText = typeof s.lastError === 'string' ? s.lastError.trim() : '';
+    const showError = state === 'error' || state === 'unauthorized';
+    const errText = showError && typeof s.lastError === 'string' ? s.lastError.trim() : '';
     errorEl.hidden = !errText;
     errorEl.textContent = errText;
   }
@@ -7668,7 +8539,7 @@ async function testCloudDropBridgeConnection() {
       clearToken: (document.getElementById('cloudDropBridgeClearTokenFlag')?.value || '0') === '1',
       baseUrl: (document.getElementById('cloudDropBridgeBaseUrlInput')?.value || '').trim() || 'https://clouddrop.cc',
       clientName: (document.getElementById('cloudDropBridgeClientNameInput')?.value || '').trim(),
-      hosters: Array.from(document.querySelectorAll('.clouddrop-bridge-hoster-checkbox:checked')).map(el => el.dataset.bridgeHoster)
+      hosters: Array.from(document.querySelectorAll('.clouddrop-bridge-hoster-checkbox:checked:not(:disabled)')).map(el => el.dataset.bridgeHoster)
     };
     const res = await window.api.testCloudDropBridge(override);
     if (res?.status) renderCloudDropBridgeStatus(res.status);
@@ -8425,7 +9296,27 @@ function renderSettings() {
   const megaMddCount = Math.max(0, Number(megaCfg.mddProxyListCount) || 0);
   const bridgeCfg = megaCfg.cloudDropBridge && typeof megaCfg.cloudDropBridge === 'object' ? megaCfg.cloudDropBridge : {};
   const hasBridgeToken = bridgeCfg.hasToken === true;
-  const bridgeSelectedHosters = new Set(Array.isArray(bridgeCfg.hosters) ? bridgeCfg.hosters : []);
+  const bridgeActiveHosters = Array.isArray(cloudDropBridgeLastHostersState?.activeHosters)
+    ? cloudDropBridgeLastHostersState.activeHosters
+    : getActiveBridgeHosters();
+  const bridgeActiveHosterSet = new Set(bridgeActiveHosters);
+  const bridgeResolvedHosters = resolveBridgeSelectedHosters(
+    cloudDropBridgeLastHostersState?.selectedHosters ?? bridgeCfg.hosters,
+    bridgeActiveHosters
+  );
+  const bridgeSelectedHosters = new Set(bridgeResolvedHosters);
+  const bridgeInitialState = cloudDropBridgeLastStatus?.state || (bridgeCfg.enabled === true && hasBridgeToken ? 'connecting' : 'disabled');
+  const bridgeInitialLabel = bridgeInitialState === 'connected'
+    ? (cloudDropBridgeLastStatus?.accountUsername ? `Verbunden mit Konto ${cloudDropBridgeLastStatus.accountUsername}` : 'Verbunden')
+    : bridgeInitialState === 'connecting'
+      ? 'Verbindung wird hergestellt…'
+      : bridgeInitialState === 'reconnecting'
+        ? 'Verbindung wird wiederhergestellt…'
+        : bridgeInitialState === 'unauthorized'
+          ? 'Token ungültig'
+          : bridgeInitialState === 'error'
+            ? 'Verbindungsfehler'
+            : 'Getrennt';
   pages.mega.innerHTML = `
       ${pageHeader('Mega-Import', 'Steuerung für Proxy-Schwarm, Download-Modus, CloudDrop-Bridge und erweiterte Mega-Optionen.')}
       <div class="settings-section-label">Mega Proxy-Schwarm & Download-Modus</div>
@@ -8544,9 +9435,9 @@ function renderSettings() {
         <div class="clouddrop-bridge-heading" aria-live="polite">
           <div class="clouddrop-bridge-status-wrap">
             <span class="clouddrop-bridge-heading-label">Status</span>
-            <strong class="clouddrop-bridge-state" id="cloudDropBridgeState" data-state="disabled">
+            <strong class="clouddrop-bridge-state" id="cloudDropBridgeState" data-state="${escapeAttr(bridgeInitialState)}">
               <span class="clouddrop-bridge-dot" aria-hidden="true"></span>
-              <span class="clouddrop-bridge-state-text" id="cloudDropBridgeStateText">Getrennt</span>
+              <span class="clouddrop-bridge-state-text" id="cloudDropBridgeStateText">${escapeHtml(bridgeInitialLabel)}</span>
             </strong>
           </div>
           <span class="clouddrop-bridge-token-state" id="cloudDropBridgeTokenState" data-saved="${hasBridgeToken ? 'true' : 'false'}">${hasBridgeToken ? 'Token gespeichert' : 'Kein Token gespeichert'}</span>
@@ -8591,15 +9482,24 @@ function renderSettings() {
           <input type="checkbox" class="settings-autosave" id="cloudDropBridgeSkipDuplicatesInput" ${bridgeCfg.skipDuplicates === true ? 'checked' : ''}>
         </div>
         <div class="clouddrop-bridge-hosters" data-settings-search-entry data-settings-search-section="CloudDrop-Bridge (Direkt vom Browser senden)" data-settings-search-label="Ziel-Hoster" data-settings-keywords="ziel hoster voe byse vidmoly doodstream bridge clouddrop mega">
-          <span class="clouddrop-bridge-hosters-label">Ziel-Hoster</span>
-          <div class="clouddrop-bridge-hosters-grid">
-            ${CLOUDDROP_BRIDGE_HOSTERS.map(item => `
-            <label class="clouddrop-bridge-hoster-option" for="cloudDropBridgeHoster_${item.id.replace(/[^a-z0-9]/gi, '_')}">
-              <input type="checkbox" class="settings-autosave clouddrop-bridge-hoster-checkbox" id="cloudDropBridgeHoster_${item.id.replace(/[^a-z0-9]/gi, '_')}" data-bridge-hoster="${item.id}" ${bridgeSelectedHosters.has(item.id) ? 'checked' : ''}>
-              <span>${escapeHtml(item.label)}</span>
-            </label>`).join('')}
+          <div class="clouddrop-bridge-hosters-header">
+            <span class="clouddrop-bridge-hosters-label">Ziel-Hoster</span>
+            <span class="clouddrop-bridge-hosters-count" id="cloudDropBridgeHostersCount">${escapeHtml(_formatBridgeHostersCountText(bridgeResolvedHosters.length, bridgeActiveHosters.length))}</span>
           </div>
-          <p class="clouddrop-bridge-hint">Ohne Auswahl werden automatisch alle aktiven Hoster genutzt.</p>
+          <div class="clouddrop-bridge-hosters-grid">
+            ${CLOUDDROP_BRIDGE_HOSTERS.map(item => {
+              const safeId = item.id.replace(/[^a-z0-9]/gi, '_');
+              const isActive = bridgeActiveHosterSet.has(item.id);
+              const isChecked = isActive && bridgeSelectedHosters.has(item.id);
+              return `
+            <label class="clouddrop-bridge-hoster-option${isActive ? '' : ' is-disabled'}" for="cloudDropBridgeHoster_${safeId}">
+              <input type="checkbox" class="clouddrop-bridge-hoster-checkbox" id="cloudDropBridgeHoster_${safeId}" data-bridge-hoster="${item.id}" ${isChecked ? 'checked' : ''} ${isActive ? '' : 'disabled'}>
+              <span>${escapeHtml(item.label)}</span>
+              <span class="clouddrop-bridge-hoster-note"${isActive ? ' hidden' : ''}>(kein Account)</span>
+            </label>`;
+            }).join('')}
+          </div>
+          <p class="clouddrop-bridge-hint">Änderungen werden sofort gespeichert und mit CloudDrop synchronisiert. Mindestens ein aktiver Hoster bleibt ausgewählt.</p>
         </div>
         <dl class="clouddrop-bridge-meta" aria-live="polite">
           <div><dt>Konto</dt><dd id="cloudDropBridgeAccount">-</dd></div>
@@ -8704,6 +9604,12 @@ function renderSettings() {
     });
   }
   pages.mega.querySelector('#cloudDropBridgeTestBtn')?.addEventListener('click', testCloudDropBridgeConnection);
+  pages.mega.querySelectorAll('.clouddrop-bridge-hoster-checkbox').forEach((checkbox) => {
+    checkbox.addEventListener('change', () => {
+      void handleCloudDropBridgeHosterCheckboxChange(checkbox);
+    });
+  });
+  renderCloudDropBridgeStatus(cloudDropBridgeLastStatus);
 
   const megaModeSelect = pages.mega.querySelector('#megaDownloadMode');
   if (megaModeSelect) {
@@ -9985,7 +10891,7 @@ async function performSaveSettings(options = {}) {
           autoStart: elChk('cloudDropBridgeAutoStartInput', curMega.cloudDropBridge?.autoStart !== false),
           skipDuplicates: elChk('cloudDropBridgeSkipDuplicatesInput', curMega.cloudDropBridge?.skipDuplicates === true),
           hosters: document.querySelector('.clouddrop-bridge-hoster-checkbox')
-            ? Array.from(document.querySelectorAll('.clouddrop-bridge-hoster-checkbox:checked')).map(el => el.dataset.bridgeHoster)
+            ? Array.from(document.querySelectorAll('.clouddrop-bridge-hoster-checkbox:checked:not(:disabled)')).map(el => el.dataset.bridgeHoster)
             : (Array.isArray(curMega.cloudDropBridge?.hosters) ? curMega.cloudDropBridge.hosters : [])
         }
       };
@@ -11242,6 +12148,7 @@ function _hideOtpField() {
 
 // --- History ---
 let historyRetentionMenuToken = 0;
+let _historyRetentionMenuOpen = false;
 
 function syncHistoryRetentionPicker() {
   const select = document.getElementById('historyRetentionSelect');
@@ -11263,13 +12170,14 @@ function syncHistoryRetentionPicker() {
     option.setAttribute('aria-selected', String(selected));
     option.tabIndex = selected ? 0 : -1;
   });
-  if (window.getComputedStyle(menu).display !== 'none') positionHistoryRetentionMenu();
+  if (_historyRetentionMenuOpen && menu.style.display !== 'none') positionHistoryRetentionMenu();
 }
 
 function positionHistoryRetentionMenu() {
+  if (!_historyRetentionMenuOpen) return;
   const trigger = document.getElementById('historyRetentionTrigger');
   const menu = document.getElementById('historyRetentionMenu');
-  if (!trigger || !menu || window.getComputedStyle(menu).display === 'none') return;
+  if (!trigger || !menu || menu.style.display === 'none' || window.getComputedStyle(menu).display === 'none') return;
   const anchor = trigger.getBoundingClientRect();
   if (anchor.width === 0 || anchor.height === 0) {
     closeHistoryRetentionMenu();
@@ -11296,6 +12204,7 @@ function openHistoryRetentionMenu(focusOption = false) {
   const menu = document.getElementById('historyRetentionMenu');
   if (!trigger || !menu) return;
   const token = ++historyRetentionMenuToken;
+  _historyRetentionMenuOpen = true;
   menu.classList.remove('menu-closing', 'menu-opening');
   menu.style.display = 'block';
   positionHistoryRetentionMenu();
@@ -11315,7 +12224,9 @@ function openHistoryRetentionMenu(focusOption = false) {
 function closeHistoryRetentionMenu(returnFocus = false) {
   const trigger = document.getElementById('historyRetentionTrigger');
   const menu = document.getElementById('historyRetentionMenu');
-  if (!trigger || !menu || window.getComputedStyle(menu).display === 'none') return;
+  if (!trigger || !menu || (!_historyRetentionMenuOpen && menu.style.display === 'none')) return;
+  _historyRetentionMenuOpen = false;
+  if (menu.style.display === 'none') return;
   const token = ++historyRetentionMenuToken;
   menu.classList.remove('menu-opening', 'menu-closing');
   void menu.offsetHeight;
@@ -11953,8 +12864,8 @@ function setupListeners() {
   document.getElementById('addFolderBtn').addEventListener('click', pickFolder);
   document.getElementById('addMegaLinksBtn')?.addEventListener('click', openMegaImportModal);
   initMegaImportModal();
-  document.getElementById('startUploadBtn').addEventListener('click', startUpload);
-  document.getElementById('startSelectedBtn').addEventListener('click', startSelectedUpload);
+  document.getElementById('startUploadBtn').addEventListener('click', () => startUpload());
+  document.getElementById('startSelectedBtn').addEventListener('click', () => startSelectedUpload());
 
   // Recent files sort headers
   document.getElementById('recentFilesHead').addEventListener('click', (e) => {
@@ -12013,7 +12924,7 @@ function setupListeners() {
       }
     });
   });
-  document.getElementById('reuploadSelectedBtn').addEventListener('click', retrySelectedJobs);
+  document.getElementById('reuploadSelectedBtn').addEventListener('click', () => retrySelectedJobs());
   document.getElementById('abortSelectedBtn').addEventListener('click', abortSelectedJobs);
   document.getElementById('automationPauseResumeBtn').addEventListener('click', toggleAutomationPauseResume);
   document.getElementById('abortAllBtn').addEventListener('click', abortAllUploads);
@@ -12176,6 +13087,7 @@ function setupListeners() {
   });
   window.addEventListener('resize', positionHistoryRetentionMenu);
   document.addEventListener('scroll', event => {
+    if (!_historyRetentionMenuOpen) return;
     if (!historyRetentionMenu.contains(event.target)) positionHistoryRetentionMenu();
   }, true);
 
@@ -12252,7 +13164,7 @@ function setupListeners() {
       const key = th.dataset.sort;
       if (queueSortState.key === key) queueSortState.direction = queueSortState.direction === 'asc' ? 'desc' : 'asc';
       else { queueSortState.key = key; queueSortState.direction = 'asc'; }
-      _lastVisibleRange = { start: -1, end: -1 };
+      _invalidateVirtualWindow();
       renderQueueTable();
     };
     th.addEventListener('click', activateSort);
@@ -13012,12 +13924,12 @@ const _idealColumnWidths = {};
 let _hasCustomColumnWidths = false;
 let _lastFittedQueueWidth = 0;
 const _DEFAULT_QUEUE_COL_RATIOS = {
-  filename: 0.22,
+  filename: 0.23,
   size: 0.14,
-  host: 0.11,
-  status: 0.16,
-  elapsed: 0.07,
-  remaining: 0.07,
+  host: 0.10,
+  status: 0.18,
+  elapsed: 0.06,
+  remaining: 0.06,
   speed: 0.10,
   progress: 0.13
 };
@@ -13025,7 +13937,7 @@ const _QUEUE_COL_MIN_WIDTHS = {
   filename: 120,
   size: 78,
   host: 72,
-  status: 104,
+  status: 136,
   elapsed: 46,
   remaining: 46,
   speed: 64,
@@ -13426,6 +14338,7 @@ document.querySelectorAll('.recent-tab').forEach(tab => {
     tab.classList.add('active');
     const panel = document.getElementById(tab.dataset.panel);
     if (panel) panel.classList.add('active');
+    if (tab.dataset.panel === 'statsTab') updateStatsPanel();
     const hint = document.getElementById('recentFilesHint');
     if (hint) hint.textContent = tab.dataset.panel === 'statsTab' ? 'Upload-Statistiken' : 'Zuletzt erzeugte Upload-Links';
   });
@@ -13451,6 +14364,8 @@ function formatDuration(seconds) {
 }
 
 function updateStatsPanel() {
+  const statsTab = document.getElementById('statsTab');
+  if (!statsTab || !statsTab.classList.contains('active')) return;
   const stats = _computeQueueStats();
   const remaining = stats.remaining;
 
@@ -13471,6 +14386,9 @@ function updateStatsPanel() {
     } else {
       el('statEta').textContent = '--:--';
     }
+  }
+  if (el('statRunTime') && statsStartTime > 0) {
+    el('statRunTime').textContent = formatDuration(Math.round((Date.now() - statsStartTime) / 1000));
   }
   if (el('statSessionBytes')) el('statSessionBytes').textContent = formatBytes(lastUploadStats.totalBytes || 0);
 }
@@ -14173,6 +15091,7 @@ async function _handleCloudDropBridgeEnqueueImpl(payload) {
 window.api.onUpdateAvailable(showUpdateBanner);
 window.api.onCloudLogStatus?.(renderCloudLogStatus);
 window.api.onCloudDropBridgeStatus?.(renderCloudDropBridgeStatus);
+window.api.onCloudDropBridgeHostersUpdated?.(applyCloudDropBridgeHostersUpdate);
 window.api.onCloudDropBridgeEnqueue?.(handleCloudDropBridgeEnqueue);
 window.api.onCloudDropBridgeNotice?.(handleCloudDropBridgeNotice);
 window.api.onUpdateProgress(handleUpdateProgress);

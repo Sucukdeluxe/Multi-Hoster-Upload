@@ -122,11 +122,17 @@ contextBridge.exposeInMainWorld('api', {
     return () => ipcRenderer.removeListener('cloud-log:status', listener);
   },
   getCloudDropBridgeStatus: () => ipcRenderer.invoke('clouddrop-bridge:status'),
+  setCloudDropBridgeHosters: (hosters) => ipcRenderer.invoke('clouddrop-bridge:set-hosters', hosters),
   testCloudDropBridge: (override) => ipcRenderer.invoke('clouddrop-bridge:test', override),
   onCloudDropBridgeStatus: (callback) => {
     const listener = (_event, status) => callback(status);
     ipcRenderer.on('clouddrop-bridge:status', listener);
     return () => ipcRenderer.removeListener('clouddrop-bridge:status', listener);
+  },
+  onCloudDropBridgeHostersUpdated: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('clouddrop-bridge:hosters-updated', listener);
+    return () => ipcRenderer.removeListener('clouddrop-bridge:hosters-updated', listener);
   },
   onCloudDropBridgeEnqueue: (callback) => {
     const listener = (_event, payload) => callback(payload);
@@ -272,6 +278,7 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.removeAllListeners('account-switched');
     ipcRenderer.removeAllListeners('session-failed-accounts-changed');
     ipcRenderer.removeAllListeners('clouddrop-bridge:status');
+    ipcRenderer.removeAllListeners('clouddrop-bridge:hosters-updated');
     ipcRenderer.removeAllListeners('clouddrop-bridge:enqueue');
     ipcRenderer.removeAllListeners('clouddrop-bridge:notice');
     ipcRenderer.removeAllListeners('mcp:action');
