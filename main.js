@@ -1,20 +1,24 @@
 const { monitorEventLoopDelay, PerformanceObserver } = require('perf_hooks');
-const { app, BrowserWindow, ipcMain, dialog, clipboard, nativeTheme, Tray, Menu, nativeImage, powerMonitor } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, clipboard, nativeTheme, Tray, Menu, nativeImage, powerMonitor, powerSaveBlocker, screen } = require('electron');
 const { relaunchWithThreadpoolSize } = require('./lib/threadpool-relaunch');
 const _hasSingleInstanceLock = app.requestSingleInstanceLock();
 if (!_hasSingleInstanceLock) {
-  app.quit();
+  app.exit(0);
+  return;
 } else if (relaunchWithThreadpoolSize(app)) {
   app.exit(0);
   process.exit(0);
 }
+const PROCESS_START_MS = Date.now();
 const { createStartupWindow, createStartupQuery, createStartupDiagnostics, summarizeStartupPixels, createNativeStartupLog } = require('./lib/startup-renderer');
 nativeTheme.themeSource = 'dark';
 const path = require('path');
 const os = require('os');
 const net = require('node:net');
+const dns = require('node:dns');
 const { pathToFileURL } = require('node:url');
 const fs = require('fs');
+const { Agent: UndiciAgent, fetch: undiciFetch } = require('undici');
 const startupDiagnostics = createStartupDiagnostics({
   fs, path, directory: app.getPath('userData'),
   metadata: { version: app.getVersion(), electron: process.versions.electron, platform: process.platform, osRelease: require('os').release(), remoteSession: /^RDP-/i.test(process.env.SESSIONNAME || ''), packaged: app.isPackaged }
@@ -25,13 +29,16 @@ const UploadManager = require('./lib/upload-manager');
 const { createSourceFileCleanup } = require('./lib/source-file-cleanup');
 const { createEarlySourceCleanup } = require('./lib/early-source-cleanup');
 const SourceDeleteJournal = require('./lib/source-delete-journal');
-const { HOSTER_CONFIGS } = require('./lib/hosters');
+const hostersModule = require('./lib/hosters');
+const { HOSTER_CONFIGS } = hostersModule;
 const VidmolyUploader = require('./lib/vidmoly-upload');
 const VoeUploader = require('./lib/voe-upload');
 const DoodstreamUploader = require('./lib/doodstream-upload');
 const { createDoodstreamOtpCoordinator, selectUploadAuth } = require('./lib/account-auth');
-const { createAccountCooldownController, createAccountPicker, selectFallbackAccount } = require('./lib/account-rotation');
+const { createAccountCooldownController, createAccountPicker, selectFallbackAccount, isStorageExhaustedMessage } = require('./lib/account-rotation');
 const ClouddropUploader = require('./lib/clouddrop-upload');
+const clouddropLease = require('./lib/clouddrop-lease');
+const megaDownloader = require('./lib/mega-downloader');
 const { CloudLogSync } = require('./lib/cloud-log-sync');
 const { checkForUpdate, prepareUpdate, verifyPreparedUpdate, launchVerifiedUpdate, launchPreparedUpdate, cleanupPreparedUpdate, sweepStaleUpdateDirs, abortUpdate, createUpdateAnnouncementState } = require('./lib/updater');
 const backupCrypto = require('./lib/backup-crypto');
@@ -47,7 +54,7 @@ const { hosterLogToFileEnabled } = require('./lib/log-policy');
 const { formatUploadLogLine, iterateUploadLogEntries, summarizeBatchPlan, formatUploadPlanLogLine } = require('./lib/upload-log');
 const { createInternalLogPathResolver, createInternalLogWriter, createUploadAuditWriter, createBufferedInternalLogFlusher, getLogOpenDirectory } = require('./lib/upload-audit');
 const { selectOrphanTmps } = require('./lib/orphan-tmp');
-const { sanitizeConfig, buildSupportBundleText, collectSecretValues, compileRedactor, applyPatternRedaction, redactLogText, scrubProxyCredentials, valueScrub, collectFile, collectFileSnapshot, REDACTED } = require('./lib/support-bundle');
+const { sanitizeConfig, buildSupportBundleText, collectSecretValues, compileRedactor, applyPatternRedaction, redactLogText, valueScrub, collectFile, collectFileSnapshot, REDACTED } = require('./lib/support-bundle');
 const webhookNotify = require('./lib/webhook-notify');
 const { buildWebhookRequest, isAllAborted } = webhookNotify;
 const stats = require('./lib/stats');
@@ -76,16 +83,49 @@ const {
   resolveBridgeSelectedHosters,
   buildBridgeHosterLabels,
   normalizeCloudDropBridgeSettings,
+  validateCloudDropBridgeBaseUrl,
   redactBridgeSecrets
 } = require('./lib/clouddrop-bridge');
 const systemMetrics = new SystemMetrics({ shouldCollect: () => mcpService?.active === true });
 runtimePerformance.observeSyncFileOperations(fs);
 const { McpUpdate } = require('./lib/mcp-update');
+const SELF_GATED_IPC_CHANNELS = new Set([
+  'cloud-log:status',
+  'cloud-log:configure',
+  'cloud-log:backfill',
+  'clouddrop-bridge:status',
+  'clouddrop-bridge:set-hosters',
+  'clouddrop-bridge:test',
+  'test-webhook',
+  'online-backup:list-managed',
+  'online-backup:create-managed',
+  'online-backup:copy-managed',
+  'online-backup:delete-managed',
+  'online-backup:restore',
+  'app:finish-close',
+  'import-mega-proxy-file',
+  'import-mdd-proxy-list',
+  'cancel-mega-proxy-test',
+  'test-mega-proxies',
+  'mcp:status',
+  'mcp:check',
+  'mcp:configure',
+  'mcp:rotate',
+  'mcp:copy-code',
+  'mcp:add-grant',
+  'mcp:update-grant'
+]);
 const mcpLocalHandlers = new Map();
 const mcpRawHandle = ipcMain.handle.bind(ipcMain);
 ipcMain.handle = (channel, handler) => {
-  mcpLocalHandlers.set(channel, handler);
-  return mcpRawHandle(channel, handler);
+  const guardedHandler = (event, ...args) => {
+    if (!SELF_GATED_IPC_CHANNELS.has(channel) && !isTrustedOnlineBackupIpcEvent(event)) {
+      throw new Error('ACCESS_DENIED');
+    }
+    return handler(event, ...args);
+  };
+  mcpLocalHandlers.set(channel, guardedHandler);
+  return mcpRawHandle(channel, guardedHandler);
 };
 let mcpService = null;
 const mcpRendererRequests = new Map();
@@ -168,6 +208,10 @@ if (_perfOn) {
 }
 
 let mainWindow;
+let _uploadPowerSaveBlockerId = null;
+const ALLOWED_SHUTDOWN_MODES = new Set(['nothing', 'sleep', 'shutdown', 'restart']);
+let shutdownMode = 'nothing';
+let shutdownTimer = null;
 let closeFlushApproved = false;
 let closeFlushRequested = false;
 let closeHandshakeReady = false;
@@ -208,7 +252,12 @@ const mcpUpdate = new McpUpdate({
   supported: async () => app.isPackaged && process.platform === 'win32' && !process.env.PORTABLE_EXECUTABLE_FILE
     && await fs.promises.stat(path.join(path.dirname(process.execPath), 'Uninstall Multi-Hoster-Upload.exe')).then(stat => stat.isFile(), () => false),
   check: () => checkForUpdate({ forceRefresh: true }),
-  prepare: (checkResult, progress) => prepareUpdate(progress, { checkResult }),
+  prepare: (checkResult, progress) => {
+    if (updatePreparationPromise || preparedUpdate || updateQuitPending) {
+      throw new McpAccessError('UPDATE_BUSY');
+    }
+    return prepareUpdate(progress, { checkResult });
+  },
   verify: verifyPreparedUpdate,
   park: async () => {
     const snapshot = await internalUpdateRenderer('update-park');
@@ -276,15 +325,64 @@ function redactBridgeMessage(value) {
 }
 
 let _cachedRedactionProxyUrlInput = { url: '', proxies: '', legacy: '', urls: [] };
-let _cachedMainRedactorConfig = null;
+let _cachedMainRedactorRevision = null;
+let _cachedMainRedactorFields = null;
 let _cachedMainRedactor = null;
+
+function _extractSecretFieldSnapshot(cfg) {
+  const gs = cfg.globalSettings && typeof cfg.globalSettings === 'object' ? cfg.globalSettings : null;
+  const mega = gs && gs.mega && typeof gs.mega === 'object' ? gs.mega : null;
+  const out = [
+    typeof gs?.webhookUrl === 'string' ? gs.webhookUrl : '',
+    typeof gs?.cloudLogSync?.apiKey === 'string' ? gs.cloudLogSync.apiKey : '',
+    typeof mega?.realDebridApiKey === 'string' ? mega.realDebridApiKey : '',
+    typeof mega?.cloudDropBridge?.token === 'string' ? mega.cloudDropBridge.token : '',
+    typeof mega?.customProxiesEnc === 'string' ? mega.customProxiesEnc : '',
+    typeof mega?.customProxyUrlEnc === 'string' ? mega.customProxyUrlEnc : '',
+    typeof mega?.smartProxyConfig === 'string' ? mega.smartProxyConfig : ''
+  ];
+  const hosters = cfg.hosters && typeof cfg.hosters === 'object' ? cfg.hosters : null;
+  if (hosters) {
+    for (const key of Object.keys(hosters)) {
+      const list = hosters[key];
+      if (!Array.isArray(list)) continue;
+      for (const acc of list) {
+        if (!acc || typeof acc !== 'object') continue;
+        out.push(
+          typeof acc.apiKey === 'string' ? acc.apiKey : '',
+          typeof acc.password === 'string' ? acc.password : '',
+          typeof acc.username === 'string' ? acc.username : ''
+        );
+      }
+    }
+  }
+  return out;
+}
+
+function _sameFieldSnapshot(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 function getCachedMainSecretRedactor() {
   try {
     const cfg = configStore?._cache;
     if (!cfg || typeof cfg !== 'object') return null;
-    if (cfg === _cachedMainRedactorConfig && _cachedMainRedactor) {
-      return _cachedMainRedactor;
+    const hasSecretRevision = typeof configStore?.getSecretRevision === 'function';
+    const currentRevision = hasSecretRevision ? configStore.getSecretRevision() : null;
+    if (hasSecretRevision) {
+      if (_cachedMainRedactor && _cachedMainRedactorRevision === currentRevision) {
+        return _cachedMainRedactor;
+      }
+    } else {
+      const fields = _extractSecretFieldSnapshot(cfg);
+      if (_cachedMainRedactor && _sameFieldSnapshot(fields, _cachedMainRedactorFields)) {
+        return _cachedMainRedactor;
+      }
+      _cachedMainRedactorFields = fields;
     }
     const redactionConfig = {
       hosters: cfg.hosters,
@@ -298,7 +396,7 @@ function getCachedMainSecretRedactor() {
     };
     const secrets = collectSecretValues(redactionConfig);
     _cachedMainRedactor = compileRedactor(secrets, { keepUsername: false, redactPaths: false });
-    _cachedMainRedactorConfig = cfg;
+    _cachedMainRedactorRevision = currentRevision;
     return _cachedMainRedactor;
   } catch {
     return null;
@@ -368,12 +466,22 @@ function redactUploadManagerLogMessage(value, extraProxyUrls) {
   } else if (typeof extraProxyUrls === 'string' && extraProxyUrls.trim()) {
     proxyUrls = [...configuredUrls, extraProxyUrls.trim()];
   }
-  text = scrubProxyCredentials(text, {
-    keepUsername: false,
-    authReplacement: '[redacted]',
-    proxyUrls
-  });
-  text = redactBridgeMessage(text)
+  for (const rawUrl of proxyUrls) {
+    if (typeof rawUrl !== 'string') continue;
+    const trimmed = rawUrl.trim();
+    if (trimmed.length >= 8 && text.includes(trimmed)) {
+      text = text.split(trimmed).join('<redacted-proxy-url>');
+    }
+    if (trimmed.startsWith('#')) {
+      const stripped = trimmed.replace(/^#\s*/, '').trim();
+      if (stripped.length >= 8 && text.includes(stripped)) {
+        text = text.split(stripped).join('<redacted-proxy-url>');
+      }
+    }
+  }
+  text = text
+    .replace(/(\/folder\/[A-Za-z0-9_-]+)#([A-Za-z0-9_-]+)(\/file\/[A-Za-z0-9_-]+)/gi, '$1#<redacted>$3')
+    .replace(/(\/(?:file|folder)\/[A-Za-z0-9_-]+)#([A-Za-z0-9_-]+)/gi, '$1#<redacted>')
     .replace(/(mega:\/\/[^\s#]+)#[^\s"'`<>]+/gi, '$1#[redacted]')
     .replace(/(https?:\/\/mega\.(?:nz|co\.nz)\/[^\s#]+)#[^\s"'`<>]+/gi, '$1#[redacted]')
     .replace(/#!(?:F!)?([A-Za-z0-9_-]+)![A-Za-z0-9_-]+/g, '#!$1![redacted]');
@@ -518,6 +626,7 @@ const MDD_PROXY_CACHE_TTL_MS = 5 * 1000;
 let _cachedPublicIp = { ip: null, fetchedAt: 0 };
 let _cachedMddProxyInfo = null;
 let _activeMegaProxyTestController = null;
+let _activeMegaResolveLinksController = null;
 
 function normalizeMegaDownloadMode(value, smartProxyEnabled) {
   if (typeof value === 'string') {
@@ -741,6 +850,29 @@ function inspectMddProxyListSync() {
   return { detected: false, count: 0 };
 }
 
+function getUrlOriginSafe(value) {
+  if (typeof value !== 'string' || !value.trim()) return '';
+  try {
+    return new URL(value.trim()).origin;
+  } catch {
+    return '';
+  }
+}
+
+function validateIncomingCloudDropBridgeBaseUrl(incomingMega) {
+  if (!incomingMega || typeof incomingMega !== 'object') return { ok: true };
+  const bridge = incomingMega.cloudDropBridge;
+  if (!bridge || typeof bridge !== 'object') return { ok: true };
+  if (!Object.prototype.hasOwnProperty.call(bridge, 'baseUrl')) return { ok: true };
+  if (bridge.baseUrl === undefined || bridge.baseUrl === null) return { ok: true };
+  if (typeof bridge.baseUrl === 'string' && bridge.baseUrl.trim() === '') return { ok: true };
+  const validated = validateCloudDropBridgeBaseUrl(bridge.baseUrl);
+  if (!validated) {
+    return { ok: false, error: 'Ungültige CloudDrop-Server-URL' };
+  }
+  return { ok: true, baseUrl: validated };
+}
+
 function prepareIncomingMegaBridgeSettings(incomingMega, existingMega) {
   if (!incomingMega || typeof incomingMega !== 'object') return incomingMega;
   const existingBridge = normalizeCloudDropBridgeSettings((existingMega && existingMega.cloudDropBridge) || {});
@@ -750,13 +882,35 @@ function prepareIncomingMegaBridgeSettings(incomingMega, existingMega) {
   if (!incomingBridge && incomingMega.clearCloudDropBridgeToken !== true) {
     return { ...incomingMega, cloudDropBridge: existingBridge };
   }
-  const clearToken = incomingMega.clearCloudDropBridgeToken === true || incomingBridge?.clearToken === true;
+  const explicitClearToken = incomingMega.clearCloudDropBridgeToken === true || incomingBridge?.clearToken === true;
   const rawToken = typeof incomingBridge?.token === 'string' ? incomingBridge.token.trim() : '';
-  const mergedBridge = normalizeCloudDropBridgeSettings({
+  const candidateBaseUrl = incomingBridge?.baseUrl !== undefined
+    ? (validateCloudDropBridgeBaseUrl(incomingBridge.baseUrl) || existingBridge.baseUrl)
+    : existingBridge.baseUrl;
+  const originChanged = Boolean(
+    existingBridge.baseUrl
+    && candidateBaseUrl
+    && getUrlOriginSafe(candidateBaseUrl) !== getUrlOriginSafe(existingBridge.baseUrl)
+  );
+  const clearToken = explicitClearToken || (originChanged && !rawToken);
+  const existingUpdatedMs = existingBridge.hostersUpdatedAt ? Date.parse(existingBridge.hostersUpdatedAt) : NaN;
+  const incomingUpdatedMs = typeof incomingBridge?.hostersUpdatedAt === 'string'
+    ? Date.parse(incomingBridge.hostersUpdatedAt)
+    : NaN;
+  const acceptIncomingHosters = Array.isArray(incomingBridge?.hosters) && (
+    (Number.isFinite(incomingUpdatedMs) && (!Number.isFinite(existingUpdatedMs) || incomingUpdatedMs > existingUpdatedMs))
+    || (!Number.isFinite(existingUpdatedMs) && existingBridge.hosters.length === 0 && incomingBridge.hosters.length > 0)
+  );
+  const bridgePatch = {
     ...(incomingBridge || {}),
     clearToken,
     token: clearToken ? '' : (rawToken || existingBridge.token || '')
-  }, existingBridge);
+  };
+  if (!acceptIncomingHosters) {
+    bridgePatch.hosters = existingBridge.hosters;
+    bridgePatch.hostersUpdatedAt = existingBridge.hostersUpdatedAt;
+  }
+  const mergedBridge = normalizeCloudDropBridgeSettings(bridgePatch, existingBridge);
   return {
     ...incomingMega,
     clearCloudDropBridgeToken: clearToken,
@@ -770,20 +924,47 @@ function prepareIncomingMegaBridgeSettings(incomingMega, existingMega) {
 function validateIncomingMegaProxyReplacement(incomingMega) {
   if (!incomingMega || typeof incomingMega !== 'object') return { ok: true };
   const proxiesAction = normalizeProxyAction(incomingMega.customProxiesAction);
-  if (proxiesAction !== 'replace') return { ok: true };
-  const rawReplacement = typeof incomingMega.customProxiesInput === 'string'
-    ? incomingMega.customProxiesInput
-    : (typeof incomingMega.customProxiesEnc === 'string' ? incomingMega.customProxiesEnc : '');
-  const normalized = normalizeIncomingProxyText(rawReplacement);
-  if (!normalized) return { ok: true };
-  const summary = summarizeProxyText(normalized);
-  if (summary.validCount === 0 && summary.listUrlCount === 0 && summary.invalidCount > 0) {
-    return {
-      ok: false,
-      code: 'INVALID_PROXY_LIST',
-      invalidCount: summary.invalidCount,
-      error: 'Keine gültigen Proxy-Einträge erkannt. Gespeicherte Proxy-Liste wurde nicht überschrieben.'
-    };
+  if (proxiesAction === 'replace') {
+    const rawReplacement = typeof incomingMega.customProxiesInput === 'string'
+      ? incomingMega.customProxiesInput
+      : (typeof incomingMega.customProxiesEnc === 'string' ? incomingMega.customProxiesEnc : '');
+    const normalized = normalizeIncomingProxyText(rawReplacement);
+    if (normalized) {
+      const summary = summarizeProxyText(normalized);
+      if (summary.validCount === 0 && summary.listUrlCount === 0) {
+        return {
+          ok: false,
+          code: 'INVALID_PROXY_LIST',
+          invalidCount: summary.invalidCount,
+          error: 'Keine gültigen Proxy-Einträge erkannt. Gespeicherte Proxy-Liste wurde nicht überschrieben.'
+        };
+      }
+    }
+  }
+  const urlAction = normalizeProxyAction(incomingMega.customProxyUrlAction);
+  const shouldCheckUrl = urlAction === 'replace'
+    || (urlAction === '' && incomingMega.clearCustomProxyUrl !== true && typeof incomingMega.customProxyUrlInput === 'string' && incomingMega.customProxyUrlInput.trim().length > 0);
+  if (shouldCheckUrl) {
+    const rawUrlReplacement = typeof incomingMega.customProxyUrlInput === 'string'
+      ? incomingMega.customProxyUrlInput
+      : (typeof incomingMega.customProxyUrlEnc === 'string' ? incomingMega.customProxyUrlEnc : '');
+    const normalizedUrl = normalizeIncomingProxyUrl(rawUrlReplacement);
+    if (normalizedUrl) {
+      let validUrl = false;
+      if (!/\s/.test(normalizedUrl)) {
+        try {
+          const parsed = new URL(normalizedUrl);
+          validUrl = (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+        } catch {}
+      }
+      if (!validUrl) {
+        return {
+          ok: false,
+          code: 'INVALID_PROXY_URL',
+          error: 'Ungültige Proxy-Listen-URL (nur http:// oder https:// erlaubt).'
+        };
+      }
+    }
   }
   return { ok: true };
 }
@@ -845,6 +1026,14 @@ function prepareIncomingMegaSettings(incomingMega, existingMega, options = {}) {
     clearCustomProxyUrl = true;
     urlChangedExplicitly = true;
   } else if (urlAction === 'replace') {
+    if (options.allowInvalidProxyReplacement !== true) {
+      const check = validateIncomingMegaProxyReplacement(src);
+      if (!check.ok) {
+        const err = new Error(check.error);
+        err.code = check.code;
+        throw err;
+      }
+    }
     const rawReplacement = typeof src.customProxyUrlInput === 'string'
       ? src.customProxyUrlInput
       : (typeof src.customProxyUrlEnc === 'string' ? src.customProxyUrlEnc : '');
@@ -946,6 +1135,30 @@ function hasMegaProxyConfigChanged(prevMega, nextMega) {
 
 let sharedMegaSmartProxyManager = null;
 let sharedMegaSmartProxyConfigKey = '';
+const _retiredMegaProxyManagers = new Set();
+
+function _closeMegaProxyManagerHard(mgr) {
+  if (!mgr) return Promise.resolve();
+  try {
+    if (typeof mgr.destroy === 'function') {
+      return Promise.resolve(mgr.destroy()).catch(() => {});
+    }
+    if (typeof mgr.close === 'function') {
+      return Promise.resolve(mgr.close()).catch(() => {});
+    }
+  } catch {}
+  return Promise.resolve();
+}
+
+function flushRetiredMegaProxyManagers({ forceClose = false } = {}) {
+  const pending = [];
+  for (const mgr of Array.from(_retiredMegaProxyManagers)) {
+    if (!forceClose && typeof mgr.retire === 'function') continue;
+    _retiredMegaProxyManagers.delete(mgr);
+    pending.push(_closeMegaProxyManagerHard(mgr));
+  }
+  return Promise.all(pending);
+}
 
 function getMegaProxyConfigKey(mega) {
   const cfg = mega && typeof mega === 'object' ? mega : {};
@@ -962,20 +1175,42 @@ function getMegaProxyConfigKey(mega) {
   });
 }
 
-function destroySharedMegaProxyManager() {
+function destroySharedMegaProxyManager(options = {}) {
+  const forceClose = options && options.forceClose === true;
   const stale = sharedMegaSmartProxyManager;
   sharedMegaSmartProxyManager = null;
   sharedMegaSmartProxyConfigKey = '';
+  if (forceClose) {
+    const tasks = [];
+    if (stale) {
+      _retiredMegaProxyManagers.delete(stale);
+      tasks.push(_closeMegaProxyManagerHard(stale));
+    }
+    tasks.push(flushRetiredMegaProxyManagers({ forceClose: true }));
+    return Promise.all(tasks);
+  }
   if (!stale) return Promise.resolve();
-  try {
-    if (typeof stale.destroy === 'function') {
-      return Promise.resolve(stale.destroy()).catch(() => {});
+  if (typeof stale.retire === 'function') {
+    _retiredMegaProxyManagers.add(stale);
+    try {
+      return Promise.resolve(stale.retire())
+        .catch(() => {})
+        .finally(() => {
+          if (stale._closed === true) _retiredMegaProxyManagers.delete(stale);
+        });
+    } catch {
+      return Promise.resolve();
     }
-    if (typeof stale.close === 'function') {
-      return Promise.resolve(stale.close()).catch(() => {});
+  }
+  if (uploadManager && uploadManager.running) {
+    if (stale._autoRefreshTimer) {
+      try { clearInterval(stale._autoRefreshTimer); } catch {}
+      stale._autoRefreshTimer = null;
     }
-  } catch {}
-  return Promise.resolve();
+    _retiredMegaProxyManagers.add(stale);
+    return Promise.resolve();
+  }
+  return _closeMegaProxyManagerHard(stale);
 }
 
 function getOrCreateSharedMegaProxyManager(megaCfg) {
@@ -1037,7 +1272,12 @@ function notifyUploadManagerMegaSettingsChanged(prevMega, nextGlobal) {
       uploadManager._megaProxyManager = null;
       uploadManager._ownsMegaProxyManager = false;
       uploadManager._megaProxyConfigKey = '';
-      if (typeof uploadManager._closeProxyManagerSafe === 'function') {
+      if (typeof stale.retire === 'function') {
+        _retiredMegaProxyManagers.add(stale);
+        void Promise.resolve(stale.retire()).catch(() => {}).finally(() => {
+          if (stale._closed === true) _retiredMegaProxyManagers.delete(stale);
+        });
+      } else if (typeof uploadManager._closeProxyManagerSafe === 'function') {
         void uploadManager._closeProxyManagerSafe(stale);
       } else if (typeof stale.destroy === 'function') {
         void Promise.resolve(stale.destroy()).catch(() => {});
@@ -1171,7 +1411,6 @@ async function handleCloudDropBridgeJob(job) {
     const availableHosters = getCloudDropBridgeAvailableHosters(cfg);
     const configuredPoolKeys = Object.keys(buildAccountPools(cfg)).map(h => String(h).trim().toLowerCase());
     const hasJobHosters = Array.isArray(job?.hosters) && job.hosters.length > 0;
-    const hasBridgeHosters = Array.isArray(bridgeSettings.hosters) && bridgeSettings.hosters.length > 0;
 
     let effectiveTargetHosters = [];
     let allowCloudDrop = false;
@@ -1213,41 +1452,9 @@ async function handleCloudDropBridgeJob(job) {
           details: []
         };
       }
-    } else if (hasBridgeHosters) {
-      const configuredDefaults = [...new Set(
-        bridgeSettings.hosters
-          .filter(h => typeof h === 'string')
-          .map(h => h.trim().toLowerCase())
-          .filter(h => h && h !== 'clouddrop.cc')
-      )];
-      effectiveTargetHosters = configuredDefaults.filter(h => availableHosters.includes(h));
-      if (effectiveTargetHosters.length === 0) {
-        const errMsg = 'Keiner der in der Bridge konfigurierten Ziel-Hoster hat einen aktiven Account.';
-        logCloudDropBridge('warn', `job=${jobId || '-'} failed: ${errMsg}`);
-        sendCloudDropBridgeNotice({
-          jobId,
-          sourceLabel,
-          queuedCount: 0,
-          duplicateCount: 0,
-          skippedCount: rawFiles.length,
-          errorCount: 1,
-          started: false,
-          tone: 'error',
-          error: errMsg
-        });
-        return {
-          status: 'failed',
-          resolvedCount: 0,
-          queuedCount: 0,
-          duplicateCount: 0,
-          skippedCount: rawFiles.length,
-          started: false,
-          error: errMsg,
-          details: []
-        };
-      }
     } else {
-      if (availableHosters.length === 0) {
+      effectiveTargetHosters = resolveBridgeSelectedHosters(bridgeSettings.hosters, availableHosters);
+      if (effectiveTargetHosters.length === 0) {
         const errMsg = 'Keine Ziel-Hoster mit aktivem Account konfiguriert.';
         logCloudDropBridge('warn', `job=${jobId || '-'} failed: ${errMsg}`);
         sendCloudDropBridgeNotice({
@@ -1272,7 +1479,6 @@ async function handleCloudDropBridgeJob(job) {
           details: []
         };
       }
-      effectiveTargetHosters = [...availableHosters];
     }
 
     const rawUrls = [];
@@ -1340,6 +1546,7 @@ async function handleCloudDropBridgeJob(job) {
 
     const resolvedResult = await resolveMegaLinksForImport(rawUrls.join('\n'), {
       bestEffort: true,
+      allowCloudDrop,
       skipDuplicateScan: !effectiveSkipDuplicates,
       concurrency: 6,
       timeoutMs: 15000
@@ -1408,7 +1615,7 @@ async function handleCloudDropBridgeJob(job) {
         const fileDuplicateHosterSet = new Set(
           (Array.isArray(file.duplicateHosters) ? file.duplicateHosters : [])
             .map(h => String(h || '').trim().toLowerCase())
-            .filter(h => h && h !== 'clouddrop.cc')
+            .filter(h => h && (allowCloudDrop || h !== 'clouddrop.cc'))
         );
         const remainingHosters = effectiveTargetHosters.filter(h => !fileDuplicateHosterSet.has(h));
         const matchedTargetHosters = effectiveTargetHosters.filter(h => fileDuplicateHosterSet.has(h));
@@ -1759,16 +1966,60 @@ async function waitForConfigStoreWrites() {
 }
 
 const ONLINE_BACKUP_RENDERER_URL = pathToFileURL(path.join(__dirname, 'renderer', 'index.html'));
+const DROP_TARGET_RENDERER_URL = pathToFileURL(path.join(__dirname, 'renderer', 'drop-target.html'));
+
+function isExpectedRendererUrl(value, expectedUrl) {
+  try {
+    const candidate = new URL(value);
+    return candidate.protocol === expectedUrl.protocol
+      && candidate.username === expectedUrl.username
+      && candidate.password === expectedUrl.password
+      && candidate.host === expectedUrl.host
+      && candidate.pathname === expectedUrl.pathname;
+  } catch {
+    return false;
+  }
+}
 
 function isExpectedOnlineBackupRendererUrl(value) {
   try {
     const candidate = new URL(value);
-    return candidate.protocol === ONLINE_BACKUP_RENDERER_URL.protocol
-      && candidate.username === ONLINE_BACKUP_RENDERER_URL.username
-      && candidate.password === ONLINE_BACKUP_RENDERER_URL.password
-      && candidate.host === ONLINE_BACKUP_RENDERER_URL.host
-      && candidate.pathname === ONLINE_BACKUP_RENDERER_URL.pathname
-      && candidate.hash === '';
+    return isExpectedRendererUrl(value, ONLINE_BACKUP_RENDERER_URL) && candidate.hash === '';
+  } catch {
+    return false;
+  }
+}
+
+function getActiveDialogWindow() {
+  return mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+}
+
+function attachWindowNavigationGuards(win, expectedUrl) {
+  if (!win || win.isDestroyed() || !win.webContents || win.webContents.isDestroyed()) return;
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  win.webContents.on('will-navigate', (event, navigationUrl) => {
+    if (!isExpectedRendererUrl(navigationUrl, expectedUrl)) {
+      event.preventDefault();
+      debugLog(`security: blocked will-navigate to ${String(navigationUrl || '').slice(0, 120)}`);
+    }
+  });
+  win.webContents.on('will-redirect', (event, navigationUrl) => {
+    if (!isExpectedRendererUrl(navigationUrl, expectedUrl)) {
+      event.preventDefault();
+      debugLog(`security: blocked will-redirect to ${String(navigationUrl || '').slice(0, 120)}`);
+    }
+  });
+}
+
+function isTrustedDropTargetIpcEvent(event) {
+  try {
+    if (!dropTargetWindow || dropTargetWindow.isDestroyed()) return false;
+    const webContents = dropTargetWindow.webContents;
+    if (!webContents || webContents.isDestroyed()) return false;
+    const mainFrame = webContents.mainFrame;
+    if (!mainFrame || event?.sender !== webContents || event.senderFrame !== mainFrame) return false;
+    if (mainFrame.url !== webContents.getURL()) return false;
+    return isExpectedRendererUrl(mainFrame.url, DROP_TARGET_RENDERER_URL);
   } catch {
     return false;
   }
@@ -1888,6 +2139,11 @@ function restoreClosePreparation(attempt, clearRestart = true) {
   closeFlushRequested = false;
   clearCloseFlushTimer();
   releaseCloseQuiesce(attempt);
+  try {
+    if (typeof cloudLogSync.reopen === 'function') cloudLogSync.reopen();
+  } catch (error) {
+    debugLog(`cloud-log close recovery reopen failed: ${error.message}`);
+  }
   lastRestoredCloseAttempt = attempt;
   if (clearRestart) restartAfterClosePreparation = false;
   if (closeFolderMonitorWasRunning) {
@@ -1922,6 +2178,10 @@ function requestClosePreparation() {
   if (closeFlushRequested) return true;
   const attempt = ++closePreparationAttempt;
   closeFlushRequested = true;
+  clearShutdownTimer();
+  if (!updateQuitPending) {
+    try { abortUpdate(); } catch {}
+  }
   closeFolderMonitorWasRunning = !!folderMonitor.running;
   closeCloudDropBridgeWasRunning = closeCloudDropBridgeWasRunning || cloudDropBridgeStarted || cloudDropBridge.getStatus()?.enabled === true;
   try { stopFolderMonitor(); } catch {}
@@ -2057,6 +2317,10 @@ const _resolveInternalLogPath = createInternalLogPathResolver({
   userDataPath: app.getPath('userData')
 });
 let _resolvedDebugLogPath = null;
+let _resolvedCrashLogPath = null;
+let _debugLogConsecutiveFailures = 0;
+const TRANSIENT_LOG_FS_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'EAGAIN']);
+const DEBUG_LOG_RETRY_DELAYS_MS = [100, 250, 500];
 
 function _capLogBufferBytes(buffer, maxBytes = LOG_RETRY_BUFFER_MAX_BYTES) {
   let total = 0;
@@ -2069,18 +2333,53 @@ function _capLogBufferBytes(buffer, maxBytes = LOG_RETRY_BUFFER_MAX_BYTES) {
   }
 }
 
+function _isDirWritableSync(dir, testFileName) {
+  const probePath = path.join(dir, `.mhu-probe-${process.pid}-${Date.now()}`);
+  try {
+    const fd = fs.openSync(probePath, 'wx');
+    try { fs.closeSync(fd); } catch {}
+    try { fs.unlinkSync(probePath); } catch {}
+  } catch {
+    return false;
+  }
+  if (testFileName) {
+    const existingPath = path.join(dir, testFileName);
+    if (fs.existsSync(existingPath)) {
+      try {
+        const fd = fs.openSync(existingPath, 'a');
+        try { fs.closeSync(fd); } catch {}
+      } catch {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 function getDebugLogPath() {
   if (_resolvedDebugLogPath) return _resolvedDebugLogPath;
   const preferredDir = app.isPackaged ? path.dirname(process.execPath) : __dirname;
   const preferredPath = path.join(preferredDir, 'upload-debug.log');
-  try {
-    fs.accessSync(preferredDir, fs.constants.W_OK);
+  if (_isDirWritableSync(preferredDir, 'upload-debug.log')) {
     _resolvedDebugLogPath = preferredPath;
     return _resolvedDebugLogPath;
-  } catch {}
+  }
   const fallback = _resolveInternalLogPath('upload-debug.log');
   _resolvedDebugLogPath = fallback || preferredPath;
   return _resolvedDebugLogPath;
+}
+
+function getCrashLogPath() {
+  if (_resolvedCrashLogPath) return _resolvedCrashLogPath;
+  const preferredDir = app.isPackaged ? path.dirname(process.execPath) : __dirname;
+  const preferredPath = path.join(preferredDir, 'crash.log');
+  if (_isDirWritableSync(preferredDir, 'crash.log')) {
+    _resolvedCrashLogPath = preferredPath;
+    return _resolvedCrashLogPath;
+  }
+  const fallback = _resolveInternalLogPath('crash.log');
+  _resolvedCrashLogPath = fallback || preferredPath;
+  return _resolvedCrashLogPath;
 }
 
 const _debugLogBuffer = [];
@@ -2109,19 +2408,58 @@ function _flushDebugLog() {
   _debugLogWrite = runtimePerformance.measure('log.debug.write', async () => {
     try {
       const target = getDebugLogPath();
-      await maybeRotateLogFileAsync(target, DEBUG_LOG_MAX_BYTES, INTERNAL_LOG_MAX_BACKUPS);
-      await fs.promises.appendFile(target, chunk, 'utf-8');
-      if (_debugLogInFlight === chunk) _debugLogInFlight = '';
-    } catch {
-      const fallback = _resolveInternalLogPath('upload-debug.log');
-      if (fallback && fallback !== _resolvedDebugLogPath) _resolvedDebugLogPath = fallback;
-      if (_debugLogInFlight === chunk) {
-        _debugLogInFlight = '';
-        _debugLogBuffer.unshift(chunk);
-        _capLogBufferBytes(_debugLogBuffer);
+      let written = false;
+      let lastErr = null;
+      for (let attempt = 0; attempt <= DEBUG_LOG_RETRY_DELAYS_MS.length; attempt += 1) {
+        if (attempt > 0) {
+          await new Promise((resolve) => {
+            const timer = setTimeout(resolve, DEBUG_LOG_RETRY_DELAYS_MS[attempt - 1]);
+            timer.unref?.();
+          });
+        }
+        try {
+          await maybeRotateLogFileAsync(target, DEBUG_LOG_MAX_BYTES, INTERNAL_LOG_MAX_BACKUPS);
+          await fs.promises.appendFile(target, chunk, 'utf-8');
+          written = true;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (!TRANSIENT_LOG_FS_CODES.has(err?.code)) break;
+        }
       }
-      if (!_debugLogFlushTimer) {
-        _debugLogFlushTimer = setTimeout(() => { _debugLogFlushTimer = null; _flushDebugLog(); }, 1000);
+      if (written) {
+        _debugLogConsecutiveFailures = 0;
+        if (_debugLogInFlight === chunk) _debugLogInFlight = '';
+      } else {
+        _debugLogConsecutiveFailures += 1;
+        const isTransient = TRANSIENT_LOG_FS_CODES.has(lastErr?.code);
+        const shouldFallback = !isTransient || _debugLogConsecutiveFailures >= 3;
+        let wroteFallback = false;
+        if (shouldFallback) {
+          const fallback = _resolveInternalLogPath('upload-debug.log');
+          if (fallback && fallback !== _resolvedDebugLogPath) {
+            _resolvedDebugLogPath = fallback;
+            const note = `[${new Date().toISOString()}] debug-log fallback activated (code=${lastErr?.code || 'unknown'} failures=${_debugLogConsecutiveFailures})\n`;
+            try {
+              await maybeRotateLogFileAsync(fallback, DEBUG_LOG_MAX_BYTES, INTERNAL_LOG_MAX_BACKUPS);
+              await fs.promises.appendFile(fallback, note + chunk, 'utf-8');
+              wroteFallback = true;
+              _debugLogConsecutiveFailures = 0;
+              if (_debugLogInFlight === chunk) _debugLogInFlight = '';
+            } catch {}
+          }
+        }
+        if (!wroteFallback) {
+          if (_debugLogInFlight === chunk) {
+            _debugLogInFlight = '';
+            _debugLogBuffer.unshift(chunk);
+            _capLogBufferBytes(_debugLogBuffer);
+          }
+          if (!_debugLogFlushTimer) {
+            _debugLogFlushTimer = setTimeout(() => { _debugLogFlushTimer = null; _flushDebugLog(); }, 1000);
+            _debugLogFlushTimer.unref?.();
+          }
+        }
       }
     } finally {
       _debugLogWriting = false;
@@ -2136,14 +2474,26 @@ function _flushDebugLogSync() {
   if (!pending) return;
   _debugLogInFlight = '';
   _debugLogBuffer.length = 0;
-  try {
-    fs.appendFileSync(getDebugLogPath(), pending, 'utf-8');
-  } catch {
-    const fallback = _resolveInternalLogPath('upload-debug.log');
-    if (fallback) {
-      _resolvedDebugLogPath = fallback;
-      try { fs.appendFileSync(fallback, pending, 'utf-8'); } catch {}
+  const target = getDebugLogPath();
+  let lastErr = null;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if (attempt > 0) _sleepSyncMs(attempt * 50);
+    try {
+      maybeRotateLogFile(target, DEBUG_LOG_MAX_BYTES, INTERNAL_LOG_MAX_BACKUPS);
+      fs.appendFileSync(target, pending, 'utf-8');
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (!TRANSIENT_LOG_FS_CODES.has(err?.code)) break;
     }
+  }
+  const fallback = _resolveInternalLogPath('upload-debug.log');
+  if (fallback && fallback !== target) {
+    if (!TRANSIENT_LOG_FS_CODES.has(lastErr?.code)) _resolvedDebugLogPath = fallback;
+    try {
+      maybeRotateLogFile(fallback, DEBUG_LOG_MAX_BYTES, INTERNAL_LOG_MAX_BACKUPS);
+      fs.appendFileSync(fallback, pending, 'utf-8');
+    } catch {}
   }
 }
 
@@ -2156,6 +2506,7 @@ function debugLog(msg) {
         _debugLogFlushTimer = null;
         _flushDebugLog();
       }, 500);
+      _debugLogFlushTimer.unref?.();
     }
   } catch {}
 }
@@ -2271,19 +2622,22 @@ function _flushRotLog() {
 }
 
 function getAllLogPaths() {
-  const configuredUpload = getLogFilePath();
-  const upload = _cachedUploadLogKey === configuredUpload && _cachedUploadLogTarget ? _cachedUploadLogTarget.path : configuredUpload;
+  const upload = getEffectiveUploadLogPath();
   const debugPath = getDebugLogPath();
+  const crashLog = getCrashLogPath();
   const internalDirectory = path.join(app.getPath('userData'), 'logs');
   const rot = _rotLogWriter.getActivePath() || path.join(internalDirectory, 'account-rotation.log');
+  const doodstreamDebug = typeof DoodstreamUploader.getDoodstreamLogPath === 'function'
+    ? DoodstreamUploader.getDoodstreamLogPath()
+    : path.join(app.getPath('userData'), 'doodstream-debug.log');
   const dir = path.dirname(debugPath);
   return {
     fileuploader: upload,
     uploadAudit: _uploadAuditWriter.getActivePath() || path.join(internalDirectory, 'upload-audit.log'),
     debug: debugPath,
     accountRotation: rot,
-    doodstreamDebug: path.join(dir, 'doodstream-debug.log'),
-    crashLog: path.join(dir, 'crash.log'),
+    doodstreamDebug,
+    crashLog,
     logDir: dir
   };
 }
@@ -2295,15 +2649,86 @@ function rotLog(msg, ts) {
     _rotLogBuffer.push(line);
     if (!_rotLogFlushTimer) {
       _rotLogFlushTimer = setTimeout(() => { _rotLogFlushTimer = null; _flushRotLog(); }, 500);
+      _rotLogFlushTimer.unref?.();
     }
     _debugLogBuffer.push(`[${iso}] [ROT] ${msg}\n`);
     if (!_debugLogFlushTimer) {
       _debugLogFlushTimer = setTimeout(() => { _debugLogFlushTimer = null; _flushDebugLog(); }, 500);
+      _debugLogFlushTimer.unref?.();
     }
   } catch {}
 }
 
-function _sleepMs(ms) { return new Promise((r) => setTimeout(r, ms)); }
+const _quitAbortController = new AbortController();
+let _webhookDispatcher = null;
+
+function _isResolvedIpBlockedForWebhook(address) {
+  const ip = String(address || '').trim();
+  if (!ip) return true;
+  if (typeof webhookNotify.isPrivateOrLoopbackHost === 'function') {
+    return webhookNotify.isPrivateOrLoopbackHost(ip);
+  }
+  const host = net.isIP(ip) === 6 ? `[${ip}]` : ip;
+  const check = webhookNotify.validateWebhookUrl(`http://${host}/`);
+  return !check || !check.ok;
+}
+
+function _safeWebhookDnsLookup(hostname, options, callback) {
+  const opts = typeof options === 'object' && options !== null ? options : {};
+  dns.lookup(hostname, { ...opts, all: true }, (err, addresses) => {
+    if (err) {
+      callback(err);
+      return;
+    }
+    const list = Array.isArray(addresses) ? addresses : [];
+    if (list.length === 0) {
+      callback(new Error('Webhook-Ziel konnte nicht aufgelöst werden'));
+      return;
+    }
+    for (const entry of list) {
+      if (_isResolvedIpBlockedForWebhook(entry?.address)) {
+        callback(new Error('Lokale oder private Webhook-Ziele sind nicht zulässig'));
+        return;
+      }
+    }
+    if (opts.all) {
+      callback(null, list);
+    } else {
+      callback(null, list[0].address, list[0].family);
+    }
+  });
+}
+
+function getSafeWebhookDispatcher() {
+  if (_webhookDispatcher) return _webhookDispatcher;
+  if (typeof webhookNotify.createSafeWebhookDispatcher === 'function') {
+    _webhookDispatcher = webhookNotify.createSafeWebhookDispatcher();
+  } else {
+    _webhookDispatcher = new UndiciAgent({
+      connect: { lookup: _safeWebhookDnsLookup }
+    });
+  }
+  return _webhookDispatcher;
+}
+
+function _sleepMs(ms, signal = _quitAbortController.signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve(false);
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 function _scrubWebhookErrorText(value) {
   const text = String(value || '');
@@ -2330,11 +2755,23 @@ function _parseWebhookRetryAfterMs(headerValue, fallbackMs, maxMs = 60_000) {
 }
 
 function _validateWebhookTargetUrl(url) {
-  if (typeof webhookNotify.validateWebhookUrl === 'function') {
-    return webhookNotify.validateWebhookUrl(url);
-  }
   const trimmed = String(url || '').trim();
   if (!trimmed) return { ok: false, error: 'Webhook-URL fehlt', isDiscord: false };
+  try {
+    const parsed = new URL(trimmed);
+    const normalizedHost = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+    if (/^(?:(?:ptb|canary)\.)?discord(?:app)?\.com$/i.test(normalizedHost)) {
+      if (parsed.protocol !== 'https:') {
+        return { ok: false, error: 'Discord-Webhooks erfordern https', isDiscord: false };
+      }
+      if (!/^\/api\/webhooks\/\d+\/[\w-]+\/?$/.test(parsed.pathname)) {
+        return { ok: false, error: 'Ungültiger Discord-Webhook-Pfad', isDiscord: false };
+      }
+    }
+  } catch {}
+  if (typeof webhookNotify.validateWebhookUrl === 'function') {
+    return webhookNotify.validateWebhookUrl(trimmed);
+  }
   let parsed;
   try {
     parsed = new URL(trimmed);
@@ -2365,19 +2802,30 @@ function validateIncomingWebhookUrl(globalSettings) {
 async function _postWebhookWithRetry(req, maxAttempts) {
   let lastErr = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (quitTeardownStarted || _quitAbortController.signal.aborted) {
+      return { ok: false, error: 'Aborted' };
+    }
     try {
-      const res = await fetch(req.url, {
+      const requestSignal = typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([AbortSignal.timeout(10_000), _quitAbortController.signal])
+        : AbortSignal.timeout(10_000);
+      const res = await undiciFetch(req.url, {
         method: req.method,
         headers: req.headers,
         body: req.body,
         redirect: 'manual',
-        signal: AbortSignal.timeout(10_000)
+        dispatcher: getSafeWebhookDispatcher(),
+        signal: requestSignal
       });
       await res.body?.cancel?.().catch(() => {});
       if (res.status === 429) {
         const waitMs = _parseWebhookRetryAfterMs(res.headers.get('retry-after'), 2000 * attempt, 60_000);
         debugLog(`webhook: 429 rate-limited, retrying in ${waitMs}ms (attempt ${attempt}/${maxAttempts})`);
-        if (attempt < maxAttempts) { await _sleepMs(waitMs); continue; }
+        if (attempt < maxAttempts) {
+          const slept = await _sleepMs(waitMs);
+          if (!slept) return { ok: false, error: 'Aborted' };
+          continue;
+        }
         return { ok: false, status: 429 };
       }
       if (res.status >= 200 && res.status < 300) {
@@ -2393,7 +2841,10 @@ async function _postWebhookWithRetry(req, maxAttempts) {
       lastErr = err;
       debugLog(`webhook: send error: ${_scrubWebhookErrorText(err && err.message ? err.message : err)} (attempt ${attempt}/${maxAttempts})`);
     }
-    if (attempt < maxAttempts) await _sleepMs(2000 * attempt);
+    if (attempt < maxAttempts) {
+      const slept = await _sleepMs(2000 * attempt);
+      if (!slept) return { ok: false, error: 'Aborted' };
+    }
   }
   return { ok: false, error: _scrubWebhookErrorText(lastErr && lastErr.message ? lastErr.message : String(lastErr)) };
 }
@@ -2450,6 +2901,25 @@ function _formatCrashLogLine(prefix, err, extra) {
   return `[${ts}] ${prefix} ${detail}\n`;
 }
 
+function _appendCrashLogSyncWithFallback(text) {
+  const primary = getCrashLogPath();
+  try {
+    maybeRotateLogFile(primary, CRASH_LOG_MAX_BYTES, INTERNAL_LOG_MAX_BACKUPS);
+    fs.appendFileSync(primary, text, 'utf-8');
+    return true;
+  } catch {}
+  const fallback = _resolveInternalLogPath('crash.log', [primary]);
+  if (!fallback) return false;
+  try {
+    maybeRotateLogFile(fallback, CRASH_LOG_MAX_BYTES, INTERNAL_LOG_MAX_BACKUPS);
+    fs.appendFileSync(fallback, text, 'utf-8');
+    _resolvedCrashLogPath = fallback;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function _writeCrashLog(prefix, err, extra) {
   try {
     const line = _formatCrashLogLine(prefix, err, extra);
@@ -2457,11 +2927,7 @@ function _writeCrashLog(prefix, err, extra) {
       const target = getDebugLogPath();
       fs.appendFileSync(target, line, 'utf-8');
     } catch {}
-    try {
-      const crashPath = path.join(path.dirname(getDebugLogPath()), 'crash.log');
-      maybeRotateLogFile(crashPath, CRASH_LOG_MAX_BYTES, INTERNAL_LOG_MAX_BACKUPS);
-      fs.appendFileSync(crashPath, line, 'utf-8');
-    } catch {}
+    _appendCrashLogSyncWithFallback(line);
   } catch {}
 }
 
@@ -2475,19 +2941,30 @@ function _flushCrashLogAsync() {
   const chunk = _crashLogAsyncBuffer.splice(0).join('');
   _crashLogInFlight = chunk;
   _crashLogAsyncWriting = true;
-  const crashPath = path.join(path.dirname(getDebugLogPath()), 'crash.log');
-  maybeRotateLogFileAsync(crashPath, CRASH_LOG_MAX_BYTES, INTERNAL_LOG_MAX_BACKUPS)
-    .then(() => fs.promises.appendFile(crashPath, chunk, 'utf-8'))
-    .then(() => {
+  const primaryPath = getCrashLogPath();
+  (async () => {
+    try {
+      await maybeRotateLogFileAsync(primaryPath, CRASH_LOG_MAX_BYTES, INTERNAL_LOG_MAX_BACKUPS);
+      await fs.promises.appendFile(primaryPath, chunk, 'utf-8');
       if (_crashLogInFlight === chunk) _crashLogInFlight = '';
-    })
-    .catch(() => {
-      if (_crashLogInFlight === chunk) {
-        _crashLogInFlight = '';
-        _crashLogAsyncBuffer.unshift(chunk);
-        _capLogBufferBytes(_crashLogAsyncBuffer);
-      }
-    })
+      return;
+    } catch {}
+    const fallbackPath = _resolveInternalLogPath('crash.log', [primaryPath]);
+    if (fallbackPath) {
+      try {
+        await maybeRotateLogFileAsync(fallbackPath, CRASH_LOG_MAX_BYTES, INTERNAL_LOG_MAX_BACKUPS);
+        await fs.promises.appendFile(fallbackPath, chunk, 'utf-8');
+        _resolvedCrashLogPath = fallbackPath;
+        if (_crashLogInFlight === chunk) _crashLogInFlight = '';
+        return;
+      } catch {}
+    }
+    if (_crashLogInFlight === chunk) {
+      _crashLogInFlight = '';
+      _crashLogAsyncBuffer.unshift(chunk);
+      _capLogBufferBytes(_crashLogAsyncBuffer);
+    }
+  })()
     .finally(() => {
       _crashLogAsyncWriting = false;
       if (_crashLogAsyncBuffer.length && !_crashLogAsyncFlushTimer) {
@@ -2505,11 +2982,7 @@ function _flushCrashLogSync() {
   if (!pending) return;
   _crashLogInFlight = '';
   _crashLogAsyncBuffer.length = 0;
-  try {
-    const crashPath = path.join(path.dirname(getDebugLogPath()), 'crash.log');
-    maybeRotateLogFile(crashPath, CRASH_LOG_MAX_BYTES, INTERNAL_LOG_MAX_BACKUPS);
-    fs.appendFileSync(crashPath, pending, 'utf-8');
-  } catch {}
+  _appendCrashLogSyncWithFallback(pending);
 }
 
 function _writeCrashLogAsync(prefix, err, extra) {
@@ -2557,23 +3030,47 @@ function _flushAllLogsAndStateSync() {
   try { _rotLogFlusher.flushSync('rot-log'); } catch {}
 }
 
+let _signalShutdownStarted = false;
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) {
   try {
     process.on(sig, () => {
+      if (_signalShutdownStarted) return;
+      _signalShutdownStarted = true;
       _writeCrashLog('SIGNAL ' + sig, `process received ${sig}`);
+      try { _quitAbortController.abort(); } catch {}
+      clearShutdownTimer();
+      releaseUploadPowerSaveBlocker();
+      try { uploadManager?.cancel(); } catch {}
+      try { void destroySharedMegaProxyManager({ forceClose: true }); } catch {}
+      try { void megaDownloader.closeDirectAgent?.(); } catch {}
+      try { void megaDownloader.teardownMegaWorkers?.(); } catch {}
+      try { void megaDownloader.teardownCryptoWorkerPool?.(); } catch {}
+      try { void megaDownloader.teardownSparseWorker?.(); } catch {}
+      try { void clouddropLease.shutdownLeasePool?.(); } catch {}
       _flushAllLogsAndStateSync();
-      process.exit(0);
+      closeFlushApproved = true;
+      const forceTimer = setTimeout(() => process.exit(0), 2000);
+      forceTimer.unref?.();
+      try { app.quit(); } catch { process.exit(0); }
     });
   } catch {}
 }
 
-function withTimeout(promise, timeoutMs, label) {
+function withTimeout(promiseOrFactory, timeoutMs, label) {
+  const controller = new AbortController();
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      reject(new Error(`${label} Timeout`));
+      const timeoutErr = new Error(`${label} Timeout`);
+      controller.abort(timeoutErr);
+      reject(timeoutErr);
     }, timeoutMs);
+    timer.unref?.();
 
-    promise
+    const target = typeof promiseOrFactory === 'function'
+      ? Promise.resolve().then(() => promiseOrFactory(controller.signal))
+      : Promise.resolve(promiseOrFactory);
+
+    target
       .then((result) => {
         clearTimeout(timer);
         resolve(result);
@@ -2629,6 +3126,7 @@ function _getLogSettings() {
 }
 function _invalidateLogSettings(globalSettings) {
   _setLogSettingsSnapshot(globalSettings);
+  _invalidateUploadLogTargetCache();
   _invalidateUploadLogEvidenceCache();
 }
 
@@ -2701,13 +3199,22 @@ function _invalidateUploadLogTargetCache() {
   _cachedUploadLogKey = '';
 }
 
-function _resolveUploadLogTarget(excludedPath) {
+function getEffectiveUploadLogPath() {
   const primary = getLogFilePath();
-  // The primary path already encodes the mode + date/session, so it changes
-  // when the user toggles mode, daily rolls at midnight, or this is a new
-  // process — cache invalidates naturally on path change.
+  return _cachedUploadLogKey === primary && _cachedUploadLogTarget ? _cachedUploadLogTarget.path : primary;
+}
+
+function _toExcludedPathSet(excluded) {
+  if (excluded instanceof Set) return excluded;
+  if (Array.isArray(excluded)) return new Set(excluded);
+  return excluded ? new Set([excluded]) : new Set();
+}
+
+function _resolveUploadLogTarget(excludedPath) {
+  const excluded = _toExcludedPathSet(excludedPath);
+  const primary = getLogFilePath();
   const key = primary;
-  if (_cachedUploadLogKey === key && _cachedUploadLogTarget && _cachedUploadLogTarget.path !== excludedPath) return _cachedUploadLogTarget;
+  if (_cachedUploadLogKey === key && _cachedUploadLogTarget && !excluded.has(_cachedUploadLogTarget.path)) return _cachedUploadLogTarget;
 
   const commit = (t) => {
     _cachedUploadLogTarget = t;
@@ -2715,8 +3222,7 @@ function _resolveUploadLogTarget(excludedPath) {
     return t;
   };
 
-  // Try primary → desktop → userData, mirror the original fallback ladder.
-  if (primary !== excludedPath) {
+  if (!excluded.has(primary)) {
     try {
       fs.mkdirSync(path.dirname(primary), { recursive: true });
       return commit({ path: primary, isFallback: false });
@@ -2728,7 +3234,7 @@ function _resolveUploadLogTarget(excludedPath) {
   if (desktop) {
     try {
       const p = buildFallbackLogName(desktop);
-      if (p !== excludedPath) {
+      if (!excluded.has(p)) {
         fs.mkdirSync(path.dirname(p), { recursive: true });
         return commit({ path: p, isFallback: true });
       }
@@ -2736,7 +3242,7 @@ function _resolveUploadLogTarget(excludedPath) {
   }
   try {
     const p = buildFallbackLogName(app.getPath('userData'));
-    if (p === excludedPath) return null;
+    if (excluded.has(p)) return null;
     fs.mkdirSync(path.dirname(p), { recursive: true });
     return commit({ path: p, isFallback: true });
   } catch (err) {
@@ -2745,11 +3251,9 @@ function _resolveUploadLogTarget(excludedPath) {
   }
 }
 
-// Cap the upload log file size. Beyond this we rotate to .1 (and shift
-// older numbered backups up) so a multi-month-running install can't fill
-// the disk. 50 MB ≈ ~600k log lines, plenty for human inspection.
 const UPLOAD_LOG_MAX_BYTES = 50 * 1024 * 1024;
 const UPLOAD_LOG_MAX_BACKUPS = 3;
+const UPLOAD_LOG_FALLBACK_FS_CODES = new Set(['EACCES', 'EPERM', 'EROFS', 'EISDIR', 'ENOTDIR', 'ENOENT']);
 const _uploadAuditWriter = createUploadAuditWriter({
   fs,
   path,
@@ -2760,14 +3264,15 @@ const _uploadAuditWriter = createUploadAuditWriter({
 });
 
 async function _resolveUploadLogTargetAsync(excludedPath) {
+  const excluded = _toExcludedPathSet(excludedPath);
   const primary = getLogFilePath();
-  if (_cachedUploadLogKey === primary && _cachedUploadLogTarget && _cachedUploadLogTarget.path !== excludedPath) return _cachedUploadLogTarget;
+  if (_cachedUploadLogKey === primary && _cachedUploadLogTarget && !excluded.has(_cachedUploadLogTarget.path)) return _cachedUploadLogTarget;
   const candidates = [{ path: primary, isFallback: false }];
   for (const name of ['desktop', 'userData']) {
     try { candidates.push({ path: buildFallbackLogName(app.getPath(name)), isFallback: true }); } catch {}
   }
   for (const target of candidates) {
-    if (target.path === excludedPath) continue;
+    if (excluded.has(target.path)) continue;
     try {
       await fs.promises.mkdir(path.dirname(target.path), { recursive: true });
       _cachedUploadLogTarget = target;
@@ -2785,17 +3290,39 @@ function _flushUploadLog() {
   _uploadLogWriting = true;
   _uploadLogWrite = runtimePerformance.measure('log.upload.write', async () => {
     try {
-      const target = await _resolveUploadLogTargetAsync();
-      if (!target) throw new Error('Upload log directory unavailable');
-      await fs.promises.mkdir(path.dirname(target.path), { recursive: true });
-      await maybeRotateLogFileAsync(target.path, UPLOAD_LOG_MAX_BYTES, UPLOAD_LOG_MAX_BACKUPS, debugLog);
-      await fs.promises.appendFile(target.path, chunk, 'utf-8');
+      const excludedPaths = new Set();
+      let writtenTarget = null;
+      let lastError = null;
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const target = await _resolveUploadLogTargetAsync(excludedPaths);
+        if (!target) {
+          lastError = lastError || new Error('Upload log directory unavailable');
+          break;
+        }
+        try {
+          await fs.promises.mkdir(path.dirname(target.path), { recursive: true });
+          await maybeRotateLogFileAsync(target.path, UPLOAD_LOG_MAX_BYTES, UPLOAD_LOG_MAX_BACKUPS, debugLog);
+          await fs.promises.appendFile(target.path, chunk, 'utf-8');
+          writtenTarget = target;
+          break;
+        } catch (error) {
+          lastError = error;
+          debugLog(`uploadLog append failed (${target.path}): ${error.message}`);
+          _invalidateUploadLogTargetCache();
+          if (UPLOAD_LOG_FALLBACK_FS_CODES.has(error?.code)) {
+            excludedPaths.add(target.path);
+            continue;
+          }
+          excludedPaths.add(target.path);
+        }
+      }
+      if (!writtenTarget) throw lastError || new Error('Upload log directory unavailable');
       if (_uploadLogInFlight === chunk) _uploadLogInFlight = '';
       _invalidateUploadLogEvidenceCache();
-      if (target.isFallback && !_uploadLogFallbackWarned) {
+      if (writtenTarget.isFallback && !_uploadLogFallbackWarned) {
         _uploadLogFallbackWarned = true;
-        void _persistFallbackLogPath(target.path);
-        safeSend('upload-log-fallback', { fallbackPath: target.path });
+        void _persistFallbackLogPath(writtenTarget.path);
+        safeSend('upload-log-fallback', { fallbackPath: writtenTarget.path });
       }
     } catch (error) {
       debugLog('uploadLog append failed: ' + error.message);
@@ -2807,6 +3334,7 @@ function _flushUploadLog() {
       }
       if (!_uploadLogFlushTimer) {
         _uploadLogFlushTimer = setTimeout(() => { _uploadLogFlushTimer = null; _flushUploadLog(); }, 1000);
+        _uploadLogFlushTimer.unref?.();
       }
     } finally {
       _uploadLogWriting = false;
@@ -2821,10 +3349,19 @@ function _flushUploadLogSync() {
   if (!pending) return;
   _uploadLogInFlight = '';
   _uploadLogBuffer.length = 0;
-  try {
-    const target = _resolveUploadLogTarget();
-    if (target) fs.appendFileSync(target.path, pending, 'utf-8');
-  } catch {}
+  const excludedPaths = new Set();
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const target = _resolveUploadLogTarget(excludedPaths);
+    if (!target) break;
+    try {
+      fs.mkdirSync(path.dirname(target.path), { recursive: true });
+      fs.appendFileSync(target.path, pending, 'utf-8');
+      return;
+    } catch {
+      excludedPaths.add(target.path);
+      _invalidateUploadLogTargetCache();
+    }
+  }
 }
 
 async function flushUploadLogDurably() {
@@ -2838,6 +3375,7 @@ async function flushUploadLogDurably() {
   }
   if (_uploadLogBuffer.length && !_uploadLogFlushTimer) {
     _uploadLogFlushTimer = setTimeout(() => { _uploadLogFlushTimer = null; _flushUploadLog(); }, 1000);
+    _uploadLogFlushTimer.unref?.();
   }
   return false;
 }
@@ -2893,7 +3431,7 @@ function shouldLogHosterToFile(hoster) {
 function appendUploadLog(hoster, link, fileName) {
   const line = formatUploadLogLine(new Date(), hoster, link, fileName);
   _uploadLogBuffer.push(line);
-  const cloudLogSourcePath = _cachedUploadLogTarget?.path || getLogFilePath();
+  const cloudLogSourcePath = getEffectiveUploadLogPath();
   const cloudWrite = cloudLogSync.append(cloudLogSourcePath, line).catch(() => {
     debugLog('cloud-log: local queue write failed');
   });
@@ -2904,6 +3442,7 @@ function appendUploadLog(hoster, link, fileName) {
       _uploadLogFlushTimer = null;
       _flushUploadLog();
     }, 500);
+    _uploadLogFlushTimer.unref?.();
   }
 }
 
@@ -2913,6 +3452,13 @@ async function appendUploadAuditLine(line, label) {
 
 async function appendSourceCleanupAudit(event) {
   debugLog(`source-cleanup: ${event.outcome} ${event.file} trigger=${event.trigger || '-'}`);
+  if ((event?.outcome === 'deleted' || event?.outcome === 'recovery-deleted') && typeof event.file === 'string' && event.file) {
+    if (typeof configStore.clearAutomationCompletions === 'function') {
+      void configStore.clearAutomationCompletions([{ path: event.file }]).catch(err => {
+        debugLog(`clearAutomationCompletions failed: ${err && err.message ? err.message : err}`);
+      });
+    }
+  }
   return appendUploadAuditLine(`# SOURCE-CLEANUP ${JSON.stringify(event)}\r\n`, 'source-cleanup');
 }
 
@@ -2979,8 +3525,9 @@ function flattenHistoryForExport(history) {
 }
 
 function toCsvCell(value) {
-  const text = value === null || value === undefined ? '' : String(value);
-  if (!/[",\r\n]/.test(text)) return text;
+  let text = value === null || value === undefined ? '' : String(value);
+  if (/^[\t\r\n]|^\s*[=+\-@]/.test(text)) text = `'${text}`;
+  if (!/[",\r\n\t]/.test(text)) return text;
   return `"${text.replace(/"/g, '""')}"`;
 }
 
@@ -3276,7 +3823,26 @@ async function registerAutomationCompletionJobs(manager, jobs) {
   await Promise.all(Array.from({ length: Math.min(16, candidates.length) }, worker));
 }
 
+function extractHealthUploadServerUrl(payload, apiBase) {
+  const helper = hostersModule.extractUploadServerUrl || hostersModule.__test?.extractUploadServerUrl;
+  if (typeof helper === 'function') return helper(payload, apiBase);
+  const raw = payload && typeof payload === 'object' ? payload.result : null;
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (trimmed.startsWith('//')) return `https:${trimmed}`;
+  return null;
+}
+
+function createHealthAbortError() {
+  const err = new Error('Aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
 async function checkDoodstreamHealth(hosterConfig, otp, options = {}) {
+  const signal = options.signal;
+  if (signal?.aborted) throw createHealthAbortError();
   const auth = selectUploadAuth('doodstream.com', hosterConfig);
   const apiKey = auth.apiKey ? String(auth.apiKey).trim() : '';
 
@@ -3285,7 +3851,10 @@ async function checkDoodstreamHealth(hosterConfig, otp, options = {}) {
       username: String(auth.username).trim(),
       password: String(auth.password).trim(),
       otp,
-      requestNewChallenge: options.requestNewOtp === true
+      requestNewChallenge: options.requestNewOtp === true,
+      forceRefresh: !otp && options.requestNewOtp !== true,
+      bypassReadyCache: !otp && options.requestNewOtp !== true,
+      signal
     });
   }
 
@@ -3297,40 +3866,66 @@ async function checkDoodstreamHealth(hosterConfig, otp, options = {}) {
 
   const accountRes = await fetch(`${apiBase}/api/account/info?key=${encodeURIComponent(apiKey)}`, {
     method: 'GET',
-    redirect: 'follow'
+    redirect: 'follow',
+    signal
   });
   const accountPayload = await accountRes.json().catch(() => null);
+  if (signal?.aborted) throw createHealthAbortError();
   if (!accountPayload || typeof accountPayload !== 'object') {
-    return { status: 'error', message: 'Account-Check lieferte kein gültiges JSON' };
+    return { status: 'error', message: `Account-Check lieferte kein gültiges JSON (HTTP ${accountRes.status})` };
   }
 
-  if (Number(accountPayload.status || 0) !== 200) {
+  const accountApiStatus = Number(accountPayload.status || 0);
+  if (accountRes.status < 200 || accountRes.status >= 300 || accountApiStatus !== 200) {
     return {
       status: 'error',
-      message: normalizeApiError(accountPayload, 'Account-Check fehlgeschlagen')
+      message: normalizeApiError(accountPayload, `Account-Check fehlgeschlagen (HTTP ${accountRes.status})`)
     };
   }
 
   const serverRes = await fetch(`${apiBase}/api/upload/server?key=${encodeURIComponent(apiKey)}`, {
     method: 'GET',
-    redirect: 'follow'
+    redirect: 'follow',
+    signal
   });
   const serverPayload = await serverRes.json().catch(() => null);
+  if (signal?.aborted) throw createHealthAbortError();
   if (!serverPayload || typeof serverPayload !== 'object') {
+    if (serverRes.status === 401 || serverRes.status === 403 || serverRes.status === 507) {
+      return { status: 'error', message: `Upload-Server abgelehnt (HTTP ${serverRes.status})` };
+    }
     return { status: 'warn', message: 'Upload-Server-Check lieferte kein gültiges JSON' };
   }
 
-  const serverResult = serverPayload.result;
-  if (typeof serverResult === 'string' && /^https?:\/\//i.test(serverResult.trim())) {
+  const serverMsg = String(serverPayload.msg || serverPayload.message || '').trim();
+  const serverApiStatus = Number(serverPayload.status || 0);
+  const effectiveServerStatus = serverApiStatus >= 400
+    ? serverApiStatus
+    : (serverRes.status >= 400 ? serverRes.status : serverApiStatus);
+  if (effectiveServerStatus === 507 || isStorageExhaustedMessage(serverMsg)) {
+    if (!signal?.aborted && hosterConfig?.id) {
+      _accountCooldowns.markFailure({ hoster: 'doodstream.com', accountId: hosterConfig.id, mode: 'storage-exhausted' });
+    }
+    return { status: 'error', message: serverMsg || 'Account-Speicher voll (HTTP 507)' };
+  }
+  if (effectiveServerStatus === 401 || effectiveServerStatus === 403 || /upload.*disabled|disabled.*upload|forbidden/i.test(serverMsg)) {
+    return { status: 'error', message: serverMsg || `Upload für diesen Account abgelehnt (HTTP ${effectiveServerStatus || 403})` };
+  }
+
+  const serverUrl = extractHealthUploadServerUrl(serverPayload, apiBase);
+  if (serverUrl && (serverRes.status >= 200 && serverRes.status < 300) && !(serverApiStatus >= 400)) {
     return { status: 'ok', message: 'API Key gültig, Upload-Server verfügbar' };
   }
 
-  const serverMsg = String(serverPayload.msg || serverPayload.message || '').trim();
   if (/no servers available/i.test(serverMsg)) {
     return {
       status: 'warn',
       message: 'API Key gültig, aktuell kein Server von API (Uploader nutzt Fallback)'
     };
+  }
+
+  if (effectiveServerStatus >= 400) {
+    return { status: 'error', message: serverMsg || `Upload-Server-Check fehlgeschlagen (HTTP ${effectiveServerStatus})` };
   }
 
   return {
@@ -3339,7 +3934,9 @@ async function checkDoodstreamHealth(hosterConfig, otp, options = {}) {
   };
 }
 
-async function checkVidmolyHealth(hosterConfig) {
+async function checkVidmolyHealth(hosterConfig, options = {}) {
+  const signal = options.signal;
+  if (signal?.aborted) throw createHealthAbortError();
   const username = hosterConfig && hosterConfig.username
     ? String(hosterConfig.username).trim()
     : '';
@@ -3352,8 +3949,9 @@ async function checkVidmolyHealth(hosterConfig) {
   }
 
   const uploader = new VidmolyUploader();
-  await uploader.login(username, password);
-  const { uploadUrl, fileFieldName } = await uploader.getUploadParams();
+  await uploader.login(username, password, { signal });
+  if (signal?.aborted) throw createHealthAbortError();
+  const { uploadUrl, fileFieldName } = await uploader.getUploadParams(signal);
 
   if (!uploadUrl || !/^https?:\/\//i.test(uploadUrl)) {
     return { status: 'error', message: 'Upload-URL wurde nicht erkannt' };
@@ -3391,54 +3989,81 @@ async function fetchVoeAccountStorage(account, options = {}) {
     if (cached) _voeStorageCache.delete(cacheKey);
   }
   if (options.signal && options.signal.aborted) {
-    const abortErr = new Error('Aborted');
-    abortErr.name = 'AbortError';
-    throw abortErr;
+    throw createHealthAbortError();
   }
   const uploader = new VoeUploader();
-  await uploader.login(username, password);
+  await uploader.login(username, password, options.signal);
   if (options.signal && options.signal.aborted) {
-    const abortErr = new Error('Aborted');
-    abortErr.name = 'AbortError';
-    throw abortErr;
+    throw createHealthAbortError();
   }
-  const { storage } = await uploader._getUploadParams();
+  const { storage } = await uploader._getUploadParams(options.signal);
+  if (options.signal && options.signal.aborted) {
+    throw createHealthAbortError();
+  }
   if (storage) {
     _voeStorageCache.set(cacheKey, { storage, checkedAt: Date.now() });
   }
   return storage || null;
 }
 
-async function checkVoeHealth(hosterConfig) {
-  const username = hosterConfig && hosterConfig.username
-    ? String(hosterConfig.username).trim()
-    : '';
-  const password = hosterConfig && hosterConfig.password
-    ? String(hosterConfig.password).trim()
-    : '';
+async function checkVoeHealth(hosterConfig, options = {}) {
+  const signal = options.signal;
+  if (signal?.aborted) throw createHealthAbortError();
+  const auth = selectUploadAuth('voe.sx', hosterConfig);
+  const username = auth.username ? String(auth.username).trim() : '';
+  const password = auth.password ? String(auth.password).trim() : '';
 
   if (!username || !password) {
-    const apiKey = hosterConfig && hosterConfig.apiKey
-      ? String(hosterConfig.apiKey).trim()
-      : '';
+    const apiKey = auth.apiKey ? String(auth.apiKey).trim() : '';
     if (!apiKey) {
       return { status: 'error', message: 'Login oder API Key fehlt' };
     }
-    const res = await fetch(`https://voe.sx/api/upload/server?key=${encodeURIComponent(apiKey)}`, { method: 'GET' });
-    const data = await res.json().catch(() => null);
-    if (data && data.result && typeof data.result === 'string' && /^https?:\/\//i.test(data.result.trim())) {
-      return { status: 'ok', message: 'API Key gültig, Upload-Server verfügbar' };
+    const voeConfig = HOSTER_CONFIGS['voe.sx'] || {};
+    const apiBase = voeConfig.apiBase || 'https://voe.sx';
+    const endpoints = Array.isArray(voeConfig.serverEndpoints) && voeConfig.serverEndpoints.length > 0
+      ? voeConfig.serverEndpoints
+      : ['/api/upload/server', '/api/v1/upload/server'];
+    let lastMsg = '';
+    for (const endpoint of endpoints) {
+      if (signal?.aborted) throw createHealthAbortError();
+      const res = await fetch(`${apiBase}${endpoint}?key=${encodeURIComponent(apiKey)}`, {
+        method: 'GET',
+        redirect: 'follow',
+        signal
+      });
+      const data = await res.json().catch(() => null);
+      if (signal?.aborted) throw createHealthAbortError();
+      const msg = data && (data.msg || data.message) ? String(data.msg || data.message).trim() : '';
+      const apiStatus = Number(data?.status || 0);
+      const effectiveStatus = apiStatus >= 400 ? apiStatus : (res.status >= 400 ? res.status : apiStatus);
+      const isHttpOk = res.status >= 200 && res.status < 300;
+      const isApiError = effectiveStatus >= 400 || data?.success === false;
+      const serverUrl = extractHealthUploadServerUrl(data, apiBase);
+      if (isHttpOk && !isApiError && serverUrl) {
+        return { status: 'ok', message: 'API Key gültig, Upload-Server verfügbar' };
+      }
+      if (effectiveStatus === 507 || isStorageExhaustedMessage(msg)) {
+        if (!signal?.aborted && hosterConfig?.id) {
+          _accountCooldowns.markFailure({ hoster: 'voe.sx', accountId: hosterConfig.id, mode: 'storage-exhausted' });
+        }
+        return { status: 'warn', message: 'Speicher voll - Account pausiert' };
+      }
+      if (/no servers/i.test(msg)) {
+        return { status: 'warn', message: 'API Key gültig, aktuell kein Server verfügbar' };
+      }
+      if (msg) lastMsg = msg;
+      if (effectiveStatus === 401 || effectiveStatus === 403) {
+        return { status: 'error', message: msg || `API Key ungültig (HTTP ${effectiveStatus})` };
+      }
     }
-    const msg = data && (data.msg || data.message) ? String(data.msg || data.message).trim() : '';
-    if (/no servers/i.test(msg)) {
-      return { status: 'warn', message: 'API Key gültig, aktuell kein Server verfügbar' };
-    }
-    return { status: 'error', message: msg || 'API Key ungültig oder Server nicht erreichbar' };
+    return { status: 'error', message: lastMsg || 'API Key ungültig oder Server nicht erreichbar' };
   }
 
   const uploader = new VoeUploader();
-  await uploader.login(username, password);
-  const { csrfToken, storage } = await uploader._getUploadParams();
+  await uploader.login(username, password, signal);
+  if (signal?.aborted) throw createHealthAbortError();
+  const { csrfToken, storage } = await uploader._getUploadParams(signal);
+  if (signal?.aborted) throw createHealthAbortError();
 
   if (!csrfToken) {
     return { status: 'error', message: 'Login ok, aber Upload-Seite liefert kein CSRF-Token' };
@@ -3468,7 +4093,9 @@ async function checkVoeHealth(hosterConfig) {
   };
 }
 
-async function checkByseHealth(hosterConfig) {
+async function checkByseHealth(hosterConfig, options = {}) {
+  const signal = options.signal;
+  if (signal?.aborted) throw createHealthAbortError();
   const apiKey = hosterConfig && hosterConfig.apiKey
     ? String(hosterConfig.apiKey).trim()
     : '';
@@ -3479,33 +4106,58 @@ async function checkByseHealth(hosterConfig) {
 
   const apiBase = 'https://api.byse.sx';
 
-  const serverRes = await fetch(`${apiBase}/upload/server?key=${encodeURIComponent(apiKey)}`, {
-    method: 'GET',
-    redirect: 'follow'
-  });
-  const serverPayload = await serverRes.json().catch(() => null);
+  const [serverOutcome, storageOutcome] = await Promise.allSettled([
+    (async () => {
+      const serverRes = await fetch(`${apiBase}/upload/server?key=${encodeURIComponent(apiKey)}`, {
+        method: 'GET',
+        redirect: 'follow',
+        signal
+      });
+      const serverPayload = await serverRes.json().catch(() => null);
+      return { serverRes, serverPayload };
+    })(),
+    fetchByseAccountStorage(hosterConfig, { forceRefresh: true, signal })
+  ]);
 
-  if (!serverPayload || typeof serverPayload !== 'object') {
-    return { status: 'error', message: 'API lieferte kein gültiges JSON' };
+  if (signal?.aborted) throw createHealthAbortError();
+  if (serverOutcome.status === 'rejected') {
+    throw serverOutcome.reason;
   }
 
-  let storage = null;
-  try {
-    storage = await fetchByseAccountStorage(hosterConfig, { forceRefresh: true });
-  } catch {}
+  const { serverRes, serverPayload } = serverOutcome.value;
+  const storage = storageOutcome.status === 'fulfilled' ? storageOutcome.value : null;
 
-  const serverResult = serverPayload.result;
-  const msg = String(serverPayload.msg || serverPayload.message || '').trim();
-  const hasServerUrl = typeof serverResult === 'string' && /^https?:\/\//i.test(serverResult.trim());
-  const isServerOk = hasServerUrl || /^ok$/i.test(msg);
-
-  if (isServerOk) {
-    if (storage && isByseStorageFull(storage)) {
+  if (!serverPayload || typeof serverPayload !== 'object') {
+    if (serverRes.status === 507 || (storage && isByseStorageFull(storage))) {
       if (hosterConfig.id) {
         _accountCooldowns.markFailure({ hoster: 'byse.sx', accountId: hosterConfig.id, mode: 'storage-exhausted' });
       }
       return { status: 'warn', message: 'Speicher voll - Account pausiert', storage };
     }
+    return { status: 'error', message: `API lieferte kein gültiges JSON (HTTP ${serverRes.status})`, storage };
+  }
+
+  const msg = String(serverPayload.msg || serverPayload.message || '').trim();
+  const apiStatus = Number(serverPayload.status || 0);
+  const effectiveStatus = apiStatus >= 400 ? apiStatus : (serverRes.status >= 400 ? serverRes.status : apiStatus);
+  const storageExhausted = effectiveStatus === 507
+    || isStorageExhaustedMessage(msg)
+    || Boolean(storage && isByseStorageFull(storage));
+
+  if (storageExhausted) {
+    if (hosterConfig.id) {
+      _accountCooldowns.markFailure({ hoster: 'byse.sx', accountId: hosterConfig.id, mode: 'storage-exhausted' });
+    }
+    return { status: 'warn', message: 'Speicher voll - Account pausiert', storage };
+  }
+
+  const serverUrl = extractHealthUploadServerUrl(serverPayload, apiBase);
+  const hasServerUrl = Boolean(serverUrl);
+  const isHttpOk = serverRes.status >= 200 && serverRes.status < 300;
+  const isApiError = effectiveStatus >= 400 || serverPayload.success === false;
+  const isServerOk = isHttpOk && !isApiError && (hasServerUrl || /^ok$/i.test(msg));
+
+  if (isServerOk) {
     if (storage && hosterConfig.id) {
       await _accountCooldowns.reenableIfFreeSpace('byse.sx', hosterConfig.id, () => true);
     }
@@ -3520,50 +4172,54 @@ async function checkByseHealth(hosterConfig) {
     return { status: 'error', message: msg, storage };
   }
 
-  return { status: 'error', message: 'API Key ungültig oder Server nicht erreichbar', storage };
+  return {
+    status: 'error',
+    message: effectiveStatus >= 400
+      ? `API-Fehler (HTTP ${effectiveStatus})`
+      : 'API Key ungültig oder Server nicht erreichbar',
+    storage
+  };
 }
 
-async function checkClouddropHealth(hosterConfig) {
+async function checkClouddropHealth(hosterConfig, options = {}) {
+  const signal = options.signal;
+  if (signal?.aborted) throw createHealthAbortError();
   const apiKey = hosterConfig && hosterConfig.apiKey
     ? String(hosterConfig.apiKey).trim()
     : '';
   if (!apiKey) return { status: 'error', message: 'API Key fehlt' };
   try {
     const uploader = new ClouddropUploader(apiKey);
-    await uploader.checkAuth();
+    await uploader.checkAuth(signal);
     return { status: 'ok', message: 'API Key gültig' };
   } catch (err) {
+    if (signal?.aborted) throw createHealthAbortError();
     return { status: 'error', message: err && err.message ? err.message : 'Clouddrop Auth fehlgeschlagen' };
   }
 }
 
-// requestedChecks can be:
-// - array of strings (hoster names) for legacy/all-accounts check
-// - array of { hoster, accountId } for specific account checks
 async function runHosterHealthCheck(config, requestedChecks, onResult = null) {
   const allowed = ['doodstream.com', 'vidmoly.me', 'voe.sx', 'byse.sx', 'clouddrop.cc'];
+  const hostersMap = config && config.hosters && typeof config.hosters === 'object' ? config.hosters : {};
 
-  // Normalize input to [{ hoster, accountId? }]
   let checks;
   if (!Array.isArray(requestedChecks) || requestedChecks.length === 0) {
-    // Check all accounts for all hosters
     checks = [];
     for (const name of allowed) {
-      const accounts = config.hosters[name];
+      const accounts = hostersMap[name];
       if (Array.isArray(accounts)) {
         for (const acc of accounts) {
-          if (hosterAccountHasCreds(name, acc)) checks.push({ hoster: name, accountId: acc.id });
+          if (acc && acc.enabled !== false && hosterAccountHasCreds(name, acc)) checks.push({ hoster: name, accountId: acc.id });
         }
       }
     }
   } else if (typeof requestedChecks[0] === 'string') {
-    // Legacy: array of hoster names — check all accounts for each
     checks = [];
     for (const name of requestedChecks) {
-      const accounts = config.hosters[name];
+      const accounts = hostersMap[name];
       if (Array.isArray(accounts)) {
         for (const acc of accounts) {
-          if (hosterAccountHasCreds(name, acc)) checks.push({ hoster: name, accountId: acc.id });
+          if (acc && acc.enabled !== false && hosterAccountHasCreds(name, acc)) checks.push({ hoster: name, accountId: acc.id });
         }
       }
     }
@@ -3592,8 +4248,8 @@ async function runHosterHealthCheck(config, requestedChecks, onResult = null) {
     if (!allowed.includes(hoster)) {
       return { hoster, accountId, status: 'skipped', message: 'Kein Health-Check für diesen Hoster' };
     }
-    const accounts = config.hosters[hoster];
-    const hosterConfig = Array.isArray(accounts) ? accounts.find(a => a.id === accountId) : null;
+    const accounts = hostersMap[hoster];
+    const hosterConfig = Array.isArray(accounts) ? accounts.find(a => a && a.id === accountId) : null;
     try {
       const result = await _dispatchHealthCheck(hoster, hosterConfig, otp || '', {
         requestNewOtp: requestNewOtp === true
@@ -3609,15 +4265,22 @@ async function runHosterHealthCheck(config, requestedChecks, onResult = null) {
     if (!groups.has(c.hoster)) groups.set(c.hoster, []);
     groups.get(c.hoster).push(c);
   }
-  const groupResults = await Promise.all(Array.from(groups.values()).map(async (group) => {
-    const out = [];
-    for (const c of group) {
-      const result = await runOne(c);
-      out.push(result);
-      if (typeof onResult === 'function') {
-        try { onResult(result); } catch {}
+  const PARALLEL_API_HEALTH_HOSTERS = new Set(['byse.sx', 'clouddrop.cc']);
+  const groupResults = await Promise.all(Array.from(groups.entries()).map(async ([hoster, group]) => {
+    const out = new Array(group.length);
+    const concurrency = PARALLEL_API_HEALTH_HOSTERS.has(hoster) ? Math.min(3, group.length) : 1;
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < group.length) {
+        const index = cursor++;
+        const result = await runOne(group[index]);
+        out[index] = result;
+        if (typeof onResult === 'function') {
+          try { onResult(result); } catch {}
+        }
       }
-    }
+    };
+    await Promise.all(Array.from({ length: concurrency }, worker));
     return out;
   }));
   const indexByCheck = new Map();
@@ -3625,6 +4288,71 @@ async function runHosterHealthCheck(config, requestedChecks, onResult = null) {
   const results = checks.map(c => indexByCheck.get(`${c.hoster}|${c.accountId || ''}`));
 
   return { checkedAt: new Date().toISOString(), results };
+}
+
+function clampWindowToDisplayWorkArea(win) {
+  if (!win || win.isDestroyed() || win.isMinimized() || win.isMaximized() || win.isFullScreen()) return;
+  try {
+    const bounds = win.getBounds();
+    const display = screen.getDisplayMatching(bounds) || screen.getPrimaryDisplay();
+    const area = display && display.workArea;
+    if (!area) return;
+    const resizable = typeof win.isResizable === 'function' ? win.isResizable() : true;
+    const width = resizable ? Math.min(bounds.width, area.width) : bounds.width;
+    const height = resizable ? Math.min(bounds.height, area.height) : bounds.height;
+    const maxX = Math.max(area.x, area.x + area.width - width);
+    const maxY = Math.max(area.y, area.y + area.height - height);
+    const x = Math.min(Math.max(bounds.x, area.x), maxX);
+    const y = Math.min(Math.max(bounds.y, area.y), maxY);
+    if (x !== bounds.x || y !== bounds.y || width !== bounds.width || height !== bounds.height) {
+      win.setBounds({ x, y, width, height });
+    }
+  } catch {}
+}
+
+function acquireUploadPowerSaveBlocker() {
+  if (_uploadPowerSaveBlockerId !== null) return;
+  try {
+    if (powerSaveBlocker && typeof powerSaveBlocker.start === 'function') {
+      _uploadPowerSaveBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+    }
+  } catch {
+    _uploadPowerSaveBlockerId = null;
+  }
+}
+
+function releaseUploadPowerSaveBlocker() {
+  if (_uploadPowerSaveBlockerId === null) return;
+  const id = _uploadPowerSaveBlockerId;
+  _uploadPowerSaveBlockerId = null;
+  try {
+    if (powerSaveBlocker && typeof powerSaveBlocker.stop === 'function') {
+      if (typeof powerSaveBlocker.isStarted !== 'function' || powerSaveBlocker.isStarted(id)) {
+        powerSaveBlocker.stop(id);
+      }
+    }
+  } catch {}
+}
+
+function handleDisplayMetricsChange() {
+  if (quitTeardownStarted) return;
+  clampWindowToDisplayWorkArea(mainWindow);
+  clampWindowToDisplayWorkArea(dropTargetWindow);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    void settleWindowContentAfterShow(mainWindow);
+  }
+}
+
+function ensureStatisticsReady() {
+  if (!statisticsReady) {
+    statisticsReady = Promise.resolve()
+      .then(() => uploadStatistics.init(() => configStore.loadHistory()))
+      .catch((error) => {
+        statisticsReady = null;
+        throw error;
+      });
+  }
+  return statisticsReady;
 }
 
 async function settleWindowContentAfterShow(window) {
@@ -3750,6 +4478,7 @@ function createWindow() {
   });
 
   mainWindow.webContents.setBackgroundThrottling(false);
+  attachWindowNavigationGuards(mainWindow, ONLINE_BACKUP_RENDERER_URL);
   const shownWindow = mainWindow;
   mainWindow.once('show', () => {
     setTimeout(() => { void settleWindowContentAfterShow(shownWindow); }, 250);
@@ -3796,7 +4525,7 @@ function createWindow() {
           if (diagnosticWindow.isDestroyed()) break;
           if (choice.response === 0) {
             const exported = await createSupportBundle();
-            if (exported.error) await dialog.showMessageBox(diagnosticWindow, { type: 'error', message: shellText('Diagnose-Paket konnte nicht gespeichert werden.', 'Could not save diagnostics package.') });
+            if (exported.error && !diagnosticWindow.isDestroyed()) await dialog.showMessageBox(diagnosticWindow, { type: 'error', message: shellText('Diagnose-Paket konnte nicht gespeichert werden.', 'Could not save diagnostics package.') });
             continue;
           }
           if (choice.response === 1) diagnosticWindow.webContents.reload();
@@ -3955,8 +4684,7 @@ app.whenReady().then(async () => {
   await configStore.init().catch(error => logError(`config load failed: ${error?.code || error?.message || error}`));
   void _refreshMddProxyInfoAsync();
   void sweepStaleUpdateDirs();
-  statisticsReady = uploadStatistics.init(() => configStore.loadHistory());
-  await statisticsReady.catch(error => debugLog(`statistics init failed: ${error.message}`));
+  await ensureStatisticsReady().catch(error => debugLog(`statistics init failed: ${error.message}`));
   statisticsTimer = setInterval(() => { void uploadStatistics.flush().catch(error => debugLog(`statistics save failed: ${error.message}`)); }, 30000);
   statisticsTimer.unref();
   startupDiagnostics.write('application-ready', { hardwareAcceleration: app.isHardwareAccelerationEnabled(), gpuFeatures: app.getGPUFeatureStatus() });
@@ -4043,11 +4771,30 @@ app.whenReady().then(async () => {
   updateCheckInterval = setInterval(() => { void runAutomaticUpdateCheck(true); }, 5 * 60 * 1000);
   updateCheckInterval.unref?.();
   try {
+    screen?.on?.('display-metrics-changed', handleDisplayMetricsChange);
+    screen?.on?.('display-removed', handleDisplayMetricsChange);
+  } catch {}
+  try {
     powerMonitor?.on?.('resume', () => {
-      if (quitTeardownStarted || closeFlushRequested || !cloudDropBridgeStarted) return;
-      logCloudDropBridge('info', 'System aus Standby zurückgekehrt, stelle Bridge-Verbindung wieder her');
+      if (quitTeardownStarted || closeFlushRequested) return;
+      if (cloudDropBridgeStarted) {
+        logCloudDropBridge('info', 'System aus Standby zurückgekehrt, stelle Bridge-Verbindung wieder her');
+        try {
+          cloudDropBridge.nudgeReconnect({ abortInFlightPoll: true, reason: 'power-resume' });
+        } catch {}
+      }
       try {
-        cloudDropBridge.nudgeReconnect({ abortInFlightPoll: true, reason: 'power-resume' });
+        if (folderMonitor.running && !isAutomationPaused()) {
+          void folderMonitor.scan({ emitFiles: true, trigger: 'reconnect' }).catch(error => {
+            debugLog(`folder-monitor resume scan failed: ${error.message}`);
+          });
+        }
+      } catch {}
+      try {
+        const clStatus = cloudLogSync.status?.();
+        if (clStatus?.enabled === true && !cloudLogSync.retryBlocked && typeof cloudLogSync.schedule === 'function') {
+          cloudLogSync.schedule(1000);
+        }
       } catch {}
     });
   } catch {}
@@ -4068,16 +4815,24 @@ app.on('before-quit', (event) => {
     requestClosePreparation();
     return;
   }
+  try { _quitAbortController.abort(); } catch {}
   stopCloudDropBridge();
 });
 
 app.on('will-quit', () => {
   if (quitTeardownStarted) return;
   quitTeardownStarted = true;
+  try { _quitAbortController.abort(); } catch {}
+  clearShutdownTimer();
+  releaseUploadPowerSaveBlocker();
+  try { screen?.removeListener?.('display-metrics-changed', handleDisplayMetricsChange); } catch {}
+  try { screen?.removeListener?.('display-removed', handleDisplayMetricsChange); } catch {}
   stopCloudDropBridge();
   rejectPendingCloudDropBridgeEnqueues('Anwendung wird beendet');
   try { _activeMegaProxyTestController?.abort(); } catch {}
   _activeMegaProxyTestController = null;
+  try { _activeMegaResolveLinksController?.abort(); } catch {}
+  _activeMegaResolveLinksController = null;
   try { _gcObserver?.disconnect?.(); } catch {}
   if (_driftInterval) {
     clearInterval(_driftInterval);
@@ -4096,16 +4851,29 @@ app.on('will-quit', () => {
   folderMonitorRendererReadyGeneration = null;
   if (updateCheckInterval) clearInterval(updateCheckInterval);
   updateCheckInterval = null;
+  const stalePreparedUpdate = preparedUpdate;
   const pendingUpdateToLaunch = preparedUpdate && updateQuitPending && closeFlushApproved && !preparedUpdateLaunchStarted
     ? preparedUpdate
     : null;
   preparedUpdate = null;
   updateQuitPending = false;
+  if (!pendingUpdateToLaunch) {
+    try { abortUpdate(); } catch {}
+    if (stalePreparedUpdate) {
+      try { void cleanupPreparedUpdate(stalePreparedUpdate); } catch {}
+    }
+  }
   if (uploadManager) {
     try { uploadManager.cancel(); } catch {}
     try { uploadManager.dispose?.(); } catch {}
   }
-  try { void destroySharedMegaProxyManager(); } catch {}
+  try { void destroySharedMegaProxyManager({ forceClose: true }); } catch {}
+  try { void megaDownloader.closeDirectAgent?.(); } catch {}
+  try { void megaDownloader.teardownMegaWorkers?.(); } catch {}
+  try { void megaDownloader.teardownCryptoWorkerPool?.(); } catch {}
+  try { void megaDownloader.teardownSparseWorker?.(); } catch {}
+  try { void clouddropLease.shutdownLeasePool?.(); } catch {}
+  try { void _webhookDispatcher?.close?.(); } catch {}
   try { _accountCooldowns.dispose?.(); } catch {}
   try { stopFolderMonitor(); } catch {}
   try { destroyDropTargetWindow(); } catch {}
@@ -4169,8 +4937,9 @@ ipcMain.handle('cloud-log:backfill', async event => {
   if (!isTrustedOnlineBackupIpcEvent(event)) return { ok: false, errorCode: 'ACCESS_DENIED' };
   assertConfigWriteAllowed();
   try {
+    await flushUploadLogDurably();
     await Promise.all([...cloudLogWrites]);
-    const result = await cloudLogSync.backfill(_cachedUploadLogTarget?.path || getLogFilePath());
+    const result = await cloudLogSync.backfill(getEffectiveUploadLogPath());
     return { ok: true, result, status: cloudLogSync.status() };
   } catch (error) {
     const allowed = ['CONNECTION_REQUIRED', 'LOG_NOT_FOUND', 'LOG_READ_FAILED', 'LOG_TOO_LARGE', 'LOCAL_WRITE_FAILED', 'BACKFILL_CANCELED'];
@@ -4271,38 +5040,215 @@ ipcMain.on('clouddrop-bridge:enqueue-reply', (event, payload) => {
   pending.resolve(data);
 });
 
+function isPlainObject(value) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function validateIncomingHosters(hosters) {
+  if (!isPlainObject(hosters)) {
+    return { ok: false, error: 'Ungültige Account-Konfiguration' };
+  }
+  for (const list of Object.values(hosters)) {
+    if (!Array.isArray(list)) {
+      return { ok: false, error: 'Ungültige Account-Liste in der Konfiguration' };
+    }
+    for (const acc of list) {
+      if (!isPlainObject(acc)) {
+        return { ok: false, error: 'Ungültiger Account-Eintrag in der Konfiguration' };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+function clampFiniteInt(val, fallback, min, max) {
+  if (val === undefined || val === null || (typeof val === 'string' && val.trim() === '')) return fallback;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function clampFiniteNumber(val, fallback, min, max) {
+  if (val === undefined || val === null || (typeof val === 'string' && val.trim() === '')) return fallback;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function normalizeHosterSettingsEntry(entry) {
+  if (!isPlainObject(entry)) return null;
+  return {
+    ...entry,
+    retries: clampFiniteInt(entry.retries, 3, 0, 500),
+    parallelCount: clampFiniteInt(entry.parallelCount, 2, 1, 100),
+    maxSpeedKbs: clampFiniteInt(entry.maxSpeedKbs, 0, 0, 100000000),
+    restartBelowKbs: clampFiniteInt(entry.restartBelowKbs, 0, 0, 100000000),
+    timeIntervalSec: clampFiniteInt(entry.timeIntervalSec, 0, 0, 86400),
+    maxSizeMb: clampFiniteNumber(entry.maxSizeMb, 0, 0, 10485760)
+  };
+}
+
+function validateAndNormalizeIncomingHosterSettings(hosterSettings) {
+  if (!isPlainObject(hosterSettings)) {
+    return { ok: false, error: 'Ungültige Hoster-Einstellungen' };
+  }
+  const normalized = {};
+  for (const [hoster, entry] of Object.entries(hosterSettings)) {
+    const clean = normalizeHosterSettingsEntry(entry);
+    if (!clean) {
+      return { ok: false, error: 'Ungültige Hoster-Einstellungen' };
+    }
+    normalized[hoster] = clean;
+  }
+  return { ok: true, value: normalized };
+}
+
+function _accountCredentialSignature(acc) {
+  if (!acc || typeof acc !== 'object') return '';
+  return [
+    String(acc.authType || ''),
+    String(acc.username || ''),
+    String(acc.password || ''),
+    String(acc.apiKey || ''),
+    acc.enabled === false ? '0' : '1'
+  ].join('\0');
+}
+
+function invalidateDoodstreamAccountSessions(hostersMap, accountId = null) {
+  const list = Array.isArray(hostersMap?.['doodstream.com']) ? hostersMap['doodstream.com'] : [];
+  for (const acc of list) {
+    if (!acc || typeof acc !== 'object') continue;
+    if (accountId !== null && acc.id !== accountId) continue;
+    if (acc.username && acc.password) {
+      try { doodstreamHealthCoordinator.invalidate(acc.username, acc.password); } catch {}
+    }
+  }
+}
+
+function reconcileSessionAccountOverrides(pools) {
+  for (const [hoster, overrideAcc] of Array.from(_sessionAccountOverrides.entries())) {
+    const list = Array.isArray(pools?.[hoster]) ? pools[hoster] : [];
+    const live = list.find(a => a && a.id === overrideAcc?.id);
+    if (!live || _accountCooldowns.isExcluded(hoster, live.id)) {
+      _sessionAccountOverrides.delete(hoster);
+    } else {
+      _sessionAccountOverrides.set(hoster, live);
+    }
+  }
+}
+
+function reconcileChangedAccountsState(prevHosters, nextConfig) {
+  const nextHosters = nextConfig && isPlainObject(nextConfig.hosters) ? nextConfig.hosters : {};
+  const nextPools = buildAccountPools(nextConfig);
+  const allHosters = new Set([...Object.keys(prevHosters || {}), ...Object.keys(nextHosters)]);
+  for (const hoster of allHosters) {
+    const prevList = Array.isArray(prevHosters?.[hoster]) ? prevHosters[hoster] : [];
+    const nextList = Array.isArray(nextHosters[hoster]) ? nextHosters[hoster] : [];
+    const nextById = new Map();
+    for (const acc of nextList) {
+      if (acc && acc.id) nextById.set(acc.id, acc);
+    }
+    for (const prevAcc of prevList) {
+      if (!prevAcc || !prevAcc.id) continue;
+      const nextAcc = nextById.get(prevAcc.id);
+      const removed = !nextAcc;
+      const disabled = Boolean(nextAcc && nextAcc.enabled === false);
+      const credsChanged = Boolean(nextAcc && _accountCredentialSignature(prevAcc) !== _accountCredentialSignature(nextAcc));
+      if (removed || disabled || credsChanged) {
+        _accountCooldowns.reset(hoster, prevAcc.id);
+        if (hoster === 'byse.sx') clearByseStorageCache(prevAcc.id);
+        if (hoster === 'voe.sx') clearVoeStorageCache(prevAcc.id);
+        if (hoster === 'doodstream.com' && prevAcc.username && prevAcc.password) {
+          try { doodstreamHealthCoordinator.invalidate(prevAcc.username, prevAcc.password); } catch {}
+        }
+        if (uploadManager && typeof uploadManager.clearFailedAccount === 'function') {
+          try { uploadManager.clearFailedAccount(hoster, prevAcc.id); } catch {}
+        }
+      }
+    }
+  }
+  reconcileSessionAccountOverrides(nextPools);
+  if (uploadManager && uploadManager._accountOverrides instanceof Map) {
+    for (const [hoster, overrideAcc] of Array.from(uploadManager._accountOverrides.entries())) {
+      const list = Array.isArray(nextPools[hoster]) ? nextPools[hoster] : [];
+      const live = list.find(a => a && a.id === overrideAcc?.id);
+      if (!live || _accountCooldowns.isExcluded(hoster, live.id)) {
+        uploadManager._accountOverrides.delete(hoster);
+      } else {
+        uploadManager._accountOverrides.set(hoster, live);
+      }
+    }
+  }
+  return nextPools;
+}
+
 ipcMain.handle('save-config', async (_event, config) => {
   assertConfigWriteAllowed();
-  if (config?.globalSettings && typeof config.globalSettings === 'object') {
+  if (!isPlainObject(config)) {
+    return { ok: false, error: 'Ungültige Konfiguration' };
+  }
+  if (Object.prototype.hasOwnProperty.call(config, 'hosters') && config.hosters !== undefined) {
+    const hostersCheck = validateIncomingHosters(config.hosters);
+    if (!hostersCheck.ok) return hostersCheck;
+  }
+  let normalizedHosterSettings = null;
+  if (Object.prototype.hasOwnProperty.call(config, 'hosterSettings') && config.hosterSettings !== undefined) {
+    const hsCheck = validateAndNormalizeIncomingHosterSettings(config.hosterSettings);
+    if (!hsCheck.ok) return hsCheck;
+    normalizedHosterSettings = hsCheck.value;
+  }
+  if (Object.prototype.hasOwnProperty.call(config, 'globalSettings') && config.globalSettings !== undefined) {
+    if (!isPlainObject(config.globalSettings)) {
+      return { ok: false, error: 'Ungültige globale Einstellungen' };
+    }
+    if (Object.prototype.hasOwnProperty.call(config.globalSettings, 'folderMonitor') && config.globalSettings.folderMonitor !== undefined && !isPlainObject(config.globalSettings.folderMonitor)) {
+      return { ok: false, error: 'Ungültige Ordnerüberwachungs-Einstellungen' };
+    }
     const webhookCheck = validateIncomingWebhookUrl(config.globalSettings);
     if (!webhookCheck.ok) {
       return { ok: false, error: webhookCheck.error };
+    }
+    const bridgeUrlCheck = validateIncomingCloudDropBridgeBaseUrl(config.globalSettings.mega);
+    if (!bridgeUrlCheck.ok) {
+      return { ok: false, error: bridgeUrlCheck.error };
     }
     const proxyCheck = validateIncomingMegaProxyReplacement(config.globalSettings.mega);
     if (!proxyCheck.ok) {
       return { ok: false, error: proxyCheck.error, code: proxyCheck.code, invalidCount: proxyCheck.invalidCount };
     }
+    const initialLogPath = String(configStore.getGlobalSetting('logFilePath') || '').trim();
+    if (Object.prototype.hasOwnProperty.call(config.globalSettings, 'logFilePath') && String(config.globalSettings.logFilePath || '').trim() !== initialLogPath) {
+      const logPathCheck = await validateUploadLogPath(config.globalSettings.logFilePath);
+      if (!logPathCheck.ok) {
+        return { ok: false, error: logPathCheck.error };
+      }
+    }
   }
   let prevMega = null;
+  let prevHosters = {};
   let prevActiveHostersKey = '';
   try {
-    prevActiveHostersKey = getCloudDropBridgeAvailableHosters(configStore.load()).join(',');
+    const existingCfg = configStore.load();
+    prevHosters = existingCfg.hosters || {};
+    prevActiveHostersKey = getCloudDropBridgeAvailableHosters(existingCfg).join(',');
   } catch {}
   await configStore.save((current) => {
     const existingGlobal = current.globalSettings || {};
     prevMega = existingGlobal.mega ? { ...existingGlobal.mega } : null;
     const next = {};
-    if (config?.hosters) next.hosters = config.hosters;
-    if (config?.hosterSettings) next.hosterSettings = config.hosterSettings;
-    if (config?.globalSettings && typeof config.globalSettings === 'object') {
+    if (config.hosters !== undefined) next.hosters = config.hosters;
+    if (normalizedHosterSettings !== null) next.hosterSettings = normalizedHosterSettings;
+    if (isPlainObject(config.globalSettings)) {
       const currentFolderMonitor = existingGlobal.folderMonitor || {};
-      const incomingFolderMonitor = config.globalSettings.folderMonitor || {};
+      const incomingFolderMonitor = isPlainObject(config.globalSettings.folderMonitor) ? config.globalSettings.folderMonitor : {};
       next.globalSettings = {
         ...existingGlobal,
         ...config.globalSettings,
         speedUnits: 'decimal',
         pendingQueue: existingGlobal.pendingQueue ?? null,
         uploadRecovery: existingGlobal.uploadRecovery ?? null,
+        lastBrowseDirectory: existingGlobal.lastBrowseDirectory || '',
+        historyRetention: existingGlobal.historyRetention || 'all',
         cloudLogSync: existingGlobal.cloudLogSync,
         mega: configStore._normalizeMegaSettings(
           prepareIncomingMegaSettings(config.globalSettings.mega, existingGlobal.mega),
@@ -4321,63 +5267,60 @@ ipcMain.handle('save-config', async (_event, config) => {
   const nextConfig = configStore.load();
   const nextGlobal = nextConfig.globalSettings;
   const nextActiveHostersKey = getCloudDropBridgeAvailableHosters(nextConfig).join(',');
+  const nextPools = reconcileChangedAccountsState(prevHosters, nextConfig);
   notifyUploadManagerMegaSettingsChanged(prevMega, nextGlobal);
   reconfigureCloudDropBridge();
   if (nextActiveHostersKey !== prevActiveHostersKey) {
+    cloudDropBridge.notifyHostersChanged?.({ forceLocalHosters: true });
     emitCloudDropBridgeHostersUpdated('accounts');
   }
-  if (config && config.globalSettings) _invalidateLogSettings(nextGlobal);
+  if (isPlainObject(config.globalSettings)) _invalidateLogSettings(nextGlobal);
   try {
-    if (config && config.globalSettings && Object.prototype.hasOwnProperty.call(config.globalSettings, 'logVerbose')) {
+    if (isPlainObject(config.globalSettings) && Object.prototype.hasOwnProperty.call(config.globalSettings, 'logVerbose')) {
       setLogVerbose(!!config.globalSettings.logVerbose);
     }
   } catch {}
-  // If a batch is running and some accounts got marked failed before any
-  // fallback existed, re-resolve now — the user may have just added one.
-  // Without this re-probe, those accounts stay stuck with no override until
-  // the app restarts, and every subsequent job wastes an attempt on them.
+  if (uploadManager && typeof uploadManager.updateAccountPools === 'function') {
+    try {
+      uploadManager.updateAccountPools(nextPools);
+    } catch (err) {
+      debugLog(`save-config pool refresh failed: ${err && err.message ? err.message : err}`);
+    }
+  }
   if (uploadManager && typeof uploadManager.getFailedAccountKeys === 'function') {
     try {
-      const cfg = configStore.load();
       const keys = uploadManager.getFailedAccountKeys();
       for (const key of keys) {
         const sep = key.indexOf(':');
         if (sep < 0) continue;
         const hoster = key.slice(0, sep);
         const failedAccountId = key.slice(sep + 1);
-        const fallback = getNextFallbackAccount(cfg, hoster, failedAccountId);
+        const fallback = getNextFallbackAccount(nextConfig, hoster, failedAccountId);
         if (fallback) {
-          rotLog(`main: config-updated → late fallback ${fallback.id} for ${hoster} (was stuck on ${failedAccountId})`);
+          rotLog(`main: config-updated -> late fallback ${fallback.id} for ${hoster} (was stuck on ${failedAccountId})`);
           uploadManager.switchAccount(hoster, fallback);
           _sessionAccountOverrides.set(hoster, fallback);
           safeSend('account-switched', {
-              hoster, fromAccountId: failedAccountId, toAccountId: fallback.id
-            });
+            hoster, fromAccountId: failedAccountId, toAccountId: fallback.id
+          });
         }
       }
     } catch (err) {
       debugLog(`save-config re-resolve failed: ${err && err.message ? err.message : err}`);
     }
   }
-  if (uploadManager && typeof uploadManager.updateAccountPools === 'function') {
-    try {
-      uploadManager.updateAccountPools(buildAccountPools(configStore.load()));
-    } catch (err) {
-      debugLog(`save-config pool refresh failed: ${err && err.message ? err.message : err}`);
-    }
-  }
   return true;
 });
 
 ipcMain.handle('get-statistics', async (_event, range) => {
-  await statisticsReady;
-  return uploadStatistics.snapshot(range);
+  await ensureStatisticsReady();
+  return uploadStatistics.snapshot(range || 'session');
 });
 
 ipcMain.handle('reset-statistics', async (_event, scope) => {
   assertConfigWriteAllowed();
-  await statisticsReady;
-  await uploadStatistics.reset(scope);
+  await ensureStatisticsReady();
+  await uploadStatistics.reset(scope || 'all');
   return true;
 });
 
@@ -4399,7 +5342,7 @@ ipcMain.handle('save-text-file', async (_event, defaultName, content, filters) =
   const safeFilters = Array.isArray(filters) && filters.length
     ? filters
     : [{ name: 'Textdatei', extensions: ['txt', 'csv', 'log'] }];
-  const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+  const { canceled, filePath } = await dialog.showSaveDialog(getActiveDialogWindow(), {
     title: shellText('Speichern unter', 'Save as'),
     defaultPath: safeName,
     filters: safeFilters
@@ -4415,7 +5358,7 @@ ipcMain.handle('export-history', async (_event, format) => {
   const rows = flattenHistoryForExport(history);
   const datePrefix = new Date().toISOString().slice(0, 10);
 
-  const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+  const { canceled, filePath } = await dialog.showSaveDialog(getActiveDialogWindow(), {
     title: shellText('Upload-Verlauf exportieren', 'Export upload history'),
     defaultPath: `upload-history-${datePrefix}.${normalizedFormat}`,
     filters: normalizedFormat === 'json'
@@ -4447,12 +5390,14 @@ ipcMain.handle('export-history', async (_event, format) => {
 });
 
 ipcMain.handle('run-health-check', async (event, payload) => {
-  const config = configStore.load();
+  const hostersMap = typeof configStore.getHosters === 'function'
+    ? configStore.getHosters()
+    : (configStore.load().hosters || {});
   const hosters = payload && Array.isArray(payload.hosters) ? payload.hosters : [];
   const requestId = typeof payload?.requestId === 'string' && /^[A-Za-z0-9_-]{1,80}$/u.test(payload.requestId)
     ? payload.requestId
     : null;
-  return runHosterHealthCheck(config, hosters, requestId ? (result) => {
+  return runHosterHealthCheck({ hosters: hostersMap }, hosters, requestId ? (result) => {
     if (!event.sender.isDestroyed()) {
       event.sender.send('health-check:result', {
         requestId,
@@ -4490,23 +5435,20 @@ ipcMain.handle('validate-credentials', async (_event, payload) => {
 });
 
 async function _dispatchHealthCheck(hoster, hosterConfig, otp, options = {}) {
-  // Mirrors the per-hoster switch in runHosterHealthCheck so both code paths
-  // (batch check by accountId and ephemeral validate) go through identical
-  // checkers + timeout wrappers and surface identical result shapes.
   if (hoster === 'doodstream.com') {
-    return withTimeout(checkDoodstreamHealth(hosterConfig, otp, options), HEALTH_CHECK_TIMEOUT, 'Doodstream-Check');
+    return withTimeout(signal => checkDoodstreamHealth(hosterConfig, otp, { ...options, signal }), HEALTH_CHECK_TIMEOUT, 'Doodstream-Check');
   }
   if (hoster === 'vidmoly.me') {
-    return withTimeout(checkVidmolyHealth(hosterConfig), HEALTH_CHECK_TIMEOUT, 'Vidmoly-Check');
+    return withTimeout(signal => checkVidmolyHealth(hosterConfig, { signal }), HEALTH_CHECK_TIMEOUT, 'Vidmoly-Check');
   }
   if (hoster === 'voe.sx') {
-    return withTimeout(checkVoeHealth(hosterConfig), HEALTH_CHECK_TIMEOUT, 'VOE-Check');
+    return withTimeout(signal => checkVoeHealth(hosterConfig, { signal }), HEALTH_CHECK_TIMEOUT, 'VOE-Check');
   }
   if (hoster === 'byse.sx') {
-    return withTimeout(checkByseHealth(hosterConfig), HEALTH_CHECK_TIMEOUT, 'Byse-Check');
+    return withTimeout(signal => checkByseHealth(hosterConfig, { signal }), HEALTH_CHECK_TIMEOUT, 'Byse-Check');
   }
   if (hoster === 'clouddrop.cc') {
-    return withTimeout(checkClouddropHealth(hosterConfig), HEALTH_CHECK_TIMEOUT, 'Clouddrop-Check');
+    return withTimeout(signal => checkClouddropHealth(hosterConfig, { signal }), HEALTH_CHECK_TIMEOUT, 'Clouddrop-Check');
   }
   return { status: 'skipped', message: 'Kein Health-Check für diesen Hoster' };
 }
@@ -4548,7 +5490,7 @@ async function rememberUploadBrowseDirectory(selectedPath, selectedDirectory = f
 }
 
 ipcMain.handle('select-files', async () => {
-  const result = await dialog.showOpenDialog(mainWindow, {
+  const result = await dialog.showOpenDialog(getActiveDialogWindow(), {
     defaultPath: await getUploadBrowseDirectory(),
     properties: ['openFile', 'multiSelections'],
     filters: [
@@ -4597,7 +5539,7 @@ ipcMain.handle('debug-test-upload', async () => {
 });
 
 ipcMain.handle('select-folder', async () => {
-  const result = await dialog.showOpenDialog(mainWindow, {
+  const result = await dialog.showOpenDialog(getActiveDialogWindow(), {
     defaultPath: await getUploadBrowseDirectory(),
     properties: ['openDirectory', 'multiSelections']
   });
@@ -4610,7 +5552,7 @@ ipcMain.handle('select-folder', async () => {
 });
 
 ipcMain.handle('select-folder-with-sizes', async () => {
-  const result = await dialog.showOpenDialog(mainWindow, {
+  const result = await dialog.showOpenDialog(getActiveDialogWindow(), {
     defaultPath: await getUploadBrowseDirectory(),
     properties: ['openDirectory', 'multiSelections']
   });
@@ -4619,10 +5561,11 @@ ipcMain.handle('select-folder-with-sizes', async () => {
 
   const files = [];
   for (const folder of result.filePaths) files.push(...await walkFolderAsync(folder));
-  return files.length > 0 ? files : null;
+  return files;
 });
 
 ipcMain.handle('resolve-folder-files', async (_event, folderPath) => {
+  if (typeof folderPath !== 'string' || !folderPath.trim()) return [];
   return walkFolderAsync(folderPath);
 });
 
@@ -4631,7 +5574,7 @@ ipcMain.handle('export-session-report', async (_event, format) => {
   const normalizedFormat = String(format || 'csv').toLowerCase() === 'json' ? 'json' : 'csv';
   const report = buildSessionReport(lastSessionSummary);
   const datePrefix = new Date().toISOString().slice(0, 10);
-  const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+  const { canceled, filePath } = await dialog.showSaveDialog(getActiveDialogWindow(), {
     title: shellText('Sitzungsbericht exportieren', 'Export session report'),
     defaultPath: `upload-session-report-${datePrefix}.${normalizedFormat}`,
     filters: normalizedFormat === 'json'
@@ -4654,6 +5597,7 @@ ipcMain.handle('get-file-sizes', async (_event, paths) => {
   const out = {};
   let i = 0;
   for (const p of paths) {
+    if (typeof p !== 'string' || !p) continue;
     try { out[p] = (await fsp.stat(p)).size; } catch { out[p] = 0; }
     if ((++i % 32) === 0) await new Promise(setImmediate);
   }
@@ -4674,6 +5618,7 @@ async function rejectPreparedUploadStart(manager, producerTracker, error, clearR
   if (uploadManager === manager) {
     uploadManager = null;
     globalThis._mhuUploadManagerRef = null;
+    releaseUploadPowerSaveBlocker();
   }
   producerTracker.finish();
   if (clearRecovery) {
@@ -4722,6 +5667,7 @@ function startPreparedUploadBatch({ manager, tasks, producerTracker, recovery, i
         _accountCooldowns.releaseExpired();
         const pausedAccounts = _accountCooldowns.activeKeys();
         _resetEventLoopDelayMetrics();
+        acquireUploadPowerSaveBlocker();
         let batchPromise;
         try {
           batchPromise = manager.startBatch(tasks, {
@@ -4751,7 +5697,11 @@ function startPreparedUploadBatch({ manager, tasks, producerTracker, recovery, i
             configStore.saveUploadRecovery(null).catch(error => debugLog(`upload recovery state could not be cleared after start failure: ${error.message}`));
             producerTracker.finish();
             if (!isAutoRetry) sendBatchWebhook(errorSummary, 0);
-            if (uploadManager === manager) { uploadManager = null; globalThis._mhuUploadManagerRef = null; }
+            if (uploadManager === manager) {
+              uploadManager = null;
+              globalThis._mhuUploadManagerRef = null;
+              releaseUploadPowerSaveBlocker();
+            }
           });
         }
         logMemorySnapshot('batch-start');
@@ -4761,6 +5711,31 @@ function startPreparedUploadBatch({ manager, tasks, producerTracker, recovery, i
       });
     });
   });
+}
+
+function getSkippedJobReason(config, hoster) {
+  const accounts = Array.isArray(config?.hosters?.[hoster]) ? config.hosters[hoster] : [];
+  const configured = accounts.filter(a => a && a.enabled !== false && hosterAccountHasCreds(hoster, a));
+  if (configured.length === 0) return 'Kein gültiger Account für diesen Hoster';
+  const excludedStates = configured
+    .map(a => _accountCooldowns.getState(hoster, a.id))
+    .filter(Boolean);
+  if (excludedStates.length === configured.length) {
+    if (excludedStates.every(state => state.mode === 'storage-exhausted')) {
+      return 'Account-Speicher voll (pausiert)';
+    }
+    return 'Alle Accounts für diesen Hoster sind pausiert';
+  }
+  return 'Kein gültiger Account für diesen Hoster';
+}
+
+function sanitizeIncomingUploadJobs(rawJobs) {
+  if (!Array.isArray(rawJobs)) return [];
+  return rawJobs.filter(j => (
+    j && typeof j === 'object' && !Array.isArray(j)
+    && typeof j.file === 'string' && j.file.trim().length > 0
+    && typeof j.hoster === 'string' && j.hoster.trim().length > 0
+  ));
 }
 
 ipcMain.handle('start-upload', async (_event, payload) => {
@@ -4773,7 +5748,7 @@ ipcMain.handle('start-upload', async (_event, payload) => {
   if (uploadManager) {
     const existingManager = uploadManager;
     const inTeardown = existingManager._hasStartedBatch === true
-      && (existingManager._acceptingAdditionalJobs === false || !existingManager.running);
+      && (existingManager._acceptingAdditionalJobs === false || !existingManager.running || existingManager.abortController?.signal?.aborted === true);
     if (!inTeardown) {
       debugLog(`start-upload: rejected (existing upload active, running=${Boolean(existingManager.running)}, acceptingAdditionalJobs=${String(existingManager._acceptingAdditionalJobs)})`);
       return { error: 'Ein Upload wird bereits ausgeführt oder abgeschlossen' };
@@ -4789,9 +5764,13 @@ ipcMain.handle('start-upload', async (_event, payload) => {
     if (!settingsImportGate.canStartUpload()) return { error: 'Einstellungen werden gerade importiert' };
   }
   const config = configStore.load();
-  const files = payload && Array.isArray(payload.files) ? payload.files : [];
-  const hosters = payload && Array.isArray(payload.hosters) ? payload.hosters : [];
-  const jobs = payload && Array.isArray(payload.jobs) ? payload.jobs : [];
+  const files = payload && Array.isArray(payload.files)
+    ? payload.files.filter(f => typeof f === 'string' && f.trim().length > 0)
+    : [];
+  const hosters = payload && Array.isArray(payload.hosters)
+    ? payload.hosters.filter(h => typeof h === 'string' && h.trim().length > 0)
+    : [];
+  const jobs = sanitizeIncomingUploadJobs(payload && payload.jobs);
   const isAutoRetry = !!(payload && payload.isAutoRetry);
   const sourceCleanupGroups = filterLocalSourceCleanupGroups(
     payload && Array.isArray(payload.sourceCleanupGroups) ? payload.sourceCleanupGroups : [],
@@ -4799,8 +5778,6 @@ ipcMain.handle('start-upload', async (_event, payload) => {
   );
   const batchPlan = summarizeBatchPlan({ files, hosters, jobs });
 
-  // At 500+ jobs JSON.stringify blew up the debug log with MB-sized lines
-  // per start-upload and added noticeable delay — log counts only.
   logMarker('BATCH START', batchPlan);
   debugLog(`start-upload: files=${batchPlan.fileCount}, hosters=${batchPlan.destinationCount}, jobs=${batchPlan.plannedUploadCount}`);
 
@@ -4810,15 +5787,14 @@ ipcMain.handle('start-upload', async (_event, payload) => {
     : buildUploadTasks(config, files, hosters, pick);
   persistRotation(pick);
 
-  // Identify jobs that were skipped (no account/credentials)
   const taskJobIds = new Set(tasks.map(t => t.jobId).filter(Boolean));
   const skippedJobs = jobs.filter(j => j.id && !taskJobIds.has(j.id)).map(j => ({
     jobId: j.id,
     file: j.file,
-    fileName: j.fileName || path.basename(j.file || ''),
+    fileName: (typeof j.fileName === 'string' && j.fileName) ? j.fileName : path.basename(j.file),
     size: Number(j.bytesTotal) || 0,
     hoster: j.hoster,
-    reason: 'Kein gültiger Account für diesen Hoster'
+    reason: getSkippedJobReason(config, j.hoster)
   }));
   if (skippedJobs.length > 0) {
     debugLog(`  skipped ${skippedJobs.length} jobs: ${skippedJobs.map(s => s.hoster).join(', ')}`);
@@ -4847,8 +5823,10 @@ ipcMain.handle('start-upload', async (_event, payload) => {
     return { started: false, taskCount: 0, skippedJobs };
   }
 
+  const accountPools = buildAccountPools(config);
+  reconcileSessionAccountOverrides(accountPools);
   const sharedMegaProxyManager = getOrCreateSharedMegaProxyManager(config.globalSettings?.mega);
-  uploadManager = new UploadManager(config.hosterSettings || {}, config.globalSettings || {}, buildAccountPools(config), {
+  const _thisManager = new UploadManager(config.hosterSettings || {}, config.globalSettings || {}, accountPools, {
     megaProxyManager: sharedMegaProxyManager,
     keepMegaProxyWarm: true,
     acquireDoodstreamSession: (task) => doodstreamHealthCoordinator.acquire({
@@ -4866,84 +5844,88 @@ ipcMain.handle('start-upload', async (_event, payload) => {
     },
     clearVoeStorageCache: (accountId) => clearVoeStorageCache(accountId)
   });
-  globalThis._mhuUploadManagerRef = uploadManager;
-  const _thisManager = uploadManager;
-  await registerAutomationCompletionJobs(_thisManager, jobs);
+  uploadManager = _thisManager;
+  globalThis._mhuUploadManagerRef = _thisManager;
 
-  await appendUploadPlanAudit(batchPlan, 'start');
-  if (isAutomationPaused()) {
-    if (uploadManager === _thisManager) { uploadManager = null; globalThis._mhuUploadManagerRef = null; }
-    return { error: 'Automatik ist pausiert' };
-  }
-
-  const recovery = {
-    id: `upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
-    startedAt: new Date().toISOString(),
-    jobIds: tasks.map(task => task.jobId).filter(Boolean)
-  };
-
-  // Pre-resolve a fallback for every hoster that has one. Lets the upload
-  // manager break out of the retry loop after a single generic failure and
-  // try the alternate account immediately, instead of hammering a probably-
-  // dead primary 5× before the account-failed event even fires. Doesn't
-  // trigger pre-job-swap (which only fires when the current account is in
-  // _failedAccounts), so jobs still start on the primary as expected.
-  const hostersInBatch = new Set(tasks.map(t => t.hoster).filter(Boolean));
-  for (const hoster of hostersInBatch) {
-    const accounts = config.hosters && config.hosters[hoster];
-    if (!Array.isArray(accounts) || accounts.length < 2) continue;
-    const primary = accounts.find(a => a && a.enabled !== false && hosterAccountHasCreds(hoster, a));
-    if (!primary) continue;
-    const next = getNextFallbackAccount(config, hoster, primary.id);
-    if (next) {
-      _sessionAccountOverrides.set(hoster, next);
-      rotLog(`main: pre-resolved fallback for ${hoster} → ${next.id} (primary ${primary.id} will try acc2 on first failure)`);
-    }
-  }
-
-  // Fresh collector for this new batch — old entries from the previous
-  // batch's jobs are dropped (user's signal for "fresh log" is starting a
-  // new upload; addJobs during a running batch keeps them).
-  _jobLogCollector.clear();
-
-  const _loggedLinkJobIds = new Set();
-  let earlySourceCleanup = null;
-  const sourceCleanup = createSourceFileCleanup({
-    fs,
-    path,
-    platform: process.platform,
-    isEnabled: () => configStore.getGlobalSetting('deleteSourceAfterSuccessfulUpload') === true,
-    audit: appendSourceCleanupAudit,
-    journal: sourceDeleteJournal,
-    onReady: (token) => { if (earlySourceCleanup) earlySourceCleanup.request(token); }
-  });
-  earlySourceCleanup = createEarlySourceCleanup({
-    cleanup: sourceCleanup,
-    prepare: async () => {
-      if (configStore.getGlobalSetting('deleteSourceAfterSuccessfulUpload') !== true) return null;
-      const durableJobIds = new Set(_loggedLinkJobIds);
-      await _thisManager._automationCompletionWriter?.flush();
-      if (!(await flushUploadLogDurably())) return null;
-      if (!_flushProgressToRendererNow()) return null;
-      const queuePersisted = await requestQueuePersist();
-      return { queuePersisted, isDurable: (job) => durableJobIds.has(job.jobId) };
-    },
-    onError: (error) => debugLog(`source-cleanup per file skipped: ${error && error.message ? error.message : error}`)
-  });
-  let sourceCleanupFingerprints;
-  try {
-    sourceCleanupFingerprints = await sourceCleanup.registerGroups(sourceCleanupGroups);
-  } catch (error) {
+  const cleanupAbortedPreparation = () => {
     if (uploadManager === _thisManager) {
       uploadManager = null;
       globalThis._mhuUploadManagerRef = null;
     }
-    return { error: `Quelldatei-Schutz konnte nicht vorbereitet werden: ${error.message}` };
-  }
-  if (isAutomationPaused()) {
-    if (uploadManager === _thisManager) { uploadManager = null; globalThis._mhuUploadManagerRef = null; }
-    try { await configStore.saveUploadRecovery(null); } catch (error) { debugLog(`upload recovery state could not be cleared after automation pause: ${error.message}`); }
-    return { error: 'Automatik ist pausiert' };
+    try { _thisManager.dispose?.(); } catch {}
+  };
+
+  let recovery;
+  let _loggedLinkJobIds;
+  let earlySourceCleanup = null;
+  let sourceCleanup;
+  let sourceCleanupFingerprints;
+  try {
+    await registerAutomationCompletionJobs(_thisManager, jobs);
+    await appendUploadPlanAudit(batchPlan, 'start');
+    if (isAutomationPaused()) {
+      cleanupAbortedPreparation();
+      return { error: 'Automatik ist pausiert' };
+    }
+
+    recovery = {
+      id: `upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+      startedAt: new Date().toISOString(),
+      jobIds: tasks.map(task => task.jobId).filter(Boolean)
+    };
+
+    const hostersInBatch = new Set(tasks.map(t => t.hoster).filter(Boolean));
+    for (const hoster of hostersInBatch) {
+      const accounts = config.hosters && config.hosters[hoster];
+      if (!Array.isArray(accounts) || accounts.length < 2) continue;
+      const primary = accounts.find(a => a && a.enabled !== false && hosterAccountHasCreds(hoster, a));
+      if (!primary) continue;
+      const next = getNextFallbackAccount(config, hoster, primary.id);
+      if (next) {
+        _sessionAccountOverrides.set(hoster, next);
+        rotLog(`main: pre-resolved fallback for ${hoster} -> ${next.id} (primary ${primary.id} will try acc2 on first failure)`);
+      }
+    }
+
+    _jobLogCollector.clear();
+
+    _loggedLinkJobIds = new Set();
+    sourceCleanup = createSourceFileCleanup({
+      fs,
+      path,
+      platform: process.platform,
+      isEnabled: () => configStore.getGlobalSetting('deleteSourceAfterSuccessfulUpload') === true,
+      audit: appendSourceCleanupAudit,
+      journal: sourceDeleteJournal,
+      onReady: (token) => { if (earlySourceCleanup) earlySourceCleanup.request(token); }
+    });
+    earlySourceCleanup = createEarlySourceCleanup({
+      cleanup: sourceCleanup,
+      prepare: async () => {
+        if (configStore.getGlobalSetting('deleteSourceAfterSuccessfulUpload') !== true) return null;
+        const durableJobIds = new Set(_loggedLinkJobIds);
+        await _thisManager._automationCompletionWriter?.flush();
+        if (!(await flushUploadLogDurably())) return null;
+        if (!_flushProgressToRendererNow()) return null;
+        const queuePersisted = await requestQueuePersist();
+        return { queuePersisted, isDurable: (job) => durableJobIds.has(job.jobId) };
+      },
+      onError: (error) => debugLog(`source-cleanup per file skipped: ${error && error.message ? error.message : error}`)
+    });
+    try {
+      sourceCleanupFingerprints = await sourceCleanup.registerGroups(sourceCleanupGroups);
+    } catch (error) {
+      cleanupAbortedPreparation();
+      return { error: `Quelldatei-Schutz konnte nicht vorbereitet werden: ${error.message}` };
+    }
+    if (isAutomationPaused()) {
+      cleanupAbortedPreparation();
+      try { await configStore.saveUploadRecovery(null); } catch (error) { debugLog(`upload recovery state could not be cleared after automation pause: ${error.message}`); }
+      return { error: 'Automatik ist pausiert' };
+    }
+  } catch (error) {
+    cleanupAbortedPreparation();
+    return { error: error && error.message ? error.message : 'Upload konnte nicht vorbereitet werden' };
   }
   for (const skipped of skippedJobs) sourceCleanup.markSkipped(skipped.jobId);
   _thisManager.sourceFileCleanup = sourceCleanup;
@@ -5008,7 +5990,15 @@ ipcMain.handle('start-upload', async (_event, payload) => {
         _queueProgressForRenderer(progress);
       }
     },
-    onError: error => debugLog(`automation completion ledger failed: ${error.message}`)
+    onError: error => {
+      debugLog(`automation completion ledger failed: ${error.message}`);
+      if (_thisManager._automationCompletionProgress && _thisManager._automationCompletionProgress.size > 0) {
+        for (const progress of _thisManager._automationCompletionProgress.values()) {
+          _queueProgressForRenderer(progress);
+        }
+        _thisManager._automationCompletionProgress.clear();
+      }
+    }
   });
 
   uploadManager.on('statistics-transfer', ({ hoster, bytes }) => {
@@ -5076,6 +6066,9 @@ ipcMain.handle('start-upload', async (_event, payload) => {
 
   uploadManager.on('account-paused', ({ hoster, accountId, mode }) => {
     const record = _accountCooldowns.markFailure({ hoster, accountId, mode });
+    if (hoster === 'doodstream.com') {
+      try { invalidateDoodstreamAccountSessions(configStore.load().hosters, accountId); } catch {}
+    }
     if (record) rotLog(`main: account-paused ${hoster} ${accountId} mode=${record.mode} failures=${record.failures} until=${record.pausedUntil || 'manual'}`);
   });
 
@@ -5085,14 +6078,17 @@ ipcMain.handle('start-upload', async (_event, payload) => {
 
   uploadManager.on('account-failed', ({ hoster, accountId }) => {
     const cfg = configStore.load();
+    if (hoster === 'doodstream.com') {
+      invalidateDoodstreamAccountSessions(cfg.hosters, accountId);
+    }
     const fallback = getNextFallbackAccount(cfg, hoster, accountId);
     if (fallback) {
-      rotLog(`main: account-failed ${hoster} ${accountId} → resolved fallback ${fallback.id}`);
-      uploadManager.switchAccount(hoster, fallback);
+      rotLog(`main: account-failed ${hoster} ${accountId} -> resolved fallback ${fallback.id}`);
+      _thisManager.switchAccount(hoster, fallback);
       _sessionAccountOverrides.set(hoster, fallback);
       safeSend('account-switched', { hoster, fromAccountId: accountId, toAccountId: fallback.id });
     } else {
-      rotLog(`main: account-failed ${hoster} ${accountId} → NO fallback available (end of chain)`);
+      rotLog(`main: account-failed ${hoster} ${accountId} -> NO fallback available (end of chain)`);
     }
   });
 
@@ -5207,7 +6203,9 @@ ipcMain.handle('start-upload', async (_event, payload) => {
     if (uploadManager === _thisManager) {
       uploadManager = null;
       globalThis._mhuUploadManagerRef = null;
+      releaseUploadPowerSaveBlocker();
       try { _thisManager.dispose?.(); } catch {}
+      void flushRetiredMegaProxyManagers();
     } else {
       debugLog('batch-done: skipping uploadManager null-out - a newer manager replaced this one mid-await');
     }
@@ -5224,7 +6222,7 @@ ipcMain.handle('start-upload', async (_event, payload) => {
       });
     }
 
-    if (shutdownMode !== 'nothing' && webhookPromise) {
+    if (shutdownMode !== 'nothing' && webhookPromise && !fullyAborted && !closeFlushRequested && !quitTeardownStarted) {
       let webhookCapTimer = null;
       try {
         await Promise.race([
@@ -5238,7 +6236,9 @@ ipcMain.handle('start-upload', async (_event, payload) => {
       }
     }
 
-    handleShutdownAfterFinish();
+    if (!fullyAborted && !closeFlushRequested && !quitTeardownStarted) {
+      handleShutdownAfterFinish();
+    }
   });
 
   const startResult = await startPreparedUploadBatch({
@@ -5280,21 +6280,24 @@ ipcMain.handle('cancel-selected-jobs', async (_event, jobIds) => {
   return true;
 });
 
-ipcMain.handle('add-jobs-to-batch', async (_event, payload) => {
+function checkBatchAcceptingGate(batchManager) {
   if (mcpUpdate.blocksTransfers() && !mcpUpdateResuming) return { error: 'MCP-Update wird vorbereitet' };
-  if (isAutomationPaused()) {
-    return { error: 'Automatik ist pausiert' };
+  if (closeFlushRequested || quitTeardownStarted) return { error: 'Die Anwendung wird gerade beendet' };
+  if (isAutomationPaused()) return { error: 'Automatik ist pausiert' };
+  if (!batchManager || uploadManager !== batchManager || !batchManager.running) return { error: 'Kein Upload aktiv' };
+  if (batchManager.abortController?.signal?.aborted || batchManager._acceptingAdditionalJobs === false) {
+    return { ok: false, added: 0, rejected: 'batch-ending', error: 'Upload wird gerade abgeschlossen' };
   }
-  if (closeFlushRequested) return { error: 'Die Anwendung wird gerade beendet' };
-  if (!uploadManager || !uploadManager.running) {
-    return { error: 'Kein Upload aktiv' };
-  }
+  if (batchManager.isStoppingAfterActive()) return { error: 'Warteschlange angehalten' };
+  return null;
+}
+
+ipcMain.handle('add-jobs-to-batch', async (_event, payload) => {
   const batchManager = uploadManager;
-  if (batchManager.isStoppingAfterActive()) {
-    return { error: 'Warteschlange angehalten' };
-  }
+  const initialGate = checkBatchAcceptingGate(batchManager);
+  if (initialGate) return initialGate;
   const config = configStore.load();
-  const jobs = payload && Array.isArray(payload.jobs) ? payload.jobs : [];
+  const jobs = sanitizeIncomingUploadJobs(payload && payload.jobs);
   const sourceCleanupGroups = filterLocalSourceCleanupGroups(
     payload && Array.isArray(payload.sourceCleanupGroups) ? payload.sourceCleanupGroups : [],
     jobs
@@ -5305,19 +6308,12 @@ ipcMain.handle('add-jobs-to-batch', async (_event, payload) => {
   const taskJobIds = new Set(tasks.map(t => t.jobId).filter(Boolean));
   const skippedJobs = jobs
     .filter(j => j && j.id && !taskJobIds.has(j.id))
-    .map(j => ({ jobId: j.id, hoster: j.hoster, reason: 'Kein gültiger Account für diesen Hoster' }));
+    .map(j => ({ jobId: j.id, hoster: j.hoster, reason: getSkippedJobReason(config, j.hoster) }));
   const sourceCleanupFingerprints = batchManager.sourceFileCleanup
     ? await batchManager.sourceFileCleanup.registerGroups(sourceCleanupGroups)
     : {};
-  if (isAutomationPaused()) {
-    return { error: 'Automatik ist pausiert' };
-  }
-  if (uploadManager !== batchManager || !batchManager.running) {
-    return { error: 'Kein Upload aktiv' };
-  }
-  if (batchManager.isStoppingAfterActive()) {
-    return { error: 'Warteschlange angehalten' };
-  }
+  const postCleanupGate = checkBatchAcceptingGate(batchManager);
+  if (postCleanupGate) return postCleanupGate;
   if (batchManager.sourceFileCleanup) {
     for (const skipped of skippedJobs) batchManager.sourceFileCleanup.markSkipped(skipped.jobId);
   }
@@ -5329,7 +6325,12 @@ ipcMain.handle('add-jobs-to-batch', async (_event, payload) => {
   }
 
   await registerAutomationCompletionJobs(batchManager, jobs);
-  batchManager.updateAccountPools(buildAccountPools(config));
+  const postRegisterGate = checkBatchAcceptingGate(batchManager);
+  if (postRegisterGate) return postRegisterGate;
+  const latestConfig = configStore.load();
+  const livePools = buildAccountPools(latestConfig);
+  reconcileSessionAccountOverrides(livePools);
+  batchManager.updateAccountPools(livePools);
   _accountCooldowns.releaseExpired();
   const addedHosters = new Set(tasks.map(t => t.hoster).filter(Boolean));
   for (const key of _accountCooldowns.activeKeys()) {
@@ -5342,15 +6343,18 @@ ipcMain.handle('add-jobs-to-batch', async (_event, payload) => {
   for (const hoster of addedHosters) {
     if (batchManager.getOverride(hoster)) continue;
     const sessionOverride = _sessionAccountOverrides.get(hoster);
-    if (sessionOverride && !_accountCooldowns.isExcluded(hoster, sessionOverride.id)) {
-      batchManager.switchAccount(hoster, sessionOverride);
+    const liveOverride = sessionOverride && Array.isArray(livePools[hoster])
+      ? livePools[hoster].find(a => a && a.id === sessionOverride.id)
+      : null;
+    if (liveOverride && !_accountCooldowns.isExcluded(hoster, liveOverride.id)) {
+      batchManager.switchAccount(hoster, liveOverride);
       continue;
     }
-    const accounts = config.hosters && config.hosters[hoster];
+    const accounts = latestConfig.hosters && latestConfig.hosters[hoster];
     if (!Array.isArray(accounts) || accounts.length < 2) continue;
     const primary = accounts.find(a => a && a.enabled !== false && hosterAccountHasCreds(hoster, a));
     if (!primary) continue;
-    const next = getNextFallbackAccount(config, hoster, primary.id);
+    const next = getNextFallbackAccount(latestConfig, hoster, primary.id);
     if (next) {
       _sessionAccountOverrides.set(hoster, next);
       batchManager.switchAccount(hoster, next);
@@ -5398,6 +6402,9 @@ ipcMain.handle('reset-session-failed-account', (_event, payload) => {
   const removed = _accountCooldowns.reset(hoster, accountId);
   if (hoster === 'byse.sx') clearByseStorageCache(accountId);
   if (hoster === 'voe.sx') clearVoeStorageCache(accountId);
+  if (hoster === 'doodstream.com') {
+    try { invalidateDoodstreamAccountSessions(configStore.load().hosters, accountId); } catch {}
+  }
   rotLog(`session-failed: manual reset ${key} (was set: ${removed})`);
   return { ok: true, removed };
 });
@@ -5406,6 +6413,7 @@ ipcMain.handle('reset-all-session-failed-accounts', () => {
   const count = _accountCooldowns.clear();
   clearByseStorageCache();
   clearVoeStorageCache();
+  try { invalidateDoodstreamAccountSessions(configStore.load().hosters); } catch {}
   rotLog(`session-failed: cleared all (${count})`);
   return { ok: true, count };
 });
@@ -5465,13 +6473,16 @@ ipcMain.handle('test-webhook', async (event, payload) => {
   if (!isTrustedOnlineBackupIpcEvent(event)) {
     return { ok: false, error: 'Zugriff verweigert' };
   }
-  const target = (typeof payload === 'string' ? payload : (payload && payload.url) || '').trim();
-  const mention = (payload && typeof payload === 'object' && payload.mention) || '';
+  const target = typeof payload === 'string'
+    ? payload.trim()
+    : (payload && typeof payload === 'object' && typeof payload.url === 'string' ? payload.url.trim() : '');
+  const mention = payload && typeof payload === 'object' && typeof payload.mention === 'string' ? payload.mention : '';
   const validated = _validateWebhookTargetUrl(target);
   if (!validated || !validated.ok || typeof validated.url !== 'string') {
     return { ok: false, error: (validated && validated.error) || 'Ungültige Webhook-URL' };
   }
   try {
+    const gs = configStore.load().globalSettings || {};
     const req = buildWebhookRequest(validated.url, {
       total: 3, succeeded: 2, failed: 1,
       files: [{ name: 'test.mkv', results: [
@@ -5484,13 +6495,15 @@ ipcMain.handle('test-webhook', async (event, payload) => {
       appVersion: app.getVersion(),
       machineName: require('os').hostname(),
       mention,
+      language: gs.language || 'en',
       timestamp: new Date().toISOString()
     });
-    const res = await fetch(req.url, {
+    const res = await undiciFetch(req.url, {
       method: req.method,
       headers: req.headers,
       body: req.body,
       redirect: 'manual',
+      dispatcher: getSafeWebhookDispatcher(),
       signal: AbortSignal.timeout(10_000)
     });
     await res.body?.cancel?.().catch(() => {});
@@ -5513,7 +6526,7 @@ async function createSupportBundle() {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const defaultName = `multi-hoster-support-${stamp}.txt`;
     const desktop = (() => { try { return app.getPath('desktop'); } catch { return app.getPath('userData'); } })();
-    const res = await dialog.showSaveDialog(mainWindow || undefined, {
+    const res = await dialog.showSaveDialog(getActiveDialogWindow(), {
       title: shellText('Diagnose-Paket speichern', 'Save diagnostics package'),
       defaultPath: path.join(desktop, defaultName),
       filters: [{ name: 'Text', extensions: ['txt'] }]
@@ -5552,7 +6565,7 @@ async function createSupportBundle() {
         { label: 'debug.log (last 5 MB)', path: paths.debug, maxBytes: 5 * 1024 * 1024 },
         { label: 'account-rotation.log (last 2 MB)', path: paths.accountRotation, maxBytes: 2 * 1024 * 1024 },
         { label: 'doodstream-debug.log (last 2 MB)', path: paths.doodstreamDebug, maxBytes: 2 * 1024 * 1024 },
-        { label: 'crash.log', path: path.join(paths.logDir || path.dirname(paths.debug), 'crash.log'), maxBytes: 1 * 1024 * 1024 },
+        { label: 'crash.log', path: paths.crashLog, maxBytes: 1 * 1024 * 1024 },
         { label: 'upload-audit.log (last 2 MB)', path: paths.uploadAudit, maxBytes: 2 * 1024 * 1024 },
         { label: 'fileuploader.log (last 1 MB)', path: paths.fileuploader, maxBytes: 1 * 1024 * 1024 }
         ] : [])
@@ -5658,7 +6671,9 @@ async function applyImportedSettings(imported) {
     await waitForConfigStoreWrites();
     let prevMega = null;
     try {
-      const existingMega = configStore.load().globalSettings?.mega;
+      const existingCfg = configStore.load();
+      invalidateDoodstreamAccountSessions(existingCfg.hosters);
+      const existingMega = existingCfg.globalSettings?.mega;
       if (existingMega && typeof existingMega === 'object') prevMega = { ...existingMega };
     } catch {}
     const preparationWarnings = [];
@@ -5695,18 +6710,20 @@ async function readBackupFileAsync(filePath) {
 
 ipcMain.handle('export-backup', async (_event, options = {}) => {
   const password = typeof options?.password === 'string' ? options.password : undefined;
-  if (password !== undefined && (password.length < 8 || password.length > 1024)) {
+  if (password !== undefined && (password.trim().length < 8 || password.length > 1024)) {
     throw new Error('Das Backup-Passwort muss zwischen 8 und 1024 Zeichen lang sein');
   }
   const _bd = new Date();
   const _bdate = `${String(_bd.getDate()).padStart(2, '0')}-${String(_bd.getMonth() + 1).padStart(2, '0')}-${_bd.getFullYear()}`;
-  const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+  const { canceled, filePath } = await dialog.showSaveDialog(getActiveDialogWindow(), {
     title: shellText('Backup exportieren', 'Export backup'),
     defaultPath: `${_bdate}-multihoster-backup.mhu`,
-    filters: [
-      { name: shellText('Multi-Hoster Backup (verschlüsselt)', 'Multi Hoster backup (encrypted)'), extensions: ['mhu'] },
-      { name: shellText('Multi-Hoster Backup (Klartext JSON)', 'Multi Hoster backup (plain JSON)'), extensions: ['json'] }
-    ]
+    filters: password !== undefined
+      ? [{ name: shellText('Multi-Hoster Backup (verschlüsselt)', 'Multi Hoster backup (encrypted)'), extensions: ['mhu'] }]
+      : [
+          { name: shellText('Multi-Hoster Backup (verschlüsselt)', 'Multi Hoster backup (encrypted)'), extensions: ['mhu'] },
+          { name: shellText('Multi-Hoster Backup (Klartext JSON)', 'Multi Hoster backup (plain JSON)'), extensions: ['json'] }
+        ]
   });
   if (canceled || !filePath) return { ok: false, canceled: true };
   await waitForConfigStoreWrites();
@@ -5728,7 +6745,7 @@ ipcMain.handle('import-backup', async (_event, legacyPassword) => {
     if (legacyPassword && sourcePath) {
       buffer = await readBackupFileAsync(sourcePath);
     } else {
-      const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+      const { canceled, filePaths } = await dialog.showOpenDialog(getActiveDialogWindow(), {
         title: shellText('Backup importieren', 'Import backup'),
         filters: [
           { name: 'Multi Hoster backup', extensions: ['mhu', 'json'] },
@@ -5844,7 +6861,7 @@ function _addMegaDuplicateEntry(map, fileName, hoster) {
   const key = String(fileName || '').trim().toLowerCase();
   if (!key) return;
   const normalizedHoster = String(hoster || '').trim().toLowerCase();
-  if (!normalizedHoster || normalizedHoster === 'clouddrop.cc') return;
+  if (!normalizedHoster) return;
   let hosters = map.get(key);
   if (!hosters) {
     hosters = new Set();
@@ -5889,6 +6906,9 @@ function _invalidateUploadLogEvidenceCache() {
 }
 
 async function _scanOwnUploadLog() {
+  const MAX_FILES = 256;
+  const MAX_ENTRIES = 250000;
+  const MAX_BYTES = 256 * 1024 * 1024;
   const entries = new Map();
   const basePath = getBaseLogFilePath();
   const dir = path.dirname(basePath);
@@ -5908,7 +6928,10 @@ async function _scanOwnUploadLog() {
       let directoryEntries = 0;
       for await (const entry of directoryHandle) {
         directoryEntries++;
-        if (directoryEntries > 50000) throw new Error('Upload-Log-Verzeichnis enthält zu viele Einträge');
+        if (directoryEntries > 50000) {
+          debugLog(`upload-log scan: directory entry cap reached in ${directory}`);
+          break;
+        }
         if (typeof entry.isFile === 'function' && !entry.isFile()) continue;
         const file = entry.name;
         if (
@@ -5924,22 +6947,38 @@ async function _scanOwnUploadLog() {
   }
   if (_activeLogPath) logFiles.add(_activeLogPath);
   logFiles.add(basePath);
-  if (logFiles.size > 256) throw new Error('Zu viele verwaltete Upload-Logs');
 
-  let expectedBytes = 0;
-  let actualBytes = 0;
-  for (const logPath of [...logFiles].sort()) {
+  const fileInfos = [];
+  for (const logPath of logFiles) {
     try {
-      if (typeof fs.promises.stat === 'function') {
-        const stat = await fs.promises.stat(logPath);
-        expectedBytes += Number(stat.size) || 0;
-        if (expectedBytes > 256 * 1024 * 1024) throw new Error('Upload-Logs überschreiten das Leselimit');
-      }
-      for await (const parsed of iterateUploadLogEntries(logPath, {
-        maxBytes: 256 * 1024 * 1024,
+      const stat = await fs.promises.stat(logPath);
+      if (!stat.isFile()) continue;
+      fileInfos.push({ path: logPath, mtimeMs: Number(stat.mtimeMs) || 0, size: Number(stat.size) || 0 });
+    } catch (error) {
+      if (!['ENOENT', 'ENOTDIR'].includes(error?.code)) throw error;
+    }
+  }
+  fileInfos.sort((a, b) => (b.mtimeMs - a.mtimeMs) || b.path.localeCompare(a.path));
+  let selectedFiles = fileInfos;
+  if (fileInfos.length > MAX_FILES) {
+    debugLog(`upload-log scan: capping ${fileInfos.length} managed log files to newest ${MAX_FILES}`);
+    selectedFiles = fileInfos.slice(0, MAX_FILES);
+  }
+
+  let actualBytes = 0;
+  let reachedCap = false;
+  for (const fileInfo of selectedFiles) {
+    if (reachedCap) break;
+    if (actualBytes >= MAX_BYTES) {
+      debugLog('upload-log scan: reached 256 MB read cap, stopping scan');
+      break;
+    }
+    try {
+      const remainingBytes = Math.max(1, MAX_BYTES - actualBytes);
+      for await (const parsed of iterateUploadLogEntries(fileInfo.path, {
+        maxBytes: remainingBytes,
         onBytes(bytes) {
           actualBytes += bytes;
-          if (actualBytes > 256 * 1024 * 1024) throw new Error('Upload-Logs überschreiten das Leselimit');
         }
       })) {
         if (parsed.confirmed !== true) continue;
@@ -5947,10 +6986,23 @@ async function _scanOwnUploadLog() {
         const previous = entries.get(key);
         const timestamp = Number.isFinite(parsed.ts) ? parsed.ts : -Infinity;
         const previousTimestamp = Number.isFinite(previous?.ts) ? previous.ts : -Infinity;
-        if (!previous || timestamp >= previousTimestamp) entries.set(key, parsed);
-        if (entries.size > 250000) throw new Error('Upload-Log enthält zu viele eindeutige Einträge');
+        if (previous) {
+          if (timestamp >= previousTimestamp) entries.set(key, parsed);
+        } else {
+          if (entries.size >= MAX_ENTRIES) {
+            debugLog(`upload-log scan: reached ${MAX_ENTRIES} unique entries cap, stopping scan`);
+            reachedCap = true;
+            break;
+          }
+          entries.set(key, parsed);
+        }
       }
     } catch (error) {
+      if (error?.message === 'Upload-Log überschreitet das Leselimit') {
+        debugLog('upload-log scan: reached 256 MB read cap, stopping scan');
+        reachedCap = true;
+        break;
+      }
       if (!['ENOENT', 'ENOTDIR'].includes(error?.code)) throw error;
     }
   }
@@ -6040,7 +7092,7 @@ async function _getCachedMegaDuplicateMap() {
 ipcMain.handle('read-own-upload-log', async () => _getCachedOwnUploadLog());
 
 ipcMain.handle('import-upload-log', async () => {
-  const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+  const { canceled, filePaths } = await dialog.showOpenDialog(getActiveDialogWindow(), {
     title: shellText('Upload-Log importieren', 'Import upload log'),
     filters: [
       { name: shellText('Log-Dateien', 'Log files'), extensions: ['log', 'txt'] },
@@ -6054,30 +7106,25 @@ ipcMain.handle('import-upload-log', async () => {
   if (!stat.isFile() || stat.size > 50 * 1024 * 1024) {
     throw new Error('Upload-Log-Datei ist ungültig oder größer als 50 MB');
   }
-  const readline = require('node:readline');
-  const stream = fs.createReadStream(filePath, { encoding: 'utf8' });
-  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  const MAX_IMPORT_ENTRIES = 250000;
   const entries = [];
-  try {
-    for await (const line of rl) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) continue;
-      const parts = trimmed.split('|');
-      if (parts.length >= 5) {
-        const hoster = (parts[1] || '').trim();
-        const fileName = (parts[4] || '').trim();
-        if (hoster && fileName) entries.push({ hoster, fileName });
-      }
+  for await (const parsed of iterateUploadLogEntries(filePath, {
+    maxLineLength: 65536,
+    maxBytes: 50 * 1024 * 1024
+  })) {
+    if (parsed.confirmed !== true) continue;
+    entries.push({ hoster: parsed.hoster, fileName: parsed.fileName });
+    if (entries.length >= MAX_IMPORT_ENTRIES) {
+      debugLog(`import-upload-log: reached ${MAX_IMPORT_ENTRIES} entries cap`);
+      break;
     }
-  } finally {
-    rl.close();
-    stream.destroy();
   }
   return { entries, path: filePath };
 });
 
 ipcMain.handle('copy-to-clipboard', async (_event, text) => {
-  await clipboard.writeText(text);
+  const safeText = typeof text === 'string' ? text : (text === null || text === undefined ? '' : String(text));
+  await clipboard.writeText(safeText);
   return true;
 });
 
@@ -6090,6 +7137,7 @@ ipcMain.handle('app:check-updates', async (_event, options) => {
 });
 
 ipcMain.handle('app:install-update', async event => {
+  if (closeFlushRequested || quitTeardownStarted) return { started: false, error: 'Die Anwendung wird gerade beendet' };
   if (mcpUpdate.blocksTransfers()) return { started: false, error: 'MCP-Update wird vorbereitet' };
   if (updatePreparationPromise || preparedUpdate || updateQuitPending) {
     return { started: false, error: 'Ein Update wird bereits vorbereitet' };
@@ -6107,6 +7155,9 @@ ipcMain.handle('app:install-update', async event => {
     } finally { event?.mcpContext?.signal?.removeEventListener('abort', cancel); }
     try {
       assertMcpRequestLive(event);
+      if (closeFlushRequested || quitTeardownStarted) {
+        throw new Error('Update abgebrochen');
+      }
       if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed() || !closeHandshakeReady) {
         throw new Error('Die Anwendung ist noch nicht bereit, das Update sicher zu installieren');
       }
@@ -6160,11 +7211,11 @@ ipcMain.on('app:startup-phase', (event, phase) => {
 });
 
 ipcMain.on('performance:pong', (event, id) => {
-  if (mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents && Number.isSafeInteger(id)) runtimePerformance.rendererReply(id);
+  if (isTrustedOnlineBackupIpcEvent(event) && Number.isSafeInteger(id)) runtimePerformance.rendererReply(id);
 });
 
 ipcMain.on('app:close-handshake-ready', (event) => {
-  if (mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents) {
+  if (isTrustedOnlineBackupIpcEvent(event)) {
     closeHandshakeReady = true;
     startCloudDropBridgeWhenReady();
     void mcpUpdate.recover({ rendererReady: true, connected: mcpService?.connection === 'online' });
@@ -6176,20 +7227,20 @@ ipcMain.on('app:close-handshake-ready', (event) => {
 });
 
 ipcMain.on('folder-monitor:renderer-ready', (event, generation) => {
-  if (mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents && Number.isSafeInteger(generation) && generation === folderMonitorRendererGeneration) {
+  if (isTrustedOnlineBackupIpcEvent(event) && Number.isSafeInteger(generation) && generation === folderMonitorRendererGeneration) {
     folderMonitorRendererReadyGeneration = generation;
     releaseFolderMonitorStartupReconcile();
   }
 });
 
 ipcMain.on('app:close-preparation-started', (event, attempt) => {
-  if (mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents && isClosePreparationActive(attempt)) {
+  if (isTrustedOnlineBackupIpcEvent(event) && isClosePreparationActive(attempt)) {
     armCloseFlushTimer(attempt, CLOSE_RENDERER_FLUSH_TIMEOUT_MS);
   }
 });
 
 ipcMain.handle('app:finish-close', async (event, payload = true) => {
-  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) return false;
+  if (!isTrustedOnlineBackupIpcEvent(event)) return false;
   const attempt = payload && typeof payload === 'object' && Number.isInteger(payload.attempt) ? payload.attempt : null;
   if (attempt === null) return false;
   const ready = payload && typeof payload === 'object' ? payload.ready !== false : payload !== false;
@@ -6206,12 +7257,13 @@ ipcMain.handle('app:finish-close', async (event, payload = true) => {
   try {
     if (!acquireCloseQuiesce(attempt)) return false;
     await waitForCloseOperation(waitForConfigStoreWrites(), CLOSE_STORAGE_TIMEOUT_MS);
-    await waitForCloseOperation(cloudLogSync.close(), CLOSE_STORAGE_TIMEOUT_MS);
     await waitForCloseOperation(drainRuntimeLogs(), CLOSE_STORAGE_TIMEOUT_MS);
     if (!isClosePreparationActive(attempt)) return false;
     if (payload && typeof payload === 'object' && Object.prototype.hasOwnProperty.call(payload, 'pendingQueue')) {
       await waitForCloseOperation(configStore.savePendingQueue(payload.pendingQueue, { allowDuringQuiesce: true }), CLOSE_STORAGE_TIMEOUT_MS);
     }
+    if (!isClosePreparationActive(attempt)) return false;
+    await waitForCloseOperation(cloudLogSync.close(), CLOSE_STORAGE_TIMEOUT_MS);
     if (!isClosePreparationActive(attempt)) return false;
     if (mcpUpdateHandoff) {
       closeLaunchAttempt = attempt;
@@ -6246,7 +7298,6 @@ ipcMain.handle('app:finish-close', async (event, payload = true) => {
   }
 });
 
-// --- Hoster settings ---
 ipcMain.handle('get-hoster-settings', () => {
   const config = configStore.load();
   return config.hosterSettings || {};
@@ -6254,14 +7305,17 @@ ipcMain.handle('get-hoster-settings', () => {
 
 ipcMain.handle('save-hoster-settings', async (_event, hosterSettings) => {
   assertConfigWriteAllowed();
-  await configStore.save({ hosterSettings });
+  const checked = validateAndNormalizeIncomingHosterSettings(hosterSettings);
+  if (!checked.ok) {
+    return { ok: false, error: checked.error };
+  }
+  await configStore.save({ hosterSettings: checked.value });
   if (uploadManager) {
-    try { uploadManager.updateSettings(hosterSettings, null); } catch (error) { debugLog(`hoster settings runtime update failed: ${error.message}`); }
+    try { uploadManager.updateSettings(checked.value, null); } catch (error) { debugLog(`hoster settings runtime update failed: ${error.message}`); }
   }
   return true;
 });
 
-// --- Global settings ---
 ipcMain.handle('get-global-settings', () => {
   const config = configStore.load();
   return sanitizeGlobalSettingsForRenderer(config.globalSettings || {});
@@ -6274,6 +7328,10 @@ ipcMain.handle('get-mega-settings', () => {
 
 ipcMain.handle('save-mega-settings', async (_event, megaSettings) => {
   assertConfigWriteAllowed();
+  const bridgeUrlCheck = validateIncomingCloudDropBridgeBaseUrl(megaSettings);
+  if (!bridgeUrlCheck.ok) {
+    return { ok: false, error: bridgeUrlCheck.error };
+  }
   const proxyCheck = validateIncomingMegaProxyReplacement(megaSettings);
   if (!proxyCheck.ok) {
     return { ok: false, error: proxyCheck.error, code: proxyCheck.code, invalidCount: proxyCheck.invalidCount };
@@ -6297,7 +7355,7 @@ ipcMain.handle('import-mega-proxy-file', async (event) => {
     return { ok: false, canceled: false, importedCount: 0, invalidCount: 0, protocols: { http: 0, https: 0, socks5: 0 }, fileName: '', error: shellText('Zugriff verweigert', 'Access denied') };
   }
   assertConfigWriteAllowed();
-  const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+  const { canceled, filePaths } = await dialog.showOpenDialog(getActiveDialogWindow(), {
     title: shellText('Proxy-Liste importieren', 'Import proxy list'),
     filters: [
       { name: shellText('Proxy-Listen', 'Proxy lists'), extensions: ['txt', 'list'] },
@@ -6587,7 +7645,7 @@ ipcMain.handle('test-mega-proxies', async (event, opts = {}) => {
 });
 
 ipcMain.handle('mega-select-link-file', async () => {
-  const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow, {
+  const { canceled, filePaths } = await dialog.showOpenDialog(getActiveDialogWindow(), {
     title: shellText('Mega-Link-Datei auswählen', 'Select Mega link file'),
     filters: [
       { name: shellText('Textdateien', 'Text files'), extensions: ['txt', 'list'] },
@@ -6608,7 +7666,9 @@ ipcMain.handle('mega-select-link-file', async () => {
 async function resolveMegaLinksForImport(rawText, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const bestEffort = opts.bestEffort === true;
+  const allowCloudDrop = opts.allowCloudDrop === true;
   const skipDuplicateScan = opts.skipDuplicateScan === true;
+  const signal = opts.signal;
   const concurrency = Number.isFinite(Number(opts.concurrency)) ? Number(opts.concurrency) : 6;
   const timeoutMs = Number.isFinite(Number(opts.timeoutMs)) ? Number(opts.timeoutMs) : 15000;
   const parsed = parseMegaUrls(String(rawText || ''));
@@ -6616,7 +7676,12 @@ async function resolveMegaLinksForImport(rawText, options = {}) {
     return { ok: true, files: [], errors: [], linkCount: 0 };
   }
   debugLog(`mega-resolve-links: resolving ${parsed.length} link(s): ${parsed.slice(0, 5).map(p => redactMegaUrl(p.redactedUrl || p.rawUrl)).join(', ')}`);
-  const metaResult = await resolveMegaMetadata(parsed, { bestEffort, concurrency, timeoutMs });
+  const metaResult = await resolveMegaMetadata(parsed, { bestEffort, concurrency, timeoutMs, signal });
+  if (signal?.aborted) {
+    const abortErr = new Error('Aborted');
+    abortErr.name = 'AbortError';
+    throw abortErr;
+  }
   const resolved = Array.isArray(metaResult)
     ? metaResult
     : (Array.isArray(metaResult?.files) ? metaResult.files : []);
@@ -6630,7 +7695,10 @@ async function resolveMegaLinksForImport(rawText, options = {}) {
 
   const files = resolved.map(item => {
     const lowerName = String(item.fileName || '').trim().toLowerCase();
-    const duplicateHosters = dupMap && dupMap.has(lowerName) ? [...dupMap.get(lowerName)] : [];
+    const rawDuplicates = dupMap && dupMap.has(lowerName) ? [...dupMap.get(lowerName)] : [];
+    const duplicateHosters = allowCloudDrop
+      ? rawDuplicates
+      : rawDuplicates.filter(h => h !== 'clouddrop.cc');
     const redacted = redactMegaUrl(item.redactedUrl || item.rawUrl || '');
     return {
       nodeId: item.nodeId,
@@ -6664,8 +7732,30 @@ async function resolveMegaLinksForImport(rawText, options = {}) {
 }
 
 ipcMain.handle('mega-resolve-links', async (_event, payload) => {
+  if (_activeMegaResolveLinksController) {
+    try { _activeMegaResolveLinksController.abort(); } catch {}
+  }
+  const controller = new AbortController();
+  _activeMegaResolveLinksController = controller;
   const rawText = typeof payload === 'string' ? payload : String(payload?.rawText || '');
-  return resolveMegaLinksForImport(rawText);
+  try {
+    return await resolveMegaLinksForImport(rawText, { bestEffort: true, signal: controller.signal });
+  } catch (err) {
+    if (controller.signal.aborted || err?.name === 'AbortError' || err?.code === 'ABORT_ERR') {
+      return { ok: false, aborted: true, files: [], errors: [], linkCount: 0 };
+    }
+    throw err;
+  } finally {
+    if (_activeMegaResolveLinksController === controller) {
+      _activeMegaResolveLinksController = null;
+    }
+  }
+});
+
+ipcMain.handle('mega-cancel-resolve-links', () => {
+  if (!_activeMegaResolveLinksController) return { ok: true, canceled: false };
+  try { _activeMegaResolveLinksController.abort(); } catch {}
+  return { ok: true, canceled: true };
 });
 
 ipcMain.handle('save-pending-queue', async (_event, pendingQueue) => {
@@ -6697,21 +7787,46 @@ ipcMain.handle('complete-upload-finalization', async (_event, payload) => {
 
 async function validateUploadLogPath(filePath) {
   const value = String(filePath || '').trim();
-  if (!value) return;
+  if (!value) return { ok: true };
   let candidate = path.resolve(value);
   let isTarget = true;
-  while (true) {
+  for (;;) {
     try {
       const stat = await fs.promises.stat(candidate);
       if (isTarget ? !stat.isFile() : !stat.isDirectory()) {
-        throw new Error(shellText('Upload-Log-Pfad ungültig: Datei und Ordner verwechselt.', 'Invalid upload log path: file and directory do not match.'));
+        return {
+          ok: false,
+          error: shellText('Upload-Log-Pfad ungültig: Datei und Ordner verwechselt.', 'Invalid upload log path: file and directory do not match.')
+        };
       }
-      return;
+      try {
+        await fs.promises.access(candidate, fs.constants.W_OK);
+        if (isTarget) {
+          const handle = await fs.promises.open(candidate, 'a');
+          try { await handle.close(); } catch {}
+        } else if (process.platform === 'win32') {
+          const probe = path.join(candidate, `.mhu-log-probe-${process.pid}-${Date.now()}`);
+          const handle = await fs.promises.open(probe, 'wx');
+          try { await handle.close(); } catch {}
+          try { await fs.promises.unlink(probe); } catch {}
+        }
+      } catch {
+        return {
+          ok: false,
+          error: shellText('Upload-Log-Pfad ist nicht beschreibbar.', 'Upload log path is not writable.')
+        };
+      }
+      return { ok: true };
     } catch (error) {
-      if (error?.code !== 'ENOENT') throw error;
+      if (error?.code !== 'ENOENT') {
+        return {
+          ok: false,
+          error: (error && error.message) || shellText('Upload-Log-Pfad ungültig.', 'Invalid upload log path.')
+        };
+      }
     }
     const parent = path.dirname(candidate);
-    if (parent === candidate) return;
+    if (parent === candidate) return { ok: true };
     candidate = parent;
     isTarget = false;
   }
@@ -6719,18 +7834,31 @@ async function validateUploadLogPath(filePath) {
 
 ipcMain.handle('save-global-settings', async (_event, globalSettings) => {
   assertConfigWriteAllowed();
-  const incomingSnapshot = globalSettings && typeof globalSettings === 'object' ? globalSettings : {};
+  if (globalSettings !== undefined && !isPlainObject(globalSettings)) {
+    return { ok: false, error: 'Ungültige globale Einstellungen' };
+  }
+  const incomingSnapshot = isPlainObject(globalSettings) ? globalSettings : {};
+  if (Object.prototype.hasOwnProperty.call(incomingSnapshot, 'folderMonitor') && incomingSnapshot.folderMonitor !== undefined && !isPlainObject(incomingSnapshot.folderMonitor)) {
+    return { ok: false, error: 'Ungültige Ordnerüberwachungs-Einstellungen' };
+  }
   const webhookCheck = validateIncomingWebhookUrl(incomingSnapshot);
   if (!webhookCheck.ok) {
     return { ok: false, error: webhookCheck.error };
+  }
+  const bridgeUrlCheck = validateIncomingCloudDropBridgeBaseUrl(incomingSnapshot.mega);
+  if (!bridgeUrlCheck.ok) {
+    return { ok: false, error: bridgeUrlCheck.error };
   }
   const proxyCheck = validateIncomingMegaProxyReplacement(incomingSnapshot.mega);
   if (!proxyCheck.ok) {
     return { ok: false, error: proxyCheck.error, code: proxyCheck.code, invalidCount: proxyCheck.invalidCount };
   }
   const initialLogPath = String(configStore.getGlobalSetting('logFilePath') || '').trim();
-  if (String(globalSettings?.logFilePath || '').trim() !== initialLogPath) {
-    await validateUploadLogPath(globalSettings?.logFilePath);
+  if (Object.prototype.hasOwnProperty.call(incomingSnapshot, 'logFilePath') && String(incomingSnapshot.logFilePath || '').trim() !== initialLogPath) {
+    const logPathCheck = await validateUploadLogPath(incomingSnapshot.logFilePath);
+    if (!logPathCheck.ok) {
+      return { ok: false, error: logPathCheck.error };
+    }
   }
   let prevMega = null;
   await configStore.updateGlobalSettings((currentGlobalSettings) => {
@@ -6780,14 +7908,41 @@ function _sleepSyncMs(ms) {
 function _sweepOrphanConfigTmps() {
   try {
     const dir = path.dirname(configStore.filePath);
+    const files = fs.readdirSync(dir);
     const isAlive = (pid) => {
       try { process.kill(pid, 0); return true; } catch (e) { return !!(e && e.code === 'EPERM'); }
     };
-    const orphans = selectOrphanTmps(fs.readdirSync(dir), {
+    const orphans = new Set(selectOrphanTmps(files, {
       baseName: path.basename(configStore.filePath),
       currentPid: process.pid,
       isAlive
-    });
+    }));
+    const fixedTmpNames = new Set([
+      'electron-config.json.tmp',
+      'electron-config.json.bak.tmp',
+      'electron-history.json.tmp',
+      'automation-completions.json.tmp',
+      'automation-dismissals.json.tmp',
+      'pending-queue.json.tmp'
+    ]);
+    for (const file of files) {
+      if (fixedTmpNames.has(file)) {
+        try {
+          const stat = fs.statSync(path.join(dir, file));
+          if (stat.isFile() && stat.mtimeMs < PROCESS_START_MS) {
+            orphans.add(file);
+          }
+        } catch {}
+        continue;
+      }
+      const statsMatch = file.match(/^upload-statistics\.json\.(\d+)\.\d+\.\d+\.tmp$/);
+      if (statsMatch) {
+        const pid = Number(statsMatch[1]);
+        if (Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid && !isAlive(pid)) {
+          orphans.add(file);
+        }
+      }
+    }
     for (const file of orphans) {
       try { fs.unlinkSync(path.join(dir, file)); } catch {}
     }
@@ -6961,6 +8116,9 @@ async function resumeFolderMonitor(settings) {
 }
 
 ipcMain.handle('folder-monitor:start', async (_event, settings) => {
+  assertConfigWriteAllowed();
+  if (closeFlushRequested || quitTeardownStarted) return { error: 'Die Anwendung wird gerade beendet' };
+  if (!isPlainObject(settings)) return { error: 'Ungültige Ordnerüberwachungs-Einstellungen' };
   const result = await startFolderMonitor(settings);
   if (result?.paused === true) return { error: 'Automatik ist pausiert' };
   return { ok: true, includesExisting: result?.includesExisting === true };
@@ -7031,50 +8189,54 @@ ipcMain.handle('automation:pause-after-active', () => {
   });
 });
 
-ipcMain.handle('automation:resume', () => enqueueAutomationLifecycle(async generation => {
-  const pauseIntent = automationPauseIntent;
-  let result;
-  await withAutomationStatusSuppressed(async () => {
-    const latest = configStore.load();
-    const settings = latest.globalSettings?.folderMonitor || {};
-    const normalized = normalizeAutomationSettings(settings);
-    const pausedSettings = {
-      ...settings,
-      queueLimitJobs: normalized.queueLimitJobs,
-      reconcileIntervalMinutes: normalized.reconcileIntervalMinutes,
-      paused: isAutomationPaused(),
-      pausedAt: pauseIntent?.pausedAt ?? settings.pausedAt ?? null
-    };
-    const resumedSettings = { ...pausedSettings, paused: false, pausedAt: null };
-    try {
-      if (resumedSettings.enabled && resumedSettings.folderPath) {
-        await resumeFolderMonitor(resumedSettings);
-      }
-      if (automationPauseIntent !== pauseIntent) throw new Error('Resume superseded by pause');
-      await configStore.saveFolderMonitorRuntimeState(resumedSettings);
-      if (automationPauseIntent !== pauseIntent) throw new Error('Resume superseded by pause');
-      automationPauseIntent = null;
-      if (uploadManager) await uploadManager.resumeAfterActive();
-      if (automationPauseIntent !== null) throw new Error('Resume superseded by pause');
-      if (resumedSettings.enabled && resumedSettings.folderPath) {
-        await folderMonitor.scan({ emitFiles: true, trigger: 'resume' });
-      }
-    } catch {
-      if (automationPauseIntent === null && pausedSettings.paused) automationPauseIntent = { pausedAt: pausedSettings.pausedAt };
-      if (uploadManager) uploadManager.finishAfterActive();
-      stopFolderMonitor();
-      if (pausedSettings.enabled && pausedSettings.folderPath) {
-        bindFolderMonitorEvents(pausedSettings);
-        folderMonitor.configure(pausedSettings);
-      }
+ipcMain.handle('automation:resume', () => {
+  assertConfigWriteAllowed();
+  if (closeFlushRequested || quitTeardownStarted) return { error: 'Die Anwendung wird gerade beendet' };
+  return enqueueAutomationLifecycle(async generation => {
+    const pauseIntent = automationPauseIntent;
+    let result;
+    await withAutomationStatusSuppressed(async () => {
+      const latest = configStore.load();
+      const settings = latest.globalSettings?.folderMonitor || {};
+      const normalized = normalizeAutomationSettings(settings);
+      const pausedSettings = {
+        ...settings,
+        queueLimitJobs: normalized.queueLimitJobs,
+        reconcileIntervalMinutes: normalized.reconcileIntervalMinutes,
+        paused: isAutomationPaused(),
+        pausedAt: pauseIntent?.pausedAt ?? settings.pausedAt ?? null
+      };
+      const resumedSettings = { ...pausedSettings, paused: false, pausedAt: null };
       try {
-        await configStore.saveFolderMonitorRuntimeState(pausedSettings);
-      } catch {}
-      result = { error: 'Automatik konnte nicht fortgesetzt werden' };
-    }
+        if (resumedSettings.enabled && resumedSettings.folderPath) {
+          await resumeFolderMonitor(resumedSettings);
+        }
+        if (automationPauseIntent !== pauseIntent) throw new Error('Resume superseded by pause');
+        await configStore.saveFolderMonitorRuntimeState(resumedSettings);
+        if (automationPauseIntent !== pauseIntent) throw new Error('Resume superseded by pause');
+        automationPauseIntent = null;
+        if (uploadManager) await uploadManager.resumeAfterActive();
+        if (automationPauseIntent !== null) throw new Error('Resume superseded by pause');
+        if (resumedSettings.enabled && resumedSettings.folderPath) {
+          await folderMonitor.scan({ emitFiles: true, trigger: 'resume' });
+        }
+      } catch {
+        if (automationPauseIntent === null && pausedSettings.paused) automationPauseIntent = { pausedAt: pausedSettings.pausedAt };
+        if (uploadManager) uploadManager.finishAfterActive();
+        stopFolderMonitor();
+        if (pausedSettings.enabled && pausedSettings.folderPath) {
+          bindFolderMonitorEvents(pausedSettings);
+          folderMonitor.configure(pausedSettings);
+        }
+        try {
+          await configStore.saveFolderMonitorRuntimeState(pausedSettings);
+        } catch {}
+        result = { error: 'Automatik konnte nicht fortgesetzt werden' };
+      }
+    });
+    return publishAutomationStatus(result, generation);
   });
-  return publishAutomationStatus(result, generation);
-}));
+});
 
 ipcMain.handle('folder-monitor:test-scan', () => {
   return folderMonitor.testScan(configStore.load().globalSettings?.folderMonitor || {});
@@ -7088,7 +8250,7 @@ ipcMain.handle('folder-monitor:reconcile', () => {
 });
 
 ipcMain.handle('folder-monitor:select-folder', async () => {
-  const result = await dialog.showOpenDialog(mainWindow, {
+  const result = await dialog.showOpenDialog(getActiveDialogWindow(), {
     properties: ['openDirectory']
   });
   if (result.canceled || !result.filePaths.length) return null;
@@ -7228,16 +8390,20 @@ ipcMain.on('mcp:reply', (event, payload) => {
 });
 ipcMain.handle('mcp:configure', async (event, args) => {
   if (!isTrustedOnlineBackupIpcEvent(event) || !mcpService) throw new Error('MCP_ACCESS_DENIED');
-  if (args?.enabled && (args.capabilities?.includes('secrets') || (args.capabilities?.includes('full_access') && !mcpService.capabilities().includes('full_access')) || (args.capabilities?.includes('updates') && !mcpService.capabilities().includes('updates')) || !mcpService.active)) {
-    const result = await dialog.showMessageBox(mainWindow, { type: 'warning', title: 'MCP-Zugriff / MCP access', message: 'MCP-Zugriff mit diesen Berechtigungen aktivieren? / Enable MCP with these capabilities?',
-      detail: String(args.capabilities?.join(', ') || '').slice(0, 100), buttons: ['Abbrechen / Cancel', 'Aktivieren / Enable'], defaultId: 0, cancelId: 0, noLink: true });
+  if (!isPlainObject(args) || (args.capabilities !== undefined && !Array.isArray(args.capabilities))) {
+    throw new Error('INVALID_MCP_CONFIG');
+  }
+  const caps = Array.isArray(args.capabilities) ? args.capabilities.filter(item => typeof item === 'string') : [];
+  if (args.enabled && (caps.includes('secrets') || (caps.includes('full_access') && !mcpService.capabilities().includes('full_access')) || (caps.includes('updates') && !mcpService.capabilities().includes('updates')) || !mcpService.active)) {
+    const result = await dialog.showMessageBox(getActiveDialogWindow(), { type: 'warning', title: 'MCP-Zugriff / MCP access', message: 'MCP-Zugriff mit diesen Berechtigungen aktivieren? / Enable MCP with these capabilities?',
+      detail: String(caps.join(', ')).slice(0, 100), buttons: ['Abbrechen / Cancel', 'Aktivieren / Enable'], defaultId: 0, cancelId: 0, noLink: true });
     if (result.response !== 1) return mcpService.state();
   }
-  return mcpService.configure(args);
+  return mcpService.configure({ ...args, ...(args.capabilities !== undefined ? { capabilities: caps } : {}) });
 });
 ipcMain.handle('mcp:rotate', async event => {
   if (!isTrustedOnlineBackupIpcEvent(event) || !mcpService) throw new Error('MCP_ACCESS_DENIED');
-  const result = await dialog.showMessageBox(mainWindow, { type: 'warning', message: shellText('MCP-Zugang erneuern? Der bisherige Code wird ungültig.', 'Rotate MCP access? The previous code becomes invalid.'), buttons: ['Abbrechen / Cancel', 'Erneuern / Rotate'], defaultId: 0, cancelId: 0, noLink: true });
+  const result = await dialog.showMessageBox(getActiveDialogWindow(), { type: 'warning', message: shellText('MCP-Zugang erneuern? Der bisherige Code wird ungültig.', 'Rotate MCP access? The previous code becomes invalid.'), buttons: ['Abbrechen / Cancel', 'Erneuern / Rotate'], defaultId: 0, cancelId: 0, noLink: true });
   return result.response === 1 ? mcpService.rotate() : mcpService.state();
 });
 ipcMain.handle('mcp:copy-code', async event => {
@@ -7247,7 +8413,7 @@ ipcMain.handle('mcp:copy-code', async event => {
 });
 ipcMain.handle('mcp:add-grant', async event => {
   if (!isTrustedOnlineBackupIpcEvent(event) || !mcpService) throw new Error('MCP_ACCESS_DENIED');
-  const chosen = await dialog.showOpenDialog(mainWindow, { properties: ['openDirectory'] });
+  const chosen = await dialog.showOpenDialog(getActiveDialogWindow(), { properties: ['openDirectory'] });
   return chosen.canceled ? mcpService.state() : mcpService.addGrant(chosen.filePaths[0]);
 });
 ipcMain.handle('mcp:update-grant', async (event, args) => {
@@ -7256,12 +8422,12 @@ ipcMain.handle('mcp:update-grant', async (event, args) => {
   const grant = mcpService.store.value.grants.find(item => item.id === args.id);
   if (!grant) throw new Error('MCP_ACCESS_DENIED');
   if (!args.remove && !args.readOnly && grant.readOnly !== false) {
-    const result = await dialog.showMessageBox(mainWindow, { type: 'warning', message: shellText('Dateien in diesem Ordner per MCP löschen dürfen?', 'Allow MCP file deletion in this directory?'), detail: grant.path,
+    const result = await dialog.showMessageBox(getActiveDialogWindow(), { type: 'warning', message: shellText('Dateien in diesem Ordner per MCP löschen dürfen?', 'Allow MCP file deletion in this directory?'), detail: grant.path,
       buttons: ['Abbrechen / Cancel', 'Erlauben / Allow'], defaultId: 0, cancelId: 0, noLink: true });
     if (result.response !== 1) return mcpService.state();
   }
   if (!args.remove && args.allowTransfer === true && grant.allowTransfer !== true) {
-    const result = await dialog.showMessageBox(mainWindow, { type: 'warning', message: shellText('Dateiinhalte aus diesem Ordner per MCP übertragen dürfen?', 'Allow MCP to transfer file contents from this directory?'),
+    const result = await dialog.showMessageBox(getActiveDialogWindow(), { type: 'warning', message: shellText('Dateiinhalte aus diesem Ordner per MCP übertragen dürfen?', 'Allow MCP to transfer file contents from this directory?'),
       detail: grant.path + '\n\n' + shellText('Freigegebene Dateien können vertrauliche Inhalte enthalten. Die Originale bleiben unverändert.', 'Granted files may contain confidential content. Originals remain unchanged.'),
       buttons: ['Abbrechen / Cancel', 'Erlauben / Allow'], defaultId: 0, cancelId: 0, noLink: true });
     if (result.response !== 1) return mcpService.state();
@@ -7293,17 +8459,15 @@ ipcMain.handle('get-always-on-top', () => {
   return false;
 });
 
-// --- Drop Target Window ---
 function createDropTargetWindow() {
   if (dropTargetWindow && !dropTargetWindow.isDestroyed()) return;
-  const { screen } = require('electron');
   const display = screen.getPrimaryDisplay();
-  const { width, height } = display.workAreaSize;
+  const area = display.workArea;
   dropTargetWindow = new BrowserWindow({
     width: 120,
     height: 120,
-    x: width - 140,
-    y: height - 140,
+    x: Math.max(area.x, area.x + area.width - 140),
+    y: Math.max(area.y, area.y + area.height - 140),
     frame: false,
     transparent: true,
     alwaysOnTop: true,
@@ -7318,6 +8482,7 @@ function createDropTargetWindow() {
       preload: path.join(__dirname, 'preload-drop-target.js')
     }
   });
+  attachWindowNavigationGuards(dropTargetWindow, DROP_TARGET_RENDERER_URL);
   dropTargetWindow.loadFile(path.join(__dirname, 'renderer', 'drop-target.html'));
   dropTargetWindow.on('closed', () => { dropTargetWindow = null; });
 }
@@ -7339,31 +8504,44 @@ ipcMain.handle('hide-drop-target', () => {
   return true;
 });
 
-ipcMain.on('drop-target:files', (event, paths) => {
-  if (!dropTargetWindow || dropTargetWindow.isDestroyed() || event.sender !== dropTargetWindow.webContents) return;
+ipcMain.on('drop-target:files', async (event, paths) => {
+  if (!isTrustedDropTargetIpcEvent(event)) return;
   if (!Array.isArray(paths)) return;
   const sanitized = paths.filter(p => typeof p === 'string' && p.trim().length > 0);
   if (sanitized.length === 0) return;
+  const expanded = [];
+  for (const itemPath of sanitized) {
+    try {
+      const st = await fs.promises.stat(itemPath);
+      if (st.isDirectory()) {
+        const walked = await walkFolderAsync(itemPath);
+        for (const entry of walked) {
+          if (entry && typeof entry.path === 'string') expanded.push(entry.path);
+        }
+        continue;
+      }
+    } catch {}
+    expanded.push(itemPath);
+  }
+  if (expanded.length === 0) return;
   if (mainWindow && !mainWindow.isDestroyed()) {
-    if (!mainWindow.isVisible() || mainWindow.isMinimized()) {
-      mainWindow.show();
-      mainWindow.focus();
-    }
-    safeSend('drop-target:files', sanitized);
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    if (!mainWindow.isVisible()) mainWindow.show();
+    mainWindow.focus();
+    safeSend('drop-target:files', expanded);
   }
 });
 
-// --- Shutdown after finish ---
-let shutdownMode = 'nothing';
-let shutdownTimer = null;
-
-ipcMain.handle('set-shutdown-after-finish', (_event, mode) => {
-  shutdownMode = mode || 'nothing';
-  // Cancel active countdown if mode changed to 'nothing'
-  if (shutdownMode === 'nothing' && shutdownTimer) {
+function clearShutdownTimer() {
+  if (shutdownTimer) {
     clearTimeout(shutdownTimer);
     shutdownTimer = null;
   }
+}
+
+ipcMain.handle('set-shutdown-after-finish', (_event, mode) => {
+  shutdownMode = typeof mode === 'string' && ALLOWED_SHUTDOWN_MODES.has(mode) ? mode : 'nothing';
+  if (shutdownMode === 'nothing') clearShutdownTimer();
   return true;
 });
 
@@ -7372,28 +8550,25 @@ ipcMain.handle('get-shutdown-after-finish', () => {
 });
 
 ipcMain.handle('cancel-shutdown', () => {
-  if (shutdownTimer) {
-    clearTimeout(shutdownTimer);
-    shutdownTimer = null;
-  }
+  clearShutdownTimer();
   shutdownMode = 'nothing';
   return true;
 });
 
 function handleShutdownAfterFinish() {
+  if (closeFlushRequested || quitTeardownStarted) return;
   if (mcpUpdate.blocksTransfers()) return;
   if (shutdownMode === 'nothing') return;
 
   const { exec } = require('child_process');
 
-  // Notify renderer
   safeSend('shutdown-countdown', { mode: shutdownMode, seconds: 60 });
 
-  // Clear any previous countdown to prevent orphaned timers
-  if (shutdownTimer) clearTimeout(shutdownTimer);
+  clearShutdownTimer();
 
   shutdownTimer = setTimeout(() => {
-    // Read current mode at execution time (not captured at scheduling time)
+    shutdownTimer = null;
+    if (closeFlushRequested || quitTeardownStarted) return;
     if (shutdownMode === 'shutdown') {
       exec('shutdown /s /t 0', (err) => { if (err) debugLog(`shutdown failed: ${err.message}`); });
     } else if (shutdownMode === 'restart') {
@@ -7401,7 +8576,6 @@ function handleShutdownAfterFinish() {
     } else if (shutdownMode === 'sleep') {
       exec('rundll32.exe powrprof.dll,SetSuspendState 0,1,0', (err) => { if (err) debugLog(`sleep failed: ${err.message}`); });
     }
-    // else: mode was changed to 'nothing' during countdown — do nothing
   }, 60000);
 }
 

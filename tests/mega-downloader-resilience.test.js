@@ -2,11 +2,13 @@
 
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
+const { Readable } = require('node:stream');
 const test = require('node:test');
 const { request: undiciRequest } = require('undici');
 
@@ -34,6 +36,11 @@ const {
   getGlobalDirectSocketGovernor,
   unwrapErrorInfo,
   ivForOffset,
+  fetchDirectChunkBuffered,
+  drainReadableToBuffers,
+  openPartFile,
+  teardownCryptoWorkerPool,
+  teardownSparseWorker,
   decryptMegaChunk,
   decryptMegaChunkAsync,
   downloadMegaFileToPath,
@@ -1076,14 +1083,15 @@ test('hedged speculative tail retry and trickle eviction beat slow trickle proxy
             aborted = true;
           },
           async *[Symbol.asyncIterator]() {
+            const isAborted = () => aborted || Boolean(opts.signal && opts.signal.aborted);
             let pos = 0;
-            while (pos < slice.length && !aborted && !(opts.signal && opts.signal.aborted)) {
+            while (pos < slice.length && !isAborted()) {
               const partEnd = Math.min(slice.length, pos + 4096);
               yield slice.subarray(pos, partEnd);
               pos = partEnd;
               await new Promise((r) => setTimeout(r, 120));
             }
-            if (aborted || (opts.signal && opts.signal.aborted)) {
+            if (isAborted()) {
               const err = new Error('aborted');
               err.name = 'AbortError';
               throw err;
@@ -1457,7 +1465,7 @@ function createRawTcpServer(onSocket) {
 
 function createDualModeProxyServer() {
   const sockets = new Set();
-  const server = http.createServer((req, res) => {
+  const server = http.createServer((req, _res) => {
     const target = new URL(req.url);
     const upstream = net.connect(Number(target.port || 80), target.hostname);
     sockets.add(upstream);
@@ -1830,7 +1838,7 @@ test('hybrid mode preserves proxy pool on origin HTTPParserError, rotates gUrl, 
         const body = fixture.encrypted.subarray(start, end + 1);
         return {
           status: 200,
-          headers: new Headers({ 'content-length': String(body.length) }),
+          headers: new globalThis.Headers({ 'content-length': String(body.length) }),
           body: createAsyncBody([body]),
         };
       },
@@ -1855,6 +1863,521 @@ test('hybrid mode preserves proxy pool on origin HTTPParserError, rotates gUrl, 
     assert.equal(typeof lastEv.directSlots, 'number');
   } finally {
     clearLenientHttpHosts();
+    await fsp.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('consumeEncryptedStream backpressure bounds off-heap ArrayBuffer growth under slow disk writes without false timeout', async () => {
+  const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mega-bp-'));
+  const destPath = path.join(tempDir, 'backpressure.bin');
+  const totalBytes = 8 * 1024 * 1024;
+  const fixture = createEncryptedFixture(totalBytes, 141);
+
+  let peakArrayBuffersDelta = 0;
+  const baselineArrayBuffers = process.memoryUsage().arrayBuffers;
+  const sampleMem = () => {
+    const delta = process.memoryUsage().arrayBuffers - baselineArrayBuffers;
+    if (delta > peakArrayBuffersDelta) {
+      peakArrayBuffersDelta = delta;
+    }
+  };
+
+  const server = http.createServer((req, res) => {
+    const match = /\/(\d+)-(\d+)$/.exec(req.url || '');
+    if (!match) {
+      res.writeHead(400);
+      res.end();
+      return;
+    }
+    const start = Number(match[1]);
+    const end = Number(match[2]);
+    const slice = fixture.encrypted.subarray(start, end + 1);
+    res.writeHead(200, { 'Content-Length': String(slice.length) });
+    res.end(slice);
+  });
+
+  const origOpen = fs.promises.open;
+  let slowWrites = 0;
+  fs.promises.open = async function wrappedOpen(filePath, flags, mode) {
+    const handle = await origOpen.call(this, filePath, flags, mode);
+    if (String(filePath) === `${destPath}.part`) {
+      const origWrite = handle.write.bind(handle);
+      handle.write = async (...args) => {
+        slowWrites += 1;
+        sampleMem();
+        await new Promise((r) => setTimeout(r, 15));
+        sampleMem();
+        return origWrite(...args);
+      };
+    }
+    return handle;
+  };
+
+  try {
+    const port = await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', () => {
+        server.off('error', reject);
+        resolve(server.address().port);
+      });
+    });
+
+    const res = await downloadMegaFileToPath(fixture.meta, destPath, {
+      downloadMode: 'direct-only',
+      directConcurrency: 2,
+      directChunkSizeBytes: 4 * 1024 * 1024,
+      directTimeoutMs: 350,
+      requestDownloadUrlImpl: async () => ({
+        downloadUrl: `http://127.0.0.1:${port}/dl/bp`,
+        size: fixture.plain.length,
+      }),
+    });
+
+    assert.equal(res.fileSize, totalBytes);
+    assert.ok(slowWrites >= 8);
+    assert.ok(
+      peakArrayBuffersDelta < 18 * 1024 * 1024,
+      `expected bounded off-heap growth < 18 MiB, got ${Math.round(peakArrayBuffersDelta / (1024 * 1024))} MiB`
+    );
+    assert.deepEqual(await fsp.readFile(destPath), fixture.plain);
+    assert.equal(typeof teardownCryptoWorkerPool, 'function');
+    assert.equal(typeof teardownSparseWorker, 'function');
+  } finally {
+    fs.promises.open = origOpen;
+    await new Promise((resolve) => server.close(() => resolve()));
+    await fsp.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('fetchDirectChunkBuffered recovers body-phase UND_ERR_RES_CONTENT_LENGTH_MISMATCH via lenient fallback', async () => {
+  clearLenientHttpHosts();
+  const payload = Buffer.alloc(4096, 0x5c);
+  let requestCount = 0;
+  const originServer = createRawTcpServer((sock) => {
+    let raw = '';
+    sock.on('data', (buf) => {
+      raw += buf.toString('latin1');
+      if (!raw.includes('\r\n\r\n')) return;
+      requestCount += 1;
+      if (requestCount === 1) {
+        const header =
+          'HTTP/1.1 200 OK\r\n' +
+          `Content-Length: ${payload.length}\r\n` +
+          'Connection: close\r\n' +
+          '\r\n';
+        sock.write(header);
+        sock.end(payload.subarray(0, 1024));
+        return;
+      }
+      const header =
+        'HTTP/1.1 200 OK\r\n' +
+        `Content-Length: ${payload.length}\r\n` +
+        'Connection: close\r\n' +
+        '\r\n';
+      sock.write(header);
+      sock.end(payload);
+    });
+  });
+
+  try {
+    const port = await originServer.listen();
+    const url = `http://127.0.0.1:${port}/dl/cl-body-mismatch/0-4095`;
+    const res = await fetchDirectChunkBuffered(url, { timeoutMs: 3000 });
+    assert.equal(requestCount, 2);
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, payload);
+    assert.equal(isLenientHttpHost(url), true);
+  } finally {
+    clearLenientHttpHosts();
+    await originServer.close();
+  }
+});
+
+test('proxy port containing 407 does not trigger false MEGA_PROXY_AUTH_REQUIRED fast-fail', async () => {
+  const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mega-port407-'));
+  const destPath = path.join(tempDir, 'port407.bin');
+  const fixture = createEncryptedFixture(64 * 1024, 142);
+
+  const blocked = new Set();
+  const proxy = { key: 'http://127.0.0.1:40799', host: '127.0.0.1', port: 40799, protocol: 'http', tier: 'private' };
+  const proxyManager = {
+    async ensureLoaded() {},
+    async prewarm() {},
+    async waitForHealthyProxies() {},
+    acquireProxy() {
+      return blocked.has(proxy.key) ? null : proxy;
+    },
+    releaseProxy() {},
+    async fetchChunkViaProxy() {
+      const err = new Error('connect ECONNREFUSED 127.0.0.1:40799');
+      err.code = 'ECONNREFUSED';
+      throw err;
+    },
+    markSuccess() {},
+    softExclude() {},
+    blockProxy(key) {
+      blocked.add(key);
+    },
+    getStats() {
+      return {
+        total: 1,
+        privateTotal: 1,
+        blocked: blocked.size,
+        verifiedHealthy: 0,
+        activeInFlight: 0,
+        softExcluded: 0,
+        banned509: 0,
+      };
+    },
+  };
+
+  try {
+    await assert.rejects(
+      () => downloadMegaFileToPath(fixture.meta, destPath, {
+        downloadMode: 'proxy-swarm',
+        proxyMaxParallelSlots: 4,
+        proxyManager,
+        requestDownloadUrlImpl: async () => ({
+          downloadUrl: 'http://cdn-port407.test/dl/file',
+          size: fixture.plain.length,
+        }),
+      }),
+      (err) => err && err.code === 'MEGA_NO_HEALTHY_PROXIES'
+    );
+  } finally {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('direct-only mode with Real-Debrid key uses RD on HTTP 509, and hung RD times out into SmartProxy while cancelling error body', async () => {
+  const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mega-rd-509-'));
+  const fixture = createEncryptedFixture(64 * 1024, 143);
+  const metaWithUrl = { ...fixture.meta, sourceKind: 'file', rawUrl: 'https://mega.nz/file/RDTEST01#key' };
+
+  try {
+    let rdUnrestrictCalls = 0;
+    const directOnlyDest = path.join(tempDir, 'rd-direct-only.bin');
+    const rdRes = await downloadMegaFileToPath(metaWithUrl, directOnlyDest, {
+      downloadMode: 'direct-only',
+      stageMode: 'auto',
+      realDebridApiKey: 'demo-rd-token',
+      realDebridApiBaseUrl: 'https://rd.test/rest/1.0',
+      requestDownloadUrlImpl: async () => ({
+        downloadUrl: 'https://cdn-509.test/dl/file',
+        size: fixture.plain.length,
+      }),
+      fetchImpl: async (url) => {
+        if (url.includes('rd.test/rest/1.0/unrestrict/link')) {
+          rdUnrestrictCalls += 1;
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return { download: 'https://rd-dl.test/plain.bin', filesize: fixture.plain.length };
+            },
+          };
+        }
+        if (url === 'https://rd-dl.test/plain.bin') {
+          return {
+            ok: true,
+            status: 200,
+            body: createAsyncBody([fixture.plain]),
+          };
+        }
+        return {
+          ok: false,
+          status: 509,
+          headers: new globalThis.Headers({ 'x-mega-error': '509' }),
+          body: createAsyncBody([]),
+        };
+      },
+    });
+    assert.equal(rdUnrestrictCalls, 1);
+    assert.equal(rdRes.stage, 'real-debrid');
+    assert.deepEqual(await fsp.readFile(directOnlyDest), fixture.plain);
+
+    let rdAbortedByTimeout = false;
+    let proxyFallbackUsed = 0;
+    const fallbackDest = path.join(tempDir, 'rd-timeout-proxy.bin');
+    const mockProxy = { key: 'http://10.77.0.1:8080', host: '10.77.0.1', port: 8080, protocol: 'http', tier: 'private' };
+    const proxyManager = {
+      async ensureLoaded() {},
+      async prewarm() {},
+      async waitForHealthyProxies() {},
+      acquireProxy() {
+        return mockProxy;
+      },
+      releaseProxy() {},
+      async fetchChunkViaProxy(chunkUrl) {
+        proxyFallbackUsed += 1;
+        const { start, end } = parseRangeFromChunkUrl(chunkUrl);
+        return {
+          status: 206,
+          headers: {},
+          body: fixture.encrypted.subarray(start, end + 1),
+        };
+      },
+      markSuccess() {},
+      softExclude() {},
+      blockProxy() {},
+      getStats() {
+        return { total: 1, privateTotal: 1, verifiedHealthy: 1, blocked: 0, banned509: 0, softExcluded: 0 };
+      },
+    };
+
+    const t0 = Date.now();
+    const fallbackRes = await downloadMegaFileToPath(metaWithUrl, fallbackDest, {
+      downloadMode: 'auto',
+      realDebridApiKey: 'demo-rd-token',
+      realDebridApiBaseUrl: 'https://rd-hang.test/rest/1.0',
+      rdUnrestrictTimeoutMs: 70,
+      proxyManager,
+      requestDownloadUrlImpl: async () => ({
+        downloadUrl: 'http://cdn-509-fallback.test/dl/file',
+        size: fixture.plain.length,
+      }),
+      fetchImpl: async (url, init) => {
+        if (url.includes('rd-hang.test')) {
+          return new Promise((_resolve, reject) => {
+            init.signal.addEventListener('abort', () => {
+              rdAbortedByTimeout = true;
+              reject(init.signal.reason || new Error('aborted'));
+            }, { once: true });
+          });
+        }
+        return {
+          ok: false,
+          status: 509,
+          headers: new globalThis.Headers({ 'x-mega-error': '509' }),
+          body: createAsyncBody([]),
+        };
+      },
+    });
+    assert.equal(rdAbortedByTimeout, true);
+    assert.ok(Date.now() - t0 < 2000);
+    assert.ok(proxyFallbackUsed >= 1);
+    assert.equal(fallbackRes.stage, 'smart-proxy');
+    assert.deepEqual(await fsp.readFile(fallbackDest), fixture.plain);
+
+    let cancelledErrorBody = false;
+    const cancelDest = path.join(tempDir, 'rd-cancel-body.bin');
+    const cancelRes = await downloadMegaFileToPath(metaWithUrl, cancelDest, {
+      downloadMode: 'auto',
+      realDebridApiKey: 'demo-rd-token',
+      realDebridApiBaseUrl: 'https://rd-err.test/rest/1.0',
+      proxyManager,
+      requestDownloadUrlImpl: async () => ({
+        downloadUrl: 'http://cdn-509-cancel.test/dl/file',
+        size: fixture.plain.length,
+      }),
+      fetchImpl: async (url) => {
+        if (url.includes('rd-err.test/rest/1.0/unrestrict/link')) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return { download: 'https://rd-err-dl.test/fail.bin', filesize: fixture.plain.length };
+            },
+          };
+        }
+        if (url === 'https://rd-err-dl.test/fail.bin') {
+          return {
+            ok: false,
+            status: 503,
+            body: {
+              cancel() {
+                cancelledErrorBody = true;
+                return Promise.resolve();
+              },
+            },
+          };
+        }
+        return {
+          ok: false,
+          status: 509,
+          headers: new globalThis.Headers({ 'x-mega-error': '509' }),
+          body: createAsyncBody([]),
+        };
+      },
+    });
+    assert.equal(cancelledErrorBody, true);
+    assert.equal(cancelRes.stage, 'smart-proxy');
+  } finally {
+    await fsp.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('openPartFile retries transient EBUSY/EPERM/EACCES and drainReadableToBuffers guards pre-settled streams', async () => {
+  const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mega-open-retry-'));
+  const partPath = path.join(tempDir, 'retry.part');
+  const origOpen = fs.promises.open;
+  let attempts = 0;
+
+  fs.promises.open = async function flakyOpen(targetPath, flags, mode) {
+    if (String(targetPath) === partPath && attempts < 2) {
+      attempts += 1;
+      const err = new Error('transient lock');
+      err.code = attempts === 1 ? 'EBUSY' : 'EPERM';
+      throw err;
+    }
+    return origOpen.call(this, targetPath, flags, mode);
+  };
+
+  try {
+    const handle = await openPartFile(partPath, 1024, { sparse: false });
+    assert.equal(attempts, 2);
+    await handle.close();
+
+    const endedStream = Readable.from([]);
+    endedStream.resume();
+    await new Promise((resolve) => endedStream.once('end', resolve));
+    const endedChunks = await drainReadableToBuffers(endedStream);
+    assert.deepEqual(endedChunks, []);
+
+    const destroyedStream = new Readable({ read() {} });
+    destroyedStream.destroy();
+    await assert.rejects(
+      () => drainReadableToBuffers(destroyedStream),
+      (err) => err && err.code === 'ERR_STREAM_PREMATURE_CLOSE'
+    );
+
+    const erroredStream = new Readable({ read() {} });
+    erroredStream.on('error', () => {});
+    erroredStream.destroy(Object.assign(new Error('boom'), { code: 'E_PRE_ERR' }));
+    await assert.rejects(
+      () => drainReadableToBuffers(erroredStream),
+      (err) => err && err.code === 'E_PRE_ERR'
+    );
+  } finally {
+    fs.promises.open = origOpen;
+    await fsp.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('mid-download proxyManager.retire() allows active downloadMegaFileToPath to finish before closing manager', async () => {
+  const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mega-retire-dl-'));
+  const destPath = path.join(tempDir, 'retire-ok.bin');
+  const fixture = createEncryptedFixture(128 * 1024, 144);
+  let retiredTriggered = false;
+  let manager = null;
+
+  const proxyServer = http.createServer((req, res) => {
+    const match = /\/(\d+)-(\d+)$/.exec(req.url || '');
+    const start = match ? Number(match[1]) : 0;
+    const end = match ? Number(match[2]) : fixture.encrypted.length - 1;
+    const slice = fixture.encrypted.subarray(start, end + 1);
+    if (!retiredTriggered && manager) {
+      retiredTriggered = true;
+      manager.retire();
+    }
+    setTimeout(() => {
+      if (res.destroyed) return;
+      res.writeHead(200, { 'Content-Length': String(slice.length) });
+      res.end(slice);
+    }, 30);
+  });
+
+  try {
+    const port = await new Promise((resolve, reject) => {
+      proxyServer.once('error', reject);
+      proxyServer.listen(0, '127.0.0.1', () => {
+        proxyServer.off('error', reject);
+        resolve(proxyServer.address().port);
+      });
+    });
+    manager = new MegaSmartProxyManager({
+      customProxies: `http://127.0.0.1:${port}`,
+      usePublicProxyFallback: false,
+      connectTimeoutMs: 2000,
+      idleTimeoutMs: 2000,
+      totalTimeoutMs: 5000,
+    });
+    const res = await downloadMegaFileToPath(fixture.meta, destPath, {
+      downloadMode: 'proxy-swarm',
+      proxyMaxParallelSlots: 2,
+      proxyChunkSizeBytes: 32 * 1024,
+      proxyManager: manager,
+      requestDownloadUrlImpl: async () => ({
+        downloadUrl: 'http://cdn-retire.test/dl/file144',
+        size: fixture.plain.length,
+      }),
+    });
+    assert.equal(retiredTriggered, true);
+    assert.equal(res.fileSize, fixture.plain.length);
+    assert.deepEqual(await fsp.readFile(destPath), fixture.plain);
+    assert.equal(manager._retired, true);
+    assert.equal(manager._closed, true);
+  } finally {
+    if (manager) await manager.close();
+    await new Promise((resolve) => proxyServer.close(() => resolve()));
+    await fsp.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('healthy slow proxy pool under 256 KiB/s completes without trickle self-ban', async () => {
+  const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mega-slow-pool-'));
+  const destPath = path.join(tempDir, 'slow-pool.bin');
+  const chunkBytes = 32 * 1024;
+  const fixture = createEncryptedFixture(chunkBytes * 8, 145);
+
+  const manager = new MegaSmartProxyManager({
+    customProxies: [
+      'http://10.88.0.1:8080',
+      'http://10.88.0.2:8080',
+      'http://10.88.0.3:8080',
+      'http://10.88.0.4:8080',
+    ].join('\n'),
+    usePublicProxyFallback: false,
+  });
+  manager.prewarm = async () => ({ probed: 0, promoted: 0, blocked: 0, healthyCount: 4, skipped: true });
+  manager.waitForHealthyProxies = async () => 4;
+
+  manager.openProxyChunkStream = async (url, proxy) => {
+    const { start, end } = parseRangeFromChunkUrl(url);
+    const slice = fixture.encrypted.subarray(start, end + 1);
+    const step = Math.floor(slice.length / 4);
+    const body = {
+      on() {},
+      destroy() {},
+      async *[Symbol.asyncIterator]() {
+        for (let offset = 0; offset < slice.length; offset += step) {
+          yield slice.subarray(offset, Math.min(slice.length, offset + step));
+          if (offset + step < slice.length) {
+            await new Promise((r) => setTimeout(r, 45));
+          }
+        }
+      },
+    };
+    return {
+      status: 200,
+      headers: { 'content-length': String(slice.length) },
+      body,
+      touchActivity() {},
+      setIdlePaused() {},
+      destroyPool() {},
+      release: () => manager.releaseProxy(proxy.key),
+    };
+  };
+
+  try {
+    const res = await downloadMegaFileToPath(fixture.meta, destPath, {
+      downloadMode: 'proxy-swarm',
+      proxyMaxParallelSlots: 4,
+      proxyChunkSizeBytes: chunkBytes,
+      trickleMinElapsedMs: 250,
+      trickleMinSamples: 2,
+      proxyManager: manager,
+      requestDownloadUrlImpl: async () => ({
+        downloadUrl: 'http://cdn-slow-pool.test/dl/file145',
+        size: fixture.plain.length,
+      }),
+    });
+    assert.equal(res.fileSize, fixture.plain.length);
+    assert.equal(res.stats.trickleEvictions, 0);
+    assert.equal(manager.getStats().blocked, 0);
+    assert.deepEqual(await fsp.readFile(destPath), fixture.plain);
+  } finally {
+    await manager.close();
     await fsp.rm(tempDir, { recursive: true, force: true });
   }
 });

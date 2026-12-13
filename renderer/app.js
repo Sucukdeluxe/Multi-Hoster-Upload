@@ -1,11 +1,11 @@
 const HOSTERS = ['doodstream.com', 'voe.sx', 'vidmoly.me', 'byse.sx', 'clouddrop.cc'];
 window.api?.reportStartupPhase?.('script-started');
 function _markI18nIgnoredSubtrees() {
-  for (const id of ['queueBody', 'recentFilesBody', 'historyBody', 'queueHosterFilter']) {
+  for (const id of ['queueBody', 'recentFilesBody', 'historyBody', 'queueHosterFilter', 'uploadSpeedValue']) {
     const el = document.getElementById(id);
     if (el) el.setAttribute('data-i18n-ignore', '1');
   }
-  document.querySelectorAll('.upload-telemetry-value, .upload-speed-sparkline').forEach(el => {
+  document.querySelectorAll('.upload-telemetry-value').forEach(el => {
     el.setAttribute('data-i18n-ignore', '1');
   });
 }
@@ -107,6 +107,7 @@ function refreshLocalizedRuntimeUi() {
   if (hint && activeRecentTab) hint.textContent = localizeUiText(activeRecentTab.dataset.panel === 'statsTab' ? 'Upload-Statistiken' : 'Zuletzt erzeugte Upload-Links');
   renderManagedOnlineBackups();
   renderManagedOnlineBackupRefreshIssue();
+  if (_currentAppVersion) setApplicationVersion(_currentAppVersion);
   window.UploadStatisticsView?.localize();
 }
 
@@ -228,7 +229,12 @@ let config = { hosters: {}, hosterSettings: {}, globalSettings: {} };
 let hosterSettings = {};
 let uploading = false;
 let _uploadStartInFlight = false;
+let _uploadStartPromise = null;
 let _cancelUploadInFlight = false;
+let _cancelUploadGen = 0;
+let _batchManuallyAborted = false;
+let _hasCompletedSessionBatch = false;
+let _currentAppVersion = '';
 let _importLogInFlight = false;
 let _applyingHosterSelection = false;
 let _jobLogRequestGen = 0;
@@ -237,6 +243,74 @@ let pendingUploadStartCount = 0;
 let _rendererBatchGen = 0;
 const _inFlightRetryJobIds = new Set();
 const _inFlightRetryCounts = new Map();
+const _modalFocusStack = [];
+const MODAL_FOCUSABLE_SELECTOR = 'a[href], button:not([disabled]):not([hidden]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function _isElementVisible(el) {
+  if (!el || !el.isConnected) return false;
+  if (el.style.display === 'none' || el.hidden) return false;
+  return window.getComputedStyle(el).display !== 'none';
+}
+
+function _getVisibleModalFocusables(modal) {
+  if (!modal) return [];
+  return Array.from(modal.querySelectorAll(MODAL_FOCUSABLE_SELECTOR)).filter(el => {
+    if (el.hidden || el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+    const style = window.getComputedStyle(el);
+    return style.display !== 'none' && style.visibility !== 'hidden';
+  });
+}
+
+function _pushModalFocus(modal, options = {}) {
+  if (!modal) return;
+  const existingIdx = _modalFocusStack.findIndex(entry => entry.modal === modal);
+  if (existingIdx >= 0) {
+    const [existing] = _modalFocusStack.splice(existingIdx, 1);
+    _modalFocusStack.push(existing);
+  } else {
+    const returnFocus = options.returnFocus instanceof HTMLElement
+      ? options.returnFocus
+      : (document.activeElement instanceof HTMLElement && !modal.contains(document.activeElement) ? document.activeElement : null);
+    _modalFocusStack.push({ modal, returnFocus, fallbackFocusId: options.fallbackFocusId || '' });
+  }
+  const focusInitial = () => {
+    if (!_isElementVisible(modal)) return;
+    if (options.initialFocus) {
+      const target = typeof options.initialFocus === 'function' ? options.initialFocus() : options.initialFocus;
+      if (target instanceof HTMLElement && target.isConnected && !target.disabled && _isElementVisible(target)) {
+        target.focus();
+        return;
+      }
+    }
+    const focusables = _getVisibleModalFocusables(modal);
+    if (focusables.length > 0) focusables[0].focus();
+  };
+  if (options.syncFocus) focusInitial();
+  else requestAnimationFrame(focusInitial);
+}
+
+function _popModalFocus(modal, options = {}) {
+  if (!modal) return;
+  const idx = _modalFocusStack.findIndex(entry => entry.modal === modal);
+  let entry = null;
+  if (idx >= 0) [entry] = _modalFocusStack.splice(idx, 1);
+  if (options.skipRestore) return;
+  const target = entry?.returnFocus && entry.returnFocus.isConnected && _isElementVisible(entry.returnFocus)
+    ? entry.returnFocus
+    : (entry?.fallbackFocusId ? document.getElementById(entry.fallbackFocusId) : null);
+  if (target instanceof HTMLElement && target.isConnected && _isElementVisible(target)) {
+    target.focus();
+  }
+}
+
+function _getTopActiveModal() {
+  for (let i = _modalFocusStack.length - 1; i >= 0; i--) {
+    const entry = _modalFocusStack[i];
+    if (_isElementVisible(entry.modal)) return entry.modal;
+    _modalFocusStack.splice(i, 1);
+  }
+  return null;
+}
 
 function _markInFlightRetryJobs(jobs, batchGen = null) {
   if (!Array.isArray(jobs)) return;
@@ -432,13 +506,31 @@ function isConfigWriteImportGateError(error) {
 }
 
 function isRejectedConfigWrite(error) {
-  return isConfigWriteImportGateError(error)
-    || String(error && error.message ? error.message : error).includes('MCP-Update wird vorbereitet');
+  if (isConfigWriteImportGateError(error)) return true;
+  if (error instanceof TypeError || error instanceof RangeError || error instanceof SyntaxError) return true;
+  const code = String(error?.code || '');
+  if (['VALIDATION_ERROR', 'INVALID_INPUT', 'INVALID_PROXY_LIST', 'INVALID_PROXY_URL', 'EINVAL', 'EISDIR', 'ENOTDIR'].includes(code)) return true;
+  const message = String(error && error.message ? error.message : error);
+  if (message.includes('MCP-Update wird vorbereitet')) return true;
+  if (/Upload-Log-Pfad ungültig|Invalid upload log path|Datei und Ordner verwechselt|file and directory do not match|ungültig|invalid|verwechselt|nicht zulässig|nicht erlaubt|erforderlich|rejected|must be|required/i.test(message)) {
+    return true;
+  }
+  return false;
 }
 
-function retainFailedConfigWrite(operation, epoch, preserveAcrossImport) {
+function supersedeFailedConfigWriteKind(kind) {
+  if (!kind) return;
+  for (let i = failedConfigWriteOperations.length - 1; i >= 0; i--) {
+    if (failedConfigWriteOperations[i].kind === kind) {
+      failedConfigWriteOperations.splice(i, 1);
+    }
+  }
+}
+
+function retainFailedConfigWrite(operation, epoch, preserveAcrossImport, kind = '') {
+  if (kind) supersedeFailedConfigWriteKind(kind);
   if (!failedConfigWriteOperations.some(entry => entry.operation === operation)) {
-    failedConfigWriteOperations.push({ operation, epoch, preserveAcrossImport });
+    failedConfigWriteOperations.push({ operation, epoch, preserveAcrossImport, kind });
   }
 }
 
@@ -453,7 +545,7 @@ async function retryFailedConfigWrites() {
       await entry.operation();
       failedConfigWriteOperations.shift();
     } catch (error) {
-      if (isConfigWriteImportGateError(error)) {
+      if (isRejectedConfigWrite(error)) {
         failedConfigWriteOperations.shift();
         continue;
       }
@@ -472,22 +564,24 @@ function enqueueConfigWriteOperation(operation) {
 function runConfigWrite(operation, options = {}) {
   const epoch = configWriteEpoch;
   const preserveAcrossImport = options.preserveAcrossImport === true;
+  const kind = typeof options.kind === 'string' ? options.kind : '';
   const allowedDuringClose = options.allowDuringClose === true || closeWriteAccessDepth > 0;
   const blockedByImport = configImportInProgress && !preserveAcrossImport;
   const blockedByClose = closePreparationState !== 'open' && !allowedDuringClose;
   return enqueueConfigWriteOperation(async () => {
     if (blockedByClose || (closePreparationState === 'sealed' && !allowedDuringClose)) throw createClosedConfigWriteError();
     if (!preserveAcrossImport && (blockedByImport || configImportInProgress || epoch !== configWriteEpoch)) throw createSupersededConfigWriteError();
+    if (kind) supersedeFailedConfigWriteKind(kind);
     try {
       await retryFailedConfigWrites();
     } catch (error) {
-      retainFailedConfigWrite(operation, epoch, preserveAcrossImport);
+      retainFailedConfigWrite(operation, epoch, preserveAcrossImport, kind);
       throw error;
     }
     try {
       return await operation();
     } catch (error) {
-      if (!isRejectedConfigWrite(error)) retainFailedConfigWrite(operation, epoch, preserveAcrossImport);
+      if (!isRejectedConfigWrite(error)) retainFailedConfigWrite(operation, epoch, preserveAcrossImport, kind);
       throw error;
     }
   }).promise;
@@ -508,26 +602,28 @@ function snapshotConfigWritePayload(payload) {
 
 function saveConfigTracked(configPatch) {
   const payload = snapshotConfigWritePayload(configPatch);
-  return runConfigWrite(() => window.api.saveConfig(payload));
+  const patchKeys = payload && typeof payload === 'object' ? Object.keys(payload).sort().join(',') : '';
+  return runConfigWrite(() => window.api.saveConfig(payload), { kind: patchKeys ? `save-config:${patchKeys}` : 'save-config' });
 }
 
 function saveHosterSettingsTracked(settings) {
   const payload = snapshotConfigWritePayload(settings);
-  return runConfigWrite(() => window.api.saveHosterSettings(payload));
+  return runConfigWrite(() => window.api.saveHosterSettings(payload), { kind: 'save-hoster-settings' });
 }
 
-function saveGlobalSettingsTracked(settings) {
+function saveGlobalSettingsTracked(settings, options = {}) {
   const payload = snapshotConfigWritePayload(settings);
-  return runConfigWrite(() => window.api.saveGlobalSettings(payload));
+  const kind = typeof options.kind === 'string' && options.kind ? options.kind : 'save-global-settings';
+  return runConfigWrite(() => window.api.saveGlobalSettings(payload), { kind });
 }
 
 function savePendingQueueTracked(pendingQueue) {
-  return runConfigWrite(() => window.api.savePendingQueue(pendingQueue), { preserveAcrossImport: true });
+  return runConfigWrite(() => window.api.savePendingQueue(pendingQueue), { preserveAcrossImport: true, kind: 'save-pending-queue' });
 }
 
 function setAlwaysOnTopTracked(value) {
   const enabled = !!value;
-  return runConfigWrite(() => window.api.setAlwaysOnTop(enabled));
+  return runConfigWrite(() => window.api.setAlwaysOnTop(enabled), { kind: 'set-always-on-top' });
 }
 
 function flushConfigWrites() {
@@ -612,7 +708,7 @@ let _queueFilterCache = { filter: '', source: null, result: [] };
 // History state
 let historyRowsData = [];
 let historySortState = { key: 'date', direction: 'desc' };
-let _historySortClicked = false;
+let _historyLoadError = false;
 let historySidebarCounts = { total: 0, success: 0, error: 0, skipped: 0 };
 let accountSidebarFilter = 'all';
 let historySidebarFilter = 'all';
@@ -1697,11 +1793,13 @@ async function toggleAutomationPauseResume() {
   if (automationPauseResumeBusy) return;
   const snapshot = createAutomationStatusSnapshot();
   const resume = snapshot.paused === true;
+  const cancelGenBeforePause = _cancelUploadGen;
   const pausingJobIds = resume
     ? null
     : new Set(queueJobs
       .filter(job => ['queued', 'getting-server', 'uploading', 'retrying'].includes(job.status))
       .map(job => job.id));
+  if (!resume) _cancelAutoRetry(true);
   automationPauseResumeBusy = true;
   updateQueueActionButtons(snapshot);
   try {
@@ -1713,9 +1811,12 @@ async function toggleAutomationPauseResume() {
     if (resume) {
       await resumeAutomationPausedJobs();
     } else {
-      for (const job of queueJobs) {
-        if (pausingJobIds.has(job.id) && ['queued', 'getting-server', 'uploading', 'retrying'].includes(job.status)) {
-          job.automationPaused = true;
+      _cancelAutoRetry(true);
+      if (_cancelUploadGen === cancelGenBeforePause) {
+        for (const job of queueJobs) {
+          if (pausingJobIds.has(job.id) && ['queued', 'getting-server', 'uploading', 'retrying'].includes(job.status)) {
+            job.automationPaused = true;
+          }
         }
       }
       queuePersistThrottle.cancel();
@@ -1807,7 +1908,7 @@ async function init() {
   autoHealthCheckEnabled = loadAutoCheckPreference();
   if (config.globalSettings?.autoHealthCheckEnabled !== autoHealthCheckEnabled) {
     config.globalSettings = { ...(config.globalSettings || {}), autoHealthCheckEnabled };
-    saveGlobalSettingsTracked(config.globalSettings).catch(() => {});
+    saveGlobalSettingsTracked({ autoHealthCheckEnabled }, { kind: 'save-global-settings-patch:autoHealthCheckEnabled' }).catch(() => {});
   }
   ensureAccountStatusEntries();
   syncSelectedUploadHosters();
@@ -1829,7 +1930,7 @@ async function init() {
   loadHistory();
   await window.AccountStatus.subscribeAccountPauseSnapshots(window.api, _applySessionFailedSnapshot);
   renderRecentUploadsPanel();
-  updateUploadView();
+  updateUploadView({ rebuildPreview: queueJobs.length === 0 });
   updateStatusBar();
   const interruptedCount = queueJobs.filter(job => job.interrupted).length;
   if (interruptedCount > 0) showCopyToast(interruptedCount === 1 ? '1 unterbrochener Upload kann fortgesetzt werden.' : `${_formatUiInteger(interruptedCount)} unterbrochene Uploads können fortgesetzt werden.`, 7000);
@@ -1890,12 +1991,12 @@ async function init() {
   });
   window.api.onLogPathAutoUpdated((data) => {
     if (!data || !data.logFilePath) return;
-    // Keep the in-memory config and the visible Settings input in sync so
-    // the user sees the path that's actually being written to, and the
-    // next save from the UI doesn't revert it.
     if (config && config.globalSettings) config.globalSettings.logFilePath = data.logFilePath;
     const input = document.getElementById('logFilePathInput');
-    if (input) input.value = data.logFilePath;
+    if (input) {
+      input.value = data.logFilePath;
+      _patchSettingsBaselineControl('logFilePathInput', data.logFilePath);
+    }
     showCopyToast(`Log-Pfad automatisch auf funktionierenden Ordner gesetzt`, 5000);
   });
   window.api.onAccountRotationLog((entry) => {
@@ -1933,9 +2034,8 @@ async function init() {
   });
   setInterval(_updateAccountPauseCountdowns, 1000);
 
-  // Drop target window: files dropped on the small floating window
   window.api.onDropTargetFiles((paths) => {
-    addPathsToQueue(paths);
+    enqueueDroppedPaths(paths).catch(console.error);
   });
 
   window.api.debugLog('init complete, all listeners registered');
@@ -2011,10 +2111,21 @@ function _isHistoryTabActive() {
   }
   if (tabBar) {
     if (tabIndicator) {
-      tabIndicator.style.transition = 'none';
-      syncTabIndicator(activeTab);
-      requestAnimationFrame(() => { tabIndicator.style.transition = ''; });
-      window.addEventListener('resize', () => syncTabIndicator(activeTab));
+      let tabIndicatorResizeRaf = 0;
+      const syncTabIndicatorImmediate = (tab) => {
+        tabIndicator.style.transition = 'none';
+        syncTabIndicator(tab);
+        void tabIndicator.offsetWidth;
+        requestAnimationFrame(() => { tabIndicator.style.transition = ''; });
+      };
+      syncTabIndicatorImmediate(activeTab);
+      window.addEventListener('resize', () => {
+        if (tabIndicatorResizeRaf) window.cancelAnimationFrame(tabIndicatorResizeRaf);
+        tabIndicatorResizeRaf = window.requestAnimationFrame(() => {
+          tabIndicatorResizeRaf = 0;
+          syncTabIndicatorImmediate(activeTab);
+        });
+      });
     }
     tabBar.addEventListener('click', (e) => handle(e.target));
     tabBar.addEventListener('keydown', (e) => {
@@ -2165,7 +2276,7 @@ async function _handleMenuAction(action) {
     case 'add-files': document.getElementById('addFilesBtn')?.click(); break;
     case 'add-folder': document.getElementById('addFolderBtn')?.click(); break;
     case 'add-mega-links': openMegaImportModal(); break;
-    case 'backup-export': doBackupExport(); break;
+    case 'backup-export': doBackupExport({ fromMenu: true }); break;
     case 'backup-import': doBackupImport(); break;
     case 'online-backup-create': openOnlineBackupCreate(); break;
     case 'online-backup-restore': openOnlineBackupRestore(); break;
@@ -2287,24 +2398,32 @@ function _menuSaveParallel(v) {
   const n = Math.max(0, Math.min(100, parseInt(v, 10) || 0));
   const current = config.globalSettings?.parallelUploadCount ?? 0;
   if (current === n) return n;
-  const gs = { ...(config.globalSettings || {}), parallelUploadCount: n };
-  config.globalSettings = gs;
-  saveGlobalSettingsTracked(gs).catch(() => {});
+  config.globalSettings = { ...(config.globalSettings || {}), parallelUploadCount: n };
+  saveGlobalSettingsTracked({ parallelUploadCount: n }, { kind: 'save-global-settings-patch:parallelUploadCount' }).catch(() => {});
   const mirror = document.getElementById('parallelUploadCountInput');
-  if (mirror) mirror.value = String(n);
+  if (mirror) {
+    mirror.value = String(n);
+    _patchSettingsBaselineControl('parallelUploadCountInput', String(n));
+  }
   return n;
 }
 
 function _menuSaveSpeedMbs(mbs, enabled) {
   const parsed = Math.max(0, Math.min(100000, _parseDecimalInput(mbs)));
   const kbs = enabled ? Math.round(parsed * 1000) : 0;
+  const formatted = enabled ? String(+(parsed.toFixed(2))) : '0';
+  const sInput = document.getElementById('menuSpeedInput');
+  if (sInput) sInput.value = formatted;
   const current = config.globalSettings?.globalMaxSpeedKbs || 0;
   if (current === kbs) return;
-  const gs = { ...(config.globalSettings || {}), globalMaxSpeedKbs: kbs };
-  config.globalSettings = gs;
-  saveGlobalSettingsTracked(gs).catch(() => {});
+  config.globalSettings = { ...(config.globalSettings || {}), globalMaxSpeedKbs: kbs };
+  saveGlobalSettingsTracked({ globalMaxSpeedKbs: kbs }, { kind: 'save-global-settings-patch:globalMaxSpeedKbs' }).catch(() => {});
   const mirror = document.getElementById('globalMaxSpeedMbsInput');
-  if (mirror) mirror.value = _formatSpeedMbsValue(kbs);
+  const mirrorValue = _formatSpeedMbsValue(kbs);
+  if (mirror) {
+    mirror.value = mirrorValue;
+    _patchSettingsBaselineControl('globalMaxSpeedMbsInput', mirrorValue);
+  }
 }
 
 function _initMenuSettingsControls() {
@@ -2415,8 +2534,9 @@ function getAccountDisplayName(name, account) {
 function maskCredential(value, keep = 4) {
   const text = String(value || '').trim();
   if (!text) return '';
-  if (text.length <= keep) return text;
-  return `${text.slice(0, keep)}…${text.slice(-2)}`;
+  if (text.length <= 6) return '••••';
+  const prefixLen = Math.min(keep, Math.max(1, text.length - 4));
+  return `${text.slice(0, prefixLen)}…${text.slice(-2)}`;
 }
 
 function ensureAccountStatusEntries() {
@@ -2558,6 +2678,11 @@ function openHosterModal() {
   if (modal) {
     modal.style.display = 'flex';
     modal.setAttribute('aria-hidden', 'false');
+    _pushModalFocus(modal, {
+      initialFocus: () => modal.querySelector('input[data-hoster-modal], #confirmHosterModalBtn, #cancelHosterModalBtn'),
+      fallbackFocusId: 'addFilesBtn',
+      syncFocus: true
+    });
   }
 }
 
@@ -2566,6 +2691,7 @@ function closeHosterModal() {
   if (modal) {
     modal.style.display = 'none';
     modal.setAttribute('aria-hidden', 'true');
+    _popModalFocus(modal);
   }
 }
 
@@ -2596,7 +2722,7 @@ async function applyHosterSelection() {
     }
     clearDedupKeysForPaths(pendingPaths);
     renderHosterSummary();
-    if (pendingPaths.size > 0) buildQueuePreview();
+    if (pendingPaths.size > 0) buildQueuePreview(admittedFiles);
     if (uploading && pendingPaths.size > 0 && !(await isAutomationPaused())) {
       const newJobs = queueJobs.filter(j => j.status === 'preview' && pendingPaths.has(j.file));
       if (newJobs.length > 0) {
@@ -2623,7 +2749,7 @@ async function applyHosterSelection() {
         persistQueueStateSoon(true);
       }
     }
-    updateUploadView();
+    updateUploadView({ rebuildPreview: false });
     persistQueueStateSoon(true);
     if (regularInjectionFailure) {
       showCopyToast(regularInjectionFailure, 6500);
@@ -2743,44 +2869,48 @@ function restoreQueueStateFromConfig() {
   const rawJobs = Array.isArray(pending.queueJobs)
     ? pending.queueJobs
       .filter(job => job && job.fileName && job.hoster)
-      .map(job => ({
-        id: job.id || `restored-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        uploadId: null,
-        file: job.file || '',
-        fileName: job.fileName,
-        hoster: job.hoster,
-        ...(job.sourceType === 'mega' ? {
-          sourceType: 'mega',
-          megaMeta: job.megaMeta || null,
-          remoteResume: job.remoteResume || null
-        } : {}),
-        status: normalizeRestoredJobStatus(job.status),
-        bytesUploaded: job.status === 'done' ? (job.bytesTotal || 0) : 0,
-        bytesTotal: job.bytesTotal || 0,
-        speedKbs: 0,
-        elapsed: 0,
-        remaining: 0,
-        error: job.error || null,
-        failureDetails: job.failureDetails || null,
-        interrupted: interruptedJobIds.size > 0 && !['done', 'error', 'skipped'].includes(job.status),
-        result: job.result || null,
-        sourceCleanupToken: job.sourceCleanupToken || null,
-        sourceCleanupRequiredHosters: Array.isArray(job.sourceCleanupRequiredHosters) ? [...job.sourceCleanupRequiredHosters] : [],
-        sourceCleanupCompletedHosters: Array.isArray(job.sourceCleanupCompletedHosters) ? [...job.sourceCleanupCompletedHosters] : [],
-        sourceCleanupFingerprint: job.sourceCleanupFingerprint || null,
-        automationAdmission: job.automationAdmission === true,
-        mcpAdmission: job.mcpAdmission === true,
-        sourceFileIdentity: job.sourceFileIdentity,
-        automationMtimeMs: Number.isFinite(Number(job.automationMtimeMs)) ? Number(job.automationMtimeMs) : null,
-        automationSize: Number.isFinite(Number(job.automationSize)) ? Number(job.automationSize) : null,
-        sourceMtimeMs: Number.isFinite(Number(job.sourceMtimeMs)) ? Number(job.sourceMtimeMs) : null,
-        sourceSize: Number.isFinite(Number(job.sourceSize)) ? Number(job.sourceSize) : null,
-        ...(job.automationPaused === true ? { automationPaused: true } : {}),
-        attempt: 0,
-        maxAttempts: job.maxAttempts || 0,
-        link: '',
-        progress: job.status === 'done' ? 1 : 0
-      }))
+      .map(job => {
+        const normalizedStatus = normalizeRestoredJobStatus(job.status);
+        const keepFailure = normalizedStatus === 'error' || normalizedStatus === 'skipped' || normalizedStatus === 'aborted';
+        return {
+          id: job.id || `restored-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          uploadId: null,
+          file: job.file || '',
+          fileName: job.fileName,
+          hoster: job.hoster,
+          ...(job.sourceType === 'mega' ? {
+            sourceType: 'mega',
+            megaMeta: job.megaMeta || null,
+            remoteResume: job.remoteResume || null
+          } : {}),
+          status: normalizedStatus,
+          bytesUploaded: normalizedStatus === 'done' ? (job.bytesTotal || 0) : 0,
+          bytesTotal: job.bytesTotal || 0,
+          speedKbs: 0,
+          elapsed: 0,
+          remaining: 0,
+          error: keepFailure ? (job.error || null) : null,
+          failureDetails: keepFailure ? (job.failureDetails || null) : null,
+          interrupted: Boolean(job.id && interruptedJobIds.has(job.id)) && !['done', 'error', 'skipped'].includes(normalizedStatus),
+          result: job.result || null,
+          sourceCleanupToken: job.sourceCleanupToken || null,
+          sourceCleanupRequiredHosters: Array.isArray(job.sourceCleanupRequiredHosters) ? [...job.sourceCleanupRequiredHosters] : [],
+          sourceCleanupCompletedHosters: Array.isArray(job.sourceCleanupCompletedHosters) ? [...job.sourceCleanupCompletedHosters] : [],
+          sourceCleanupFingerprint: job.sourceCleanupFingerprint || null,
+          automationAdmission: job.automationAdmission === true,
+          mcpAdmission: job.mcpAdmission === true,
+          sourceFileIdentity: job.sourceFileIdentity,
+          automationMtimeMs: Number.isFinite(Number(job.automationMtimeMs)) ? Number(job.automationMtimeMs) : null,
+          automationSize: Number.isFinite(Number(job.automationSize)) ? Number(job.automationSize) : null,
+          sourceMtimeMs: Number.isFinite(Number(job.sourceMtimeMs)) ? Number(job.sourceMtimeMs) : null,
+          sourceSize: Number.isFinite(Number(job.sourceSize)) ? Number(job.sourceSize) : null,
+          ...(job.automationPaused === true ? { automationPaused: true } : {}),
+          attempt: 0,
+          maxAttempts: job.maxAttempts || 0,
+          link: '',
+          progress: normalizedStatus === 'done' ? 1 : 0
+        };
+      })
     : [];
 
   // Deduplicate: keep the job with the best status for each file+hoster pair
@@ -2916,20 +3046,34 @@ let dragDropBound = false;
 function setupDragDrop() {
   if (dragDropBound) return;
   dragDropBound = true;
+  window.addEventListener('dragover', (event) => {
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'none';
+  });
+  window.addEventListener('drop', (event) => {
+    event.preventDefault();
+  });
   const dropZone = document.getElementById('dropZone');
   const uploadView = document.getElementById('upload-view');
   let _dragCounter = 0;
   const acceptCopy = (event) => {
+    if (!uploadView?.classList.contains('active')) return;
     event.preventDefault();
     event.stopPropagation();
     if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
   };
   dropZone.addEventListener('dragover', acceptCopy);
-  dropZone.addEventListener('dragenter', (e) => { acceptCopy(e); _dragCounter++; dropZone.classList.add('drag-over'); });
+  dropZone.addEventListener('dragenter', (e) => {
+    if (!uploadView?.classList.contains('active')) return;
+    acceptCopy(e);
+    _dragCounter++;
+    dropZone.classList.add('drag-over');
+  });
   dropZone.addEventListener('dragleave', (e) => { e.preventDefault(); e.stopPropagation(); _dragCounter--; if (_dragCounter <= 0) { _dragCounter = 0; dropZone.classList.remove('drag-over'); } });
   dropZone.addEventListener('drop', (e) => {
     e.preventDefault(); e.stopPropagation(); _dragCounter = 0; dropZone.classList.remove('drag-over');
-    enqueueDroppedFiles(e.dataTransfer?.files).catch(console.error);
+    if (!uploadView?.classList.contains('active')) return;
+    enqueueDroppedFiles(e.dataTransfer?.files, e.dataTransfer?.items).catch(console.error);
   });
   dropZone.addEventListener('click', () => pickFiles());
   dropZone.addEventListener('keydown', (event) => {
@@ -2942,8 +3086,9 @@ function setupDragDrop() {
   uploadView.addEventListener('dragenter', acceptCopy);
   uploadView.addEventListener('drop', (e) => {
     e.preventDefault(); e.stopPropagation();
+    if (!uploadView?.classList.contains('active')) return;
     if (e.target.closest('.drop-zone')) return;
-    enqueueDroppedFiles(e.dataTransfer?.files).catch(console.error);
+    enqueueDroppedFiles(e.dataTransfer?.files, e.dataTransfer?.items).catch(console.error);
   });
 }
 
@@ -2954,14 +3099,32 @@ let _importCoordination = Promise.resolve();
 let _importGeneration = 0;
 let _pendingImportInspections = 0;
 const importEntryCoordinator = window.SerializedRunner.createReadySerializedRunner(async (kind, payload) => {
-  if (kind === 'drop') return processDroppedFiles(payload);
+  if (kind === 'drop') return processDroppedFiles(payload.files, payload.dirHints);
+  if (kind === 'drop-paths') return processDroppedPaths(payload);
   return addPathsToQueue(payload);
 });
 
-function enqueueDroppedFiles(fileList) {
+function enqueueDroppedFiles(fileList, itemList) {
   const files = Array.from(fileList || []);
   if (files.length === 0) return Promise.resolve(null);
-  return importEntryCoordinator.run('drop', files);
+  const dirHints = [];
+  if (itemList && itemList.length === files.length) {
+    for (let i = 0; i < itemList.length; i++) {
+      let isDir = null;
+      try {
+        const entry = typeof itemList[i]?.webkitGetAsEntry === 'function' ? itemList[i].webkitGetAsEntry() : null;
+        if (entry && typeof entry.isDirectory === 'boolean') isDir = entry.isDirectory;
+      } catch {}
+      dirHints.push(isDir);
+    }
+  }
+  return importEntryCoordinator.run('drop', { files, dirHints });
+}
+
+function enqueueDroppedPaths(paths) {
+  const list = Array.from(paths || []).filter(p => typeof p === 'string' && p.trim().length > 0);
+  if (list.length === 0) return Promise.resolve(null);
+  return importEntryCoordinator.run('drop-paths', list);
 }
 
 function enqueueImportEntries(entries) {
@@ -3110,22 +3273,55 @@ function coordinateImportEntries(entries, options = {}) {
   return pending;
 }
 
-async function processDroppedFiles(files) {
+async function processDroppedFiles(files, dirHints = []) {
   const entries = [];
-  for (const file of files) {
+  let emptyFolderCount = 0;
+  for (let i = 0; i < files.length; i++) {
+    const file = files[i];
     let filePath = '';
     try { filePath = window.api.getPathForFile(file); } catch { filePath = file.path || ''; }
     if (!filePath) continue;
-    if (file.type === '' && file.size === 0) {
+    const hintIsDir = dirHints[i];
+    const maybeDir = hintIsDir === true || (hintIsDir !== false && (file.type === '' || file.size === 0));
+    if (maybeDir && typeof window.api.resolveFolderFiles === 'function') {
       try {
         const folderFiles = await window.api.resolveFolderFiles(filePath);
-        if (folderFiles && folderFiles.length > 0) {
-          entries.push(...folderFiles);
+        if (Array.isArray(folderFiles)) {
+          if (folderFiles.length > 0) entries.push(...folderFiles);
+          else emptyFolderCount++;
           continue;
         }
       } catch {}
     }
     entries.push({ path: filePath, name: file.name || '', size: file.size });
+  }
+  if (entries.length === 0) {
+    if (emptyFolderCount > 0) showCopyToast('Keine Dateien im Ordner gefunden.', 5000, 'warning');
+    return null;
+  }
+  return addPathsToQueue(entries);
+}
+
+async function processDroppedPaths(paths) {
+  const entries = [];
+  let emptyFolderCount = 0;
+  for (const filePath of paths) {
+    if (typeof filePath !== 'string' || !filePath.trim()) continue;
+    if (typeof window.api.resolveFolderFiles === 'function') {
+      try {
+        const folderFiles = await window.api.resolveFolderFiles(filePath);
+        if (Array.isArray(folderFiles)) {
+          if (folderFiles.length > 0) entries.push(...folderFiles);
+          else emptyFolderCount++;
+          continue;
+        }
+      } catch {}
+    }
+    entries.push(filePath);
+  }
+  if (entries.length === 0) {
+    if (emptyFolderCount > 0) showCopyToast('Keine Dateien im Ordner gefunden.', 5000, 'warning');
+    return null;
   }
   return addPathsToQueue(entries);
 }
@@ -3140,8 +3336,14 @@ async function pickFiles() {
 
 async function pickFolder() {
   try {
-    const richFiles = window.api.selectFolderWithSizes ? await window.api.selectFolderWithSizes() : null;
-    if (richFiles && Array.isArray(richFiles)) return enqueueImportEntries(richFiles);
+    if (typeof window.api.selectFolderWithSizes === 'function') {
+      const richFiles = await window.api.selectFolderWithSizes();
+      if (Array.isArray(richFiles)) {
+        if (richFiles.length > 0) return enqueueImportEntries(richFiles);
+        showCopyToast('Keine Dateien im ausgewählten Ordner gefunden.', 5000, 'warning');
+      }
+      return;
+    }
     const paths = await window.api.selectFolder();
     if (!paths) return;
     return enqueueImportEntries(paths);
@@ -3236,7 +3438,8 @@ function updateQueueActionButtons(snapshot = createAutomationStatusSnapshot()) {
 }
 
 function syncDataActionState() {
-  const completedLinks = queueJobs.some(job => job.status === 'done' && (job.result?.download_url || job.result?.embed_url));
+  const completedLinks = queueJobs.some(job => job.status === 'done' && (job.result?.download_url || job.result?.embed_url))
+    || sessionFilesData.some(row => !row.isError && Boolean(row.link));
   const hasRecent = sessionFilesData.length > 0;
   const hasHistory = historyRowsData.length > 0;
   const copyAll = document.getElementById('copyAllLinksBtn');
@@ -3268,10 +3471,9 @@ function suppressPreviewKeysStillSelected(keys) {
   }
 }
 
-// Build preview jobs from selected files x selected hosters (before upload starts)
-function buildQueuePreview() {
+function buildQueuePreview(targetFiles = null) {
   const hosters = getSelectedHosters();
-  queueJobs = queueJobs.filter(j => j.status !== 'preview' || j.automationAdmission === true || j.mcpAdmission === true || j.sourceType === 'mega');
+  const filesToProcess = Array.isArray(targetFiles) ? targetFiles : selectedFiles;
 
   if (hosters.length > 0) {
     const existingKeys = new Set();
@@ -3279,7 +3481,7 @@ function buildQueuePreview() {
       existingKeys.add(`${j.file}|${j.hoster}`);
     }
 
-    for (const file of selectedFiles) {
+    for (const file of filesToProcess) {
       const eligibleHosters = hosters.filter(hoster => {
         if (!window.ImportPreflight.isImportPairEligible(file, hoster, hosterSettings)) return false;
         const key = `${file.path}|${hoster}`;
@@ -3287,18 +3489,18 @@ function buildQueuePreview() {
       });
       for (const hoster of eligibleHosters) {
         const key = `${file.path}|${hoster}`;
-          const job = {
-            id: `preview-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-            file: file.path, fileName: file.name, hoster,
-            status: 'preview', bytesUploaded: 0, bytesTotal: file.size || 0,
-            sourceMtimeMs: file.mtimeMs,
-            sourceFileIdentity: file.fileIdentity,
-            sourceSize: file.size,
-            speedKbs: 0, elapsed: 0, remaining: 0,
-            error: null, result: null, attempt: 0, maxAttempts: 0, link: ''
-          };
-          queueJobs.push(job);
-          existingKeys.add(key);
+        const job = {
+          id: `preview-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          file: file.path, fileName: file.name, hoster,
+          status: 'preview', bytesUploaded: 0, bytesTotal: file.size || 0,
+          sourceMtimeMs: file.mtimeMs,
+          sourceFileIdentity: file.fileIdentity,
+          sourceSize: file.size,
+          speedKbs: 0, elapsed: 0, remaining: 0,
+          error: null, result: null, attempt: 0, maxAttempts: 0, link: ''
+        };
+        queueJobs.push(job);
+        existingKeys.add(key);
       }
     }
   }
@@ -4253,8 +4455,8 @@ function sortQueueJobs(jobs) {
   if (sig && _queueSortCache.sig === sig && _queueSortCache.jobsRef === jobs) {
     return _queueSortCache.result;
   }
-  if (!canCache) {
-    const dynSig = `${key}|${direction}`;
+  const dynSig = !canCache ? `${key}|${direction}|${jobs.length}|${_queueStructureRev}` : '';
+  if (dynSig) {
     const cached = _dynamicSortCache.get(dynSig, jobs);
     if (cached) return cached;
   }
@@ -4270,7 +4472,7 @@ function sortQueueJobs(jobs) {
     return cmp * factor;
   });
   if (sig) _queueSortCache = { sig, result: sorted, jobsRef: jobs };
-  else _dynamicSortCache.set(`${key}|${direction}`, jobs, sorted);
+  else _dynamicSortCache.set(dynSig, jobs, sorted);
   return sorted;
 }
 
@@ -4930,6 +5132,7 @@ function showRecentContextMenu(row, x, y) {
 }
 
 function hideContextMenu() {
+  contextMenuTargetJobId = null;
   document.getElementById('contextMenu').style.display = 'none';
   document.getElementById('recentContextMenu').style.display = 'none';
   const returnFocus = contextMenuReturnFocus;
@@ -4968,20 +5171,27 @@ async function clearAllRecentFiles() {
   renderRecentUploadsPanel();
 }
 
+function _formatCanonicalLogTimestamp(dateTs) {
+  const num = Number(dateTs);
+  const d = Number.isFinite(num) && num > 0 ? new Date(num) : new Date();
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 async function exportAllRecentFiles() {
   if (sessionFilesData.length === 0) {
     await showAppAlert('Keine Einträge zum Exportieren.');
     return;
   }
   const rows = sortRecentFiles(sessionFilesData);
-  const header = 'timestamp|hoster|link|filename|status';
+  const header = '# timestamp|hoster|link||filename|';
+  const sanitize = (v) => String(v === undefined || v === null ? '' : v).replace(/[\r\n|]+/g, ' ').trim();
   const lines = rows.map(r => {
-    const ts = r.timestamp || r.time || '';
-    const host = r.host || r.hoster || '';
-    const link = r.link || '';
-    const name = r.filename || '';
-    const status = r.isError ? 'error' : 'ok';
-    return [ts, host, link, name, status].map(v => String(v).replace(/[\r\n|]/g, ' ')).join('|');
+    const ts = _formatCanonicalLogTimestamp(r.dateTs);
+    const host = sanitize(r.host || r.hoster || '');
+    const link = r.isError ? '' : sanitize(r.link || '');
+    const name = sanitize(r.filename || '');
+    return `${ts}|${host}|${link}||${name}|`;
   });
   const content = [header, ...lines].join('\n') + '\n';
   const defaultName = `uploads-${new Date().toISOString().slice(0, 10)}.log`;
@@ -4996,31 +5206,37 @@ async function exportAllRecentFiles() {
 }
 
 function copySelectedRecentLinks() {
-  const links = sessionFilesData
-    .filter(r => selectedRecentIds.has(r.order) && !r.isError)
-    .map(r => r.link)
-    .filter(Boolean);
-  if (links.length) {
-    const label = links.length === 1 ? '1 Link kopiert' : `${_formatUiInteger(links.length)} Links kopiert`;
-    void _copyTextWithToast(links.join('\n'), label);
+  const rows = sessionFilesData
+    .filter(r => selectedRecentIds.has(r.order) && !r.isError && r.link)
+    .map(r => ({ fileName: r.filename || '', hoster: r.host || '', url: r.link }));
+  if (rows.length) {
+    const formatEl = document.getElementById('linkExportFormat');
+    const fmt = (formatEl && formatEl.value) || 'plain';
+    const text = fmt !== 'plain' && window.Stats ? window.Stats.formatLinks(rows, fmt) : rows.map(r => r.url).join('\n');
+    const label = fmt !== 'plain'
+      ? `${_formatUiInteger(rows.length)} Link${rows.length === 1 ? '' : 's'} als ${fmt.toUpperCase()} kopiert`
+      : (rows.length === 1 ? '1 Link kopiert' : `${_formatUiInteger(rows.length)} Links kopiert`);
+    void _copyTextWithToast(text, label);
   }
 }
 
-// --- Backup export / import ---
-async function doBackupExport() {
+async function doBackupExport(options = {}) {
   try {
+    const fromMenu = options && options.fromMenu === true;
     const protectInput = document.getElementById('protectLocalBackupInput');
     let password;
     if (protectInput?.checked) {
       const passwordInput = document.getElementById('localBackupPasswordInput');
       const confirmInput = document.getElementById('localBackupPasswordConfirmInput');
       password = passwordInput?.value || '';
-      if (password.length < 8) {
+      if (password.trim().length < 8) {
+        if (fromMenu) openOnlineBackupView(false);
         await showAppAlert('Das Backup-Passwort muss mindestens 8 Zeichen lang sein.', 'Passwort prüfen');
         passwordInput?.focus();
         return;
       }
       if (!secretsMatch(password, confirmInput?.value || '')) {
+        if (fromMenu) openOnlineBackupView(false);
         await showAppAlert('Die beiden Backup-Passwörter stimmen nicht überein.', 'Passwort prüfen');
         confirmInput?.focus();
         return;
@@ -5033,6 +5249,15 @@ async function doBackupExport() {
       const confirmInput = document.getElementById('localBackupPasswordConfirmInput');
       if (passwordInput) passwordInput.value = '';
       if (confirmInput) confirmInput.value = '';
+      if (protectInput?.checked) {
+        protectInput.checked = false;
+        const fields = document.getElementById('localBackupPasswordFields');
+        if (fields) {
+          fields.classList.remove('is-open');
+          fields.setAttribute('aria-hidden', 'true');
+          fields.inert = true;
+        }
+      }
       showCopyToast('Backup exportiert');
     }
   } catch (err) {
@@ -5538,7 +5763,7 @@ async function doOnlineBackupRestore() {
   syncOnlineBackupRestoreButton(true);
   setOnlineBackupStatus('Speichere aktuelle Einstellungen…', 'busy');
   try {
-    await flushPendingSettingsSaves();
+    await flushPendingSettingsSaves({ skipDirtySettings: true });
     setOnlineBackupStatus('Lade und entschlüssele Einstellungen…', 'busy');
     beginConfigImport();
     let result;
@@ -5562,7 +5787,7 @@ async function doOnlineBackupRestore() {
   }
 }
 
-function askLegacyBackupPassword(hint) {
+function askBackupPassword(hint, passwordProtected = false) {
   return new Promise((resolve) => {
     const overlay = document.createElement('div');
     overlay.className = 'modal-overlay';
@@ -5570,12 +5795,14 @@ function askLegacyBackupPassword(hint) {
 
     const card = document.createElement('div');
     card.className = 'modal-card';
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-modal', 'true');
     card.style.width = 'min(380px,100%)';
 
     const header = document.createElement('div');
     header.className = 'modal-header';
     const h3 = document.createElement('h3');
-    h3.textContent = 'Backup nicht entschlüsselbar';
+    h3.textContent = localizeUiText(passwordProtected ? 'Backup-Passwort eingeben' : 'Backup nicht entschlüsselbar');
     header.appendChild(h3);
 
     const body = document.createElement('div');
@@ -5583,32 +5810,46 @@ function askLegacyBackupPassword(hint) {
     const p = document.createElement('p');
     p.style.margin = '0 0 10px';
     p.style.fontSize = '13px';
-    p.textContent = 'Wenn das Backup mit der alten Passwort-Option (vor v3.0) erstellt wurde, hier eingeben.';
-    if (hint) {
-      const p2 = document.createElement('p');
-      p2.style.margin = '0 0 10px';
-      p2.style.fontSize = '12px';
-      p2.style.color = 'var(--text-dim)';
-      p2.textContent = hint;
-      body.appendChild(p2);
+    if (passwordProtected) {
+      p.textContent = localizeUiText(hint || 'Dieses Backup ist passwortgeschützt. Bitte Backup-Passwort eingeben.');
+      body.appendChild(p);
+    } else {
+      p.textContent = localizeUiText('Wenn das Backup mit der alten Passwort-Option (vor v3.0) erstellt wurde, hier eingeben.');
+      if (hint) {
+        const p2 = document.createElement('p');
+        p2.style.margin = '0 0 10px';
+        p2.style.fontSize = '12px';
+        p2.style.color = 'var(--text-dim)';
+        p2.textContent = localizeUiText(hint);
+        body.appendChild(p2);
+      }
+      body.appendChild(p);
     }
     const input = document.createElement('input');
     input.type = 'password';
     input.className = 'key-input';
-    input.placeholder = 'Passwort';
+    input.placeholder = localizeUiText('Passwort');
     input.autocomplete = 'off';
     input.style.width = '100%';
-    body.appendChild(p);
+    const errorEl = document.createElement('p');
+    errorEl.style.margin = '8px 0 0';
+    errorEl.style.fontSize = '12px';
+    errorEl.style.color = 'var(--danger, #e5534b)';
+    errorEl.setAttribute('role', 'alert');
+    errorEl.hidden = true;
     body.appendChild(input);
+    body.appendChild(errorEl);
 
     const footer = document.createElement('div');
     footer.className = 'modal-footer';
     const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
     cancelBtn.className = 'btn btn-secondary';
-    cancelBtn.textContent = 'Abbrechen';
+    cancelBtn.textContent = localizeUiText('Abbrechen');
     const okBtn = document.createElement('button');
+    okBtn.type = 'button';
     okBtn.className = 'btn btn-primary';
-    okBtn.textContent = 'Importieren';
+    okBtn.textContent = localizeUiText('Importieren');
     footer.appendChild(cancelBtn);
     footer.appendChild(okBtn);
 
@@ -5617,22 +5858,48 @@ function askLegacyBackupPassword(hint) {
     card.appendChild(footer);
     overlay.appendChild(card);
     document.body.appendChild(overlay);
+    _pushModalFocus(overlay, { initialFocus: input, syncFocus: true });
 
-    const done = (val) => { overlay.remove(); resolve(val); };
-    okBtn.onclick = () => done(input.value || null);
-    cancelBtn.onclick = () => done(null);
-    input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') done(input.value || null);
-      if (e.key === 'Escape') done(null);
+    let finished = false;
+    const done = (val) => {
+      if (finished) return;
+      finished = true;
+      overlay.style.display = 'none';
+      _popModalFocus(overlay);
+      overlay.remove();
+      resolve(val);
+    };
+    const submit = () => {
+      if (!input.value.trim()) {
+        errorEl.textContent = localizeUiText('Bitte Backup-Passwort eingeben.');
+        errorEl.hidden = false;
+        input.focus();
+        return;
+      }
+      done(input.value);
+    };
+    input.addEventListener('input', () => {
+      if (!errorEl.hidden && input.value.trim()) errorEl.hidden = true;
     });
-    input.focus();
+    okBtn.onclick = submit;
+    cancelBtn.onclick = () => done(null);
+    overlay.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && e.target === input) {
+        e.preventDefault();
+        submit();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        done(null);
+      }
+    });
   });
 }
 
 async function doBackupImport(legacyPassword) {
   const pw = typeof legacyPassword === 'string' ? legacyPassword : undefined;
   try {
-    await flushPendingSettingsSaves();
+    await flushPendingSettingsSaves({ skipDirtySettings: true });
     beginConfigImport();
     let result;
     let queuePersistenceError = null;
@@ -5645,7 +5912,7 @@ async function doBackupImport(legacyPassword) {
     }
     if (!result || result.canceled) return;
     if (result.needsPassword) {
-      const entered = await askLegacyBackupPassword(result.hint);
+      const entered = await askBackupPassword(result.hint, result.passwordProtected === true);
       if (entered) doBackupImport(entered);
       return;
     }
@@ -5667,28 +5934,85 @@ document.addEventListener('click', (e) => {
 });
 document.addEventListener('keydown', (e) => {
   if (_isUpdateDialogVisible()) return;
-  const accountModal = document.getElementById('accountModal');
-  if (e.key === 'Tab' && accountModal && accountModal.style.display !== 'none') {
-    const focusable = Array.from(accountModal.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'));
-    const first = focusable[0];
-    const last = focusable[focusable.length - 1];
-    if (first && last && ((!e.shiftKey && document.activeElement === last) || (e.shiftKey && document.activeElement === first))) {
+  const appAlertModal = document.getElementById('appAlertModal');
+  if (appAlertModal?.style.display === 'flex') return;
+  const topModal = _getTopActiveModal();
+  if (e.key === 'Tab' && topModal) {
+    const focusables = _getVisibleModalFocusables(topModal);
+    if (focusables.length === 0) {
+      e.preventDefault();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const inside = topModal.contains(document.activeElement);
+    if (!inside) {
       e.preventDefault();
       (e.shiftKey ? last : first).focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    } else if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
     }
+    return;
   }
   if (e.key === 'Escape') {
     hideContextMenu();
+    if (_historyRetentionMenuOpen) {
+      e.preventDefault();
+      closeHistoryRetentionMenu(true);
+      return;
+    }
+    const shutdownOverlay = document.getElementById('shutdownOverlay');
+    if (shutdownOverlay && _isElementVisible(shutdownOverlay)) {
+      const cancelBtn = document.getElementById('cancelShutdownBtn');
+      if (cancelBtn && _isElementVisible(cancelBtn)) {
+        e.preventDefault();
+        cancelBtn.click();
+      }
+      return;
+    }
+    const megaImportModal = document.getElementById('megaImportModal');
+    if (topModal === megaImportModal || (!topModal && megaImportModal && megaImportModal.style.display !== 'none')) {
+      e.preventDefault();
+      closeMegaImportModal();
+      return;
+    }
     const hosterModal = document.getElementById('hosterModal');
-    if (hosterModal && hosterModal.style.display !== 'none') cancelHosterModal();
-    if (accountModal && accountModal.style.display !== 'none') closeAccountModal();
+    if (topModal === hosterModal || (!topModal && hosterModal && hosterModal.style.display !== 'none')) {
+      e.preventDefault();
+      cancelHosterModal();
+      return;
+    }
+    const accountModal = document.getElementById('accountModal');
+    if (topModal === accountModal || (!topModal && accountModal && accountModal.style.display !== 'none')) {
+      e.preventDefault();
+      closeAccountModal();
+      return;
+    }
     const deleteModal = document.getElementById('deleteAccountModal');
-    if (deleteModal && deleteModal.style.display !== 'none') closeDeleteModal();
+    if (topModal === deleteModal || (!topModal && deleteModal && deleteModal.style.display !== 'none')) {
+      e.preventDefault();
+      closeDeleteModal();
+      return;
+    }
     const jobLogModal = document.getElementById('jobLogModal');
-    if (jobLogModal && jobLogModal.style.display !== 'none') hideJobLogModal();
+    if (topModal === jobLogModal || (!topModal && jobLogModal && jobLogModal.style.display !== 'none')) {
+      e.preventDefault();
+      hideJobLogModal();
+      return;
+    }
+    const historyClearModal = document.getElementById('historyClearModal');
+    if (topModal === historyClearModal || (!topModal && historyClearModal && historyClearModal.style.display !== 'none')) {
+      e.preventDefault();
+      closeHistoryClearModal();
+      return;
+    }
   }
   if (e.target instanceof window.Element && e.target.closest('input, textarea, select')) return;
-  const hasVisibleModal = Array.from(document.querySelectorAll('.modal-overlay')).some(modal => modal.style.display !== 'none');
+  const hasVisibleModal = Boolean(topModal) || Array.from(document.querySelectorAll('.modal-overlay')).some(modal => modal.style.display !== 'none');
   if (hasVisibleModal) return;
   const activeView = document.querySelector('.view.active');
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
@@ -5753,10 +6077,15 @@ async function handleContextAction(action, targetJobId = null) {
   if (action === 'start-selected') {
     await startSelectedUpload();
   } else if (action === 'copy-links') {
-    const links = getSelectedJobLinks();
-    if (links.length) {
-      const label = links.length === 1 ? '1 Link kopiert' : `${_formatUiInteger(links.length)} Links kopiert`;
-      await _copyTextWithToast(links.join('\n'), label);
+    const rows = getSelectedJobLinkRows();
+    if (rows.length) {
+      const formatEl = document.getElementById('linkExportFormat');
+      const fmt = (formatEl && formatEl.value) || 'plain';
+      const text = fmt !== 'plain' && window.Stats ? window.Stats.formatLinks(rows, fmt) : rows.map(r => r.url).join('\n');
+      const label = fmt !== 'plain'
+        ? `${_formatUiInteger(rows.length)} Link${rows.length === 1 ? '' : 's'} als ${fmt.toUpperCase()} kopiert`
+        : (rows.length === 1 ? '1 Link kopiert' : `${_formatUiInteger(rows.length)} Links kopiert`);
+      await _copyTextWithToast(text, label);
     }
   } else if (action === 'retry-selected') {
     await retrySelectedJobs();
@@ -5779,8 +6108,8 @@ async function handleContextAction(action, targetJobId = null) {
     const _deletedKeys = [];
     queueJobs = queueJobs.filter(j => {
       if (idsToDelete.has(j.id)) {
-        if (j.file && j.hoster && j.status !== 'done') _deletedKeys.push(`${j.file}|${j.hoster}`);
-        removeJobFromIndex(j);
+        if (j.file && j.hoster) _deletedKeys.push(`${j.file}|${j.hoster}`);
+        removeJobFromIndex(j, j.status === 'done');
         return false;
       }
       return true;
@@ -5798,9 +6127,11 @@ async function handleContextAction(action, targetJobId = null) {
     copyAllLinks();
   } else if (action === 'delete-all') {
     if (!queueJobs.length || !await showAppConfirm({ title: 'Alle Uploads entfernen?', message: `${_formatUiInteger(queueJobs.length)} ${queueJobs.length === 1 ? 'Upload wird' : 'Uploads werden'} aus der Liste entfernt.`, confirmText: 'Alle entfernen', danger: true, defaultAction: 'confirm' })) return;
+    _cancelAutoRetry(true);
     const hasActiveJobs = uploading || queueJobs.some(j => j.status === 'uploading' || j.status === 'queued' || j.status === 'retrying' || j.status === 'getting-server');
     if (hasActiveJobs) {
-      _cancelAutoRetry(true);
+      _cancelUploadGen++;
+      _batchManuallyAborted = true;
       try { await window.api.cancelUpload(); } catch {}
       uploading = false;
       _syncRendererPerfLoop();
@@ -5832,13 +6163,19 @@ async function handleContextAction(action, targetJobId = null) {
       try { await window.api.cancelSelectedJobs(activeIds); } catch {}
     }
     try { await dismissRemovedAutomationJobs(queueJobs.filter(j => j.hoster === hoster)); } catch {}
+    const _deletedKeys = [];
     queueJobs = queueJobs.filter(j => {
-      if (j.hoster === hoster) { removeJobFromIndex(j); return false; }
+      if (j.hoster === hoster) {
+        if (j.file && j.hoster) _deletedKeys.push(`${j.file}|${j.hoster}`);
+        removeJobFromIndex(j, j.status === 'done');
+        return false;
+      }
       return true;
     });
     selectedJobIds.clear();
     selectionAnchorJobId = null;
     syncSelectedFilesFromQueue();
+    suppressPreviewKeysStillSelected(_deletedKeys);
     renderQueueTable();
     if (queueJobs.length === 0) { selectedFiles = []; updateUploadView(); }
     updateStatusBar();
@@ -5850,10 +6187,14 @@ async function handleContextAction(action, targetJobId = null) {
   }
 }
 
-function getSelectedJobLinks() {
+function getSelectedJobLinkRows() {
   return _getVisibleSelectedQueueJobs(j => j.status === 'done' && j.result)
-    .map(j => j.result.download_url || j.result.embed_url || '')
-    .filter(Boolean);
+    .map(j => ({
+      fileName: j.fileName || '',
+      hoster: j.hoster || '',
+      url: j.result.download_url || j.result.embed_url || ''
+    }))
+    .filter(r => r.url);
 }
 
 // --- Upload ---
@@ -6083,143 +6424,157 @@ function applyAddJobsFingerprints(analysis, fingerprints) {
   return window.SourceCleanupPolicy.applyFingerprints(analysis?.confirmableJobs || [], fingerprints);
 }
 
-async function startUpload(opts) {
-  if (uploading || _uploadStartInFlight) return { ok: false, error: 'Upload läuft bereits.' };
+function startUpload(opts) {
+  if (uploading || _uploadStartInFlight) return Promise.resolve({ ok: false, error: 'Upload läuft bereits.' });
   _uploadStartInFlight = true;
-  try {
-    if (await isAutomationPaused()) return { ok: false, error: 'Automatik ist pausiert' };
-    if (!(opts && opts._restoredAutoStart)) cancelStartupQueueAutoStart();
-    if (!(opts && opts._autoRetry)) _cancelAutoRetry(true);
-    else _cancelAutoRetry(false);
-    uploading = true;
-    _syncRendererPerfLoop();
-    if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
-    updateQueueActionButtons();
-    _hydrateMissingJobSizes();
-
-    const hosters = getSelectedHosters();
-    if (queueJobs.length === 0 && selectedFiles.length > 0) {
-      if (hosters.length === 0) {
-        await showAppAlert('Bitte mindestens einen Hoster auswählen.');
-        uploading = false;
-        _syncRendererPerfLoop();
-        if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
-        updateQueueActionButtons();
-        return { ok: false, error: 'Bitte mindestens einen Hoster auswählen.' };
-      }
-      buildQueuePreview();
-    }
-
-    const automaticStart = !!(opts && (opts._autoRetry || opts._automationStart));
-    const jobsToStart = queueJobs.filter(automaticStart ? isAutomaticallyStartableQueueJob : isStartableQueueJob);
-    if (jobsToStart.length === 0) {
-      uploading = false;
-      _syncRendererPerfLoop();
-      if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
-      updateQueueActionButtons();
-      return { ok: false, error: 'Keine startbaren Jobs vorhanden.' };
-    }
-    const originalStates = captureUploadJobStates(jobsToStart);
-    let cleanupPreparation = { groups: [], rollbackStates: [] };
-    const startBatchGen = ++_rendererBatchGen;
-    _markInFlightRetryJobs(jobsToStart, startBatchGen);
-
+  const runPromise = (async () => {
     try {
-      cleanupPreparation = prepareSourceCleanup(jobsToStart);
-      jobsToStart.forEach(j => {
-        j.status = 'queued';
-        j.error = null;
-        j.result = null;
-        j.bytesUploaded = 0;
-        j.speedKbs = 0;
-        j.elapsed = 0;
-        j.remaining = 0;
-        j.progress = 0;
-        j.uploadId = null;
-        j.statusDetail = null;
-        j.accountId = null;
-        j.failureDetails = null;
-        j.attempt = 0;
-        j.maxAttempts = 0;
-        j.remoteResume = null;
-        _clearJobMegaRuntimeFields(j);
-        _touchJobRev(j);
-      });
-      updateQueueActionButtons();
-      renderQueueTable();
-      updateStatusBar();
-
-      const uploadPayload = {
-        hosters,
-        isAutoRetry: !!(opts && opts._autoRetry),
-        jobs: jobsToStart.map(serializeUploadJob),
-        sourceCleanupGroups: cleanupPreparation.groups
-      };
-      let result = null;
-      pendingUploadStartCount++;
-      try {
-        result = await window.api.startUpload(uploadPayload);
-      } finally {
-        pendingUploadStartCount = Math.max(0, pendingUploadStartCount - 1);
-      }
-      if (result && result.error) {
-        restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
-        restoreUploadJobStates(originalStates);
-        const error = sanitizeUploadControlError(result.error, 'Upload konnte nicht gestartet werden.');
-        uploading = false;
-        _syncRendererPerfLoop();
-        if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
-        renderQueueTable();
-        updateQueueActionButtons();
-        updateStatusBar();
-        await showAppAlert(error, 'Upload-Start fehlgeschlagen');
-        return { ok: false, error };
-      }
-      if (result?.started !== true) {
-        restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
-        restoreUploadJobStates(originalStates);
-        const error = 'Upload wurde nicht bestätigt.';
-        uploading = false;
-        _syncRendererPerfLoop();
-        if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
-        renderQueueTable();
-        updateQueueActionButtons();
-        updateStatusBar();
-        await showAppAlert(error, 'Upload-Start fehlgeschlagen');
-        return { ok: false, error };
-      }
+      if (await isAutomationPaused()) return { ok: false, error: 'Automatik ist pausiert' };
+      if (!(opts && opts._restoredAutoStart)) cancelStartupQueueAutoStart();
+      if (!(opts && opts._autoRetry)) _cancelAutoRetry(true);
+      else _cancelAutoRetry(false);
+      _batchManuallyAborted = false;
       uploading = true;
       _syncRendererPerfLoop();
       if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
-      if (!(opts && opts._autoRetry)) _cancelAutoRetry(true);
-      else _cancelAutoRetry(false);
-      if (result?.sourceCleanupFingerprints && window.SourceCleanupPolicy) {
-        window.SourceCleanupPolicy.applyFingerprints(queueJobs, result.sourceCleanupFingerprints);
-      }
-      _markSkippedJobs(result);
       updateQueueActionButtons();
-      updateStatusBar();
-      persistQueueStateSoon();
+      _hydrateMissingJobSizes();
 
-      return { ok: true };
-    } catch (err) {
-      restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
-      restoreUploadJobStates(originalStates);
-      uploading = false;
-      _syncRendererPerfLoop();
-      if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
-      renderQueueTable();
-      updateQueueActionButtons();
-      updateStatusBar();
-      const error = sanitizeUploadControlError(err, 'Upload konnte nicht gestartet werden.');
-      await showAppAlert(error, 'Upload-Start fehlgeschlagen');
-      return { ok: false, error };
+      const hosters = getSelectedHosters();
+      if (queueJobs.length === 0 && selectedFiles.length > 0) {
+        if (hosters.length === 0) {
+          await showAppAlert('Bitte mindestens einen Hoster auswählen.');
+          uploading = false;
+          _syncRendererPerfLoop();
+          if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
+          updateQueueActionButtons();
+          return { ok: false, error: 'Bitte mindestens einen Hoster auswählen.' };
+        }
+        buildQueuePreview();
+      }
+
+      const automaticStart = !!(opts && (opts._autoRetry || opts._automationStart));
+      const jobsToStart = queueJobs.filter(automaticStart ? isAutomaticallyStartableQueueJob : isStartableQueueJob);
+      if (jobsToStart.length === 0) {
+        uploading = false;
+        _syncRendererPerfLoop();
+        if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
+        updateQueueActionButtons();
+        return { ok: false, error: 'Keine startbaren Jobs vorhanden.' };
+      }
+      const originalStates = captureUploadJobStates(jobsToStart);
+      let cleanupPreparation = { groups: [], rollbackStates: [] };
+      const startBatchGen = ++_rendererBatchGen;
+      _markInFlightRetryJobs(jobsToStart, startBatchGen);
+
+      try {
+        cleanupPreparation = prepareSourceCleanup(jobsToStart);
+        jobsToStart.forEach(j => {
+          j.status = 'queued';
+          j.error = null;
+          j.result = null;
+          j.bytesUploaded = 0;
+          j.speedKbs = 0;
+          j.elapsed = 0;
+          j.remaining = 0;
+          j.progress = 0;
+          j.uploadId = null;
+          j.statusDetail = null;
+          j.accountId = null;
+          j.failureDetails = null;
+          j.attempt = 0;
+          j.maxAttempts = 0;
+          j.remoteResume = null;
+          _clearJobMegaRuntimeFields(j);
+          _touchJobRev(j);
+        });
+        updateQueueActionButtons();
+        renderQueueTable();
+        updateStatusBar();
+
+        const uploadPayload = {
+          hosters,
+          isAutoRetry: !!(opts && opts._autoRetry),
+          jobs: jobsToStart.map(serializeUploadJob),
+          sourceCleanupGroups: cleanupPreparation.groups
+        };
+        let result = null;
+        pendingUploadStartCount++;
+        try {
+          result = await window.api.startUpload(uploadPayload);
+        } finally {
+          pendingUploadStartCount = Math.max(0, pendingUploadStartCount - 1);
+        }
+        if (result && result.error) {
+          restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
+          restoreUploadJobStates(originalStates);
+          const error = sanitizeUploadControlError(result.error, 'Upload konnte nicht gestartet werden.');
+          uploading = false;
+          _syncRendererPerfLoop();
+          if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
+          renderQueueTable();
+          updateQueueActionButtons();
+          updateStatusBar();
+          await showAppAlert(error, 'Upload-Start fehlgeschlagen');
+          return { ok: false, error };
+        }
+        const hasZeroTasks = typeof result?.taskCount === 'number' && result.taskCount === 0;
+        const skippedJobs = Array.isArray(result?.skippedJobs) ? result.skippedJobs : [];
+        if (result?.started !== true || hasZeroTasks) {
+          restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
+          restoreUploadJobStates(originalStates);
+          if (skippedJobs.length > 0) {
+            _markSkippedJobs(result);
+          }
+          const error = (hasZeroTasks && skippedJobs.length > 0)
+            ? 'Kein gültiger Account für die ausgewählten Hoster.'
+            : (hasZeroTasks ? 'Keine Upload-Aufgaben gestartet.' : 'Upload wurde nicht bestätigt.');
+          uploading = false;
+          _syncRendererPerfLoop();
+          if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
+          renderQueueTable();
+          updateQueueActionButtons();
+          updateStatusBar();
+          persistQueueStateSoon();
+          await showAppAlert(error, 'Upload-Start fehlgeschlagen');
+          return { ok: false, error };
+        }
+        uploading = true;
+        _syncRendererPerfLoop();
+        if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
+        if (!(opts && opts._autoRetry)) _cancelAutoRetry(true);
+        else _cancelAutoRetry(false);
+        if (result?.sourceCleanupFingerprints && window.SourceCleanupPolicy) {
+          window.SourceCleanupPolicy.applyFingerprints(queueJobs, result.sourceCleanupFingerprints);
+        }
+        _markSkippedJobs(result);
+        updateQueueActionButtons();
+        updateStatusBar();
+        persistQueueStateSoon();
+
+        return { ok: true };
+      } catch (err) {
+        restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
+        restoreUploadJobStates(originalStates);
+        uploading = false;
+        _syncRendererPerfLoop();
+        if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
+        renderQueueTable();
+        updateQueueActionButtons();
+        updateStatusBar();
+        const error = sanitizeUploadControlError(err, 'Upload konnte nicht gestartet werden.');
+        await showAppAlert(error, 'Upload-Start fehlgeschlagen');
+        return { ok: false, error };
+      } finally {
+        _releaseInFlightRetryJobs(jobsToStart);
+      }
     } finally {
-      _releaseInFlightRetryJobs(jobsToStart);
+      _uploadStartInFlight = false;
+      if (_uploadStartPromise === runPromise) _uploadStartPromise = null;
     }
-  } finally {
-    _uploadStartInFlight = false;
-  }
+  })();
+  _uploadStartPromise = runPromise;
+  return runPromise;
 }
 
 function _markSkippedJobs(result) {
@@ -6235,285 +6590,298 @@ function _markSkippedJobs(result) {
   renderQueueTable();
 }
 
-async function startSelectedUpload(explicitJobs, options = {}) {
-  if (_uploadStartInFlight) return { ok: false, added: 0, started: false, error: 'Upload läuft bereits.' };
+function startSelectedUpload(explicitJobs, options = {}) {
+  if (_uploadStartInFlight) return Promise.resolve({ ok: false, added: 0, started: false, error: 'Upload läuft bereits.' });
   let scopedJobs = Array.isArray(explicitJobs) ? explicitJobs.slice() : _getVisibleSelectedQueueJobs();
   const hadSelection = scopedJobs.length > 0 || selectedJobIds.size > 0;
+  const isAutoRetry = options._autoRetry === true;
   _uploadStartInFlight = true;
-  try {
-    if (await isAutomationPaused()) return { ok: false, added: 0, started: false, error: 'Automatik ist pausiert' };
-    if (options.guard) await options.guard();
-    _cancelAutoRetry(true);
-    let fellBackFromActiveBatch = false;
-    if (uploading) {
-      _hydrateMissingJobSizes();
-      const addable = scopedJobs.filter(j => isStartableQueueStatus(j.status));
-      if (addable.length === 0) {
-        if (hadSelection && !options.suppressToast) showCopyToast('Keine startbaren Jobs ausgewählt (alle laufen schon oder sind fertig).');
-        return { ok: false, added: 0, started: false, error: 'Keine startbaren Jobs vorhanden.' };
-      }
-      {
-        const originalStates = captureUploadJobStates(addable);
-        const addRequest = createAddJobsRequest(addable);
-        const cleanupPreparation = addRequest.cleanupPreparation;
-        addable.forEach(j => {
-          j.status = 'queued'; j.error = null; j.result = null;
-          j.bytesUploaded = 0; j.speedKbs = 0; j.progress = 0; j.uploadId = null;
-          j.statusDetail = null; j.accountId = null; j.failureDetails = null;
-          j.attempt = 0; j.maxAttempts = 0; j.remoteResume = null;
-          _clearJobMegaRuntimeFields(j);
-          _touchJobRev(j);
-        });
-        renderQueueTable();
-        let result = null;
-        try {
-          if (options.guard) await options.guard();
-          result = await submitAddJobsRequest(addRequest);
-        } catch (err) {
-          restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
-          restoreUploadJobStates(originalStates);
-          renderQueueTable();
-          updateQueueActionButtons();
-          const error = sanitizeUploadControlError(err, 'Jobs konnten nicht hinzugefügt werden.');
-          if (!options.suppressToast) showCopyToast(error, 6000, 'error');
-          return { ok: false, added: 0, started: false, error };
+  const runPromise = (async () => {
+    try {
+      if (await isAutomationPaused()) return { ok: false, added: 0, started: false, error: 'Automatik ist pausiert' };
+      if (options.guard) await options.guard();
+      if (isAutoRetry) _cancelAutoRetry(false);
+      else _cancelAutoRetry(true);
+      _batchManuallyAborted = false;
+      let fellBackFromActiveBatch = false;
+      if (uploading) {
+        _hydrateMissingJobSizes();
+        const addable = scopedJobs.filter(j => isStartableQueueStatus(j.status));
+        if (addable.length === 0) {
+          if (hadSelection && !options.suppressToast) showCopyToast('Keine startbaren Jobs ausgewählt (alle laufen schon oder sind fertig).');
+          return { ok: false, added: 0, started: false, error: 'Keine startbaren Jobs vorhanden.' };
         }
-
-        const skippedCount = Array.isArray(result?.skippedJobs) ? result.skippedJobs.length : 0;
-        const alreadyCount = Array.isArray(result?.alreadyInBatchJobIds) ? result.alreadyInBatchJobIds.length : 0;
-        const unaddedSendable = addRequest.sendableJobs.length - skippedCount - alreadyCount;
-        const isBatchEnding = !result
-          || result.error === 'Kein Upload aktiv'
-          || result.error === 'batch-ending'
-          || result.rejected === 'batch-ending'
-          || (result.ok === false && !result.error)
-          || (!result.error && addRequest.sendableJobs.length > 0 && Number(result.added) === 0 && unaddedSendable > 0);
-
-        if (isBatchEnding) {
-          restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
-          restoreUploadJobStates(originalStates);
-          uploading = false;
-          _syncRendererPerfLoop();
-          if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
-          updateQueueActionButtons();
-          updateStatusBar();
-          scopedJobs = addable;
-          fellBackFromActiveBatch = true;
-        } else {
-          if (result && result.error) {
+        {
+          const originalStates = captureUploadJobStates(addable);
+          const addRequest = createAddJobsRequest(addable);
+          const cleanupPreparation = addRequest.cleanupPreparation;
+          addable.forEach(j => {
+            j.status = 'queued'; j.error = null; j.result = null;
+            j.bytesUploaded = 0; j.speedKbs = 0; j.progress = 0; j.uploadId = null;
+            j.statusDetail = null; j.accountId = null; j.failureDetails = null;
+            j.attempt = 0; j.maxAttempts = 0; j.remoteResume = null;
+            _clearJobMegaRuntimeFields(j);
+            _touchJobRev(j);
+          });
+          renderQueueTable();
+          let result = null;
+          try {
+            if (options.guard) await options.guard();
+            result = await submitAddJobsRequest(addRequest);
+          } catch (err) {
             restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
             restoreUploadJobStates(originalStates);
             renderQueueTable();
             updateQueueActionButtons();
-            const error = sanitizeUploadControlError(result.error, 'Jobs konnten nicht hinzugefügt werden.');
+            const error = sanitizeUploadControlError(err, 'Jobs konnten nicht hinzugefügt werden.');
             if (!options.suppressToast) showCopyToast(error, 6000, 'error');
             return { ok: false, added: 0, started: false, error };
           }
-          const outcome = applyAddJobsOutcome(addable, result, {
-            analysis: addRequest,
-            cleanupStates: cleanupPreparation.rollbackStates,
-            uploadStates: originalStates
-          });
-          renderQueueTable();
-          updateQueueActionButtons();
-          if (!outcome.consistent) {
-            persistQueueStateSoon();
-            const error = 'Jobs konnten nicht eindeutig bestätigt werden.';
-            if (!options.suppressToast) showCopyToast(error, 6000, 'error');
-            return { ok: false, added: 0, started: false, error };
-          }
-          applyAddJobsFingerprints(addRequest, result?.sourceCleanupFingerprints);
-          persistQueueStateSoon();
-          const added = outcome.added;
-          const skipped = Array.isArray(result && result.skippedJobs) ? result.skippedJobs.length : 0;
-          const alreadyInBatch = Array.isArray(result && result.alreadyInBatchJobIds)
-            ? result.alreadyInBatchJobIds.length
-            : Math.max(0, addable.length - added - skipped);
-          const toastParts = [];
-          if (added > 0) toastParts.push(`${_formatUiInteger(added)} hinzugefügt`);
-          if (alreadyInBatch > 0) toastParts.push(`${_formatUiInteger(alreadyInBatch)} bereits im Batch`);
-          if (skipped > 0) toastParts.push(`${_formatUiInteger(skipped)} ohne gültigen Account`);
-          if (!options.suppressToast) {
+
+          const skippedCount = Array.isArray(result?.skippedJobs) ? result.skippedJobs.length : 0;
+          const alreadyCount = Array.isArray(result?.alreadyInBatchJobIds) ? result.alreadyInBatchJobIds.length : 0;
+          const unaddedSendable = addRequest.sendableJobs.length - skippedCount - alreadyCount;
+          const isBatchEnding = !result
+            || result.error === 'Kein Upload aktiv'
+            || result.error === 'batch-ending'
+            || result.rejected === 'batch-ending'
+            || (result.ok === false && !result.error)
+            || (!result.error && addRequest.sendableJobs.length > 0 && Number(result.added) === 0 && unaddedSendable > 0);
+
+          if (isBatchEnding) {
+            restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
+            restoreUploadJobStates(originalStates);
+            uploading = false;
+            _syncRendererPerfLoop();
+            if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
+            updateQueueActionButtons();
+            updateStatusBar();
+            scopedJobs = addable;
+            fellBackFromActiveBatch = true;
+          } else {
             if (result && result.error) {
-              showCopyToast(`Jobs konnten nicht hinzugefügt werden: ${result.error}`, 6000, 'error');
-            } else if (toastParts.length > 0) {
-              showCopyToast(`Jobs: ${toastParts.join(', ')}`);
-            } else {
-              showCopyToast('Keine Jobs hinzugefügt');
+              restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
+              restoreUploadJobStates(originalStates);
+              renderQueueTable();
+              updateQueueActionButtons();
+              const error = sanitizeUploadControlError(result.error, 'Jobs konnten nicht hinzugefügt werden.');
+              if (!options.suppressToast) showCopyToast(error, 6000, 'error');
+              return { ok: false, added: 0, started: false, error };
             }
-          }
-          if (added <= 0) {
-            const noStartError = skipped > 0
-              ? `${_formatUiInteger(skipped)} Job${skipped === 1 ? '' : 's'} ohne gültigen Account übersprungen.`
-              : (alreadyInBatch > 0 ? 'Jobs sind bereits im laufenden Batch.' : 'Keine Jobs zum laufenden Batch hinzugefügt.');
-            return { ok: false, added: 0, started: false, error: noStartError };
-          }
-          return { ok: true, added, started: true };
-        }
-      }
-    }
-    if (fellBackFromActiveBatch) {
-      if (await isAutomationPaused()) return { ok: false, added: 0, started: false, error: 'Automatik ist pausiert' };
-      if (options.guard) await options.guard();
-      _cancelAutoRetry(true);
-    }
-    uploading = true;
-    _syncRendererPerfLoop();
-    if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
-    updateQueueActionButtons();
-
-    const hosterSourceJobs = fellBackFromActiveBatch ? scopedJobs : explicitJobs;
-    const hosters = Array.isArray(hosterSourceJobs) && hosterSourceJobs.length > 0
-      ? [...new Set(hosterSourceJobs.map(j => j.hoster).filter(Boolean))]
-      : getSelectedHosters();
-    const jobsToStart = scopedJobs.filter(job => isStartableQueueStatus(job.status));
-    if (jobsToStart.length === 0) {
-      uploading = false;
-      _syncRendererPerfLoop();
-      if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
-      updateQueueActionButtons();
-      return { ok: false, added: 0, started: false, error: 'Keine startbaren Jobs vorhanden.' };
-    }
-    const originalStates = captureUploadJobStates(jobsToStart);
-    let cleanupPreparation = { groups: [], rollbackStates: [] };
-    const startBatchGen = ++_rendererBatchGen;
-    _markInFlightRetryJobs(jobsToStart, startBatchGen);
-
-    try {
-      cleanupPreparation = prepareSourceCleanup(jobsToStart);
-      jobsToStart.forEach(j => {
-        j.status = 'queued';
-        j.error = null;
-        j.result = null;
-        j.bytesUploaded = 0;
-        j.speedKbs = 0;
-        j.progress = 0;
-        j.uploadId = null;
-        j.statusDetail = null;
-        j.accountId = null;
-        j.failureDetails = null;
-        j.attempt = 0;
-        j.maxAttempts = 0;
-        j.remoteResume = null;
-        _clearJobMegaRuntimeFields(j);
-        _touchJobRev(j);
-      });
-      updateQueueActionButtons();
-      renderQueueTable();
-      updateStatusBar();
-
-      const uploadPayload = {
-        hosters,
-        jobs: jobsToStart.map(serializeUploadJob),
-        sourceCleanupGroups: cleanupPreparation.groups
-      };
-      let result = null;
-      pendingUploadStartCount++;
-      try {
-        const maxBusyRetries = fellBackFromActiveBatch ? 40 : 0;
-        for (let attempt = 0; attempt <= maxBusyRetries; attempt++) {
-          if (attempt > 0) {
-            await new Promise(resolve => setTimeout(resolve, 250));
-            if (await isAutomationPaused()) {
-              result = { error: 'Automatik ist pausiert' };
-              break;
+            const outcome = applyAddJobsOutcome(addable, result, {
+              analysis: addRequest,
+              cleanupStates: cleanupPreparation.rollbackStates,
+              uploadStates: originalStates
+            });
+            renderQueueTable();
+            updateQueueActionButtons();
+            if (!outcome.consistent) {
+              persistQueueStateSoon();
+              const error = 'Jobs konnten nicht eindeutig bestätigt werden.';
+              if (!options.suppressToast) showCopyToast(error, 6000, 'error');
+              return { ok: false, added: 0, started: false, error };
             }
+            applyAddJobsFingerprints(addRequest, result?.sourceCleanupFingerprints);
+            persistQueueStateSoon();
+            const added = outcome.added;
+            const skipped = Array.isArray(result && result.skippedJobs) ? result.skippedJobs.length : 0;
+            const alreadyInBatch = Array.isArray(result && result.alreadyInBatchJobIds)
+              ? result.alreadyInBatchJobIds.length
+              : Math.max(0, addable.length - added - skipped);
+            const toastParts = [];
+            if (added > 0) toastParts.push(`${_formatUiInteger(added)} hinzugefügt`);
+            if (alreadyInBatch > 0) toastParts.push(`${_formatUiInteger(alreadyInBatch)} bereits im Batch`);
+            if (skipped > 0) toastParts.push(`${_formatUiInteger(skipped)} ohne gültigen Account`);
+            if (!options.suppressToast) {
+              if (result && result.error) {
+                showCopyToast(`Jobs konnten nicht hinzugefügt werden: ${result.error}`, 6000, 'error');
+              } else if (toastParts.length > 0) {
+                showCopyToast(`Jobs: ${toastParts.join(', ')}`);
+              } else {
+                showCopyToast('Keine Jobs hinzugefügt');
+              }
+            }
+            if (added <= 0) {
+              const noStartError = skipped > 0
+                ? `${_formatUiInteger(skipped)} Job${skipped === 1 ? '' : 's'} ohne gültigen Account übersprungen.`
+                : (alreadyInBatch > 0 ? 'Jobs sind bereits im laufenden Batch.' : 'Keine Jobs zum laufenden Batch hinzugefügt.');
+              return { ok: false, added: 0, started: false, error: noStartError };
+            }
+            return { ok: true, added, started: true };
           }
-          if (options.guard) await options.guard();
-          result = await window.api.startUpload(uploadPayload);
-          if (!fellBackFromActiveBatch || result?.error !== 'Ein Upload wird bereits ausgeführt oder abgeschlossen') {
-            break;
-          }
         }
-      } finally {
-        pendingUploadStartCount = Math.max(0, pendingUploadStartCount - 1);
       }
-      if (result && result.error) {
-        restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
-        restoreUploadJobStates(originalStates);
-        const error = sanitizeUploadControlError(result.error, 'Upload konnte nicht gestartet werden.');
-        uploading = false;
-        _syncRendererPerfLoop();
-        if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
-        renderQueueTable();
-        updateQueueActionButtons();
-        updateStatusBar();
-        if (options.silentAlert) {
-          if (!options.suppressToast) showCopyToast(error, 6500, 'error');
-        } else {
-          await showAppAlert(error, 'Upload-Start fehlgeschlagen');
-        }
-        return { ok: false, added: 0, started: false, error };
-      }
-      const hasZeroTasks = typeof result?.taskCount === 'number' && result.taskCount === 0;
-      if (result?.started !== true || hasZeroTasks) {
-        restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
-        restoreUploadJobStates(originalStates);
-        const skippedJobs = Array.isArray(result?.skippedJobs) ? result.skippedJobs : [];
-        if (skippedJobs.length > 0) {
-          _markSkippedJobs(result);
-        }
-        const skippedReason = skippedJobs.find(s => s && s.reason)?.reason || '';
-        const error = (hasZeroTasks || skippedReason)
-          ? sanitizeUploadControlError(skippedReason, 'Keine Upload-Aufgaben gestartet.')
-          : 'Upload wurde nicht bestätigt.';
-        uploading = false;
-        _syncRendererPerfLoop();
-        if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
-        renderQueueTable();
-        updateQueueActionButtons();
-        updateStatusBar();
-        persistQueueStateSoon();
-        if (options.silentAlert) {
-          if (!options.suppressToast) showCopyToast(error, 6500, 'error');
-        } else {
-          await showAppAlert(error, 'Upload-Start fehlgeschlagen');
-        }
-        return { ok: false, added: 0, started: false, error };
+      if (fellBackFromActiveBatch) {
+        if (await isAutomationPaused()) return { ok: false, added: 0, started: false, error: 'Automatik ist pausiert' };
+        if (options.guard) await options.guard();
+        if (isAutoRetry) _cancelAutoRetry(false);
+        else _cancelAutoRetry(true);
       }
       uploading = true;
       _syncRendererPerfLoop();
       if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
-      _cancelAutoRetry(true);
-      if (result?.sourceCleanupFingerprints && window.SourceCleanupPolicy) {
-        window.SourceCleanupPolicy.applyFingerprints(queueJobs, result.sourceCleanupFingerprints);
-      }
-      _markSkippedJobs(result);
       updateQueueActionButtons();
-      updateStatusBar();
-      persistQueueStateSoon();
 
-      const startedCount = typeof result?.taskCount === 'number' && result.taskCount > 0
-        ? result.taskCount
-        : jobsToStart.length;
-      return { ok: true, added: startedCount, started: true };
-    } catch (err) {
-      restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
-      restoreUploadJobStates(originalStates);
-      uploading = false;
-      _syncRendererPerfLoop();
-      if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
-      renderQueueTable();
-      updateQueueActionButtons();
-      updateStatusBar();
-      const error = sanitizeUploadControlError(err, 'Upload konnte nicht gestartet werden.');
-      if (options.silentAlert) {
-        if (!options.suppressToast) showCopyToast(error, 6500, 'error');
-      } else {
-        await showAppAlert(error, 'Upload-Start fehlgeschlagen');
+      const hosterSourceJobs = fellBackFromActiveBatch ? scopedJobs : explicitJobs;
+      const hosters = Array.isArray(hosterSourceJobs) && hosterSourceJobs.length > 0
+        ? [...new Set(hosterSourceJobs.map(j => j.hoster).filter(Boolean))]
+        : getSelectedHosters();
+      const jobsToStart = scopedJobs.filter(job => isStartableQueueStatus(job.status));
+      if (jobsToStart.length === 0) {
+        uploading = false;
+        _syncRendererPerfLoop();
+        if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
+        updateQueueActionButtons();
+        return { ok: false, added: 0, started: false, error: 'Keine startbaren Jobs vorhanden.' };
       }
-      return { ok: false, added: 0, started: false, error };
+      const originalStates = captureUploadJobStates(jobsToStart);
+      let cleanupPreparation = { groups: [], rollbackStates: [] };
+      const startBatchGen = ++_rendererBatchGen;
+      _markInFlightRetryJobs(jobsToStart, startBatchGen);
+
+      try {
+        cleanupPreparation = prepareSourceCleanup(jobsToStart);
+        jobsToStart.forEach(j => {
+          j.status = 'queued';
+          j.error = null;
+          j.result = null;
+          j.bytesUploaded = 0;
+          j.speedKbs = 0;
+          j.progress = 0;
+          j.uploadId = null;
+          j.statusDetail = null;
+          j.accountId = null;
+          j.failureDetails = null;
+          j.attempt = 0;
+          j.maxAttempts = 0;
+          j.remoteResume = null;
+          _clearJobMegaRuntimeFields(j);
+          _touchJobRev(j);
+        });
+        updateQueueActionButtons();
+        renderQueueTable();
+        updateStatusBar();
+
+        const uploadPayload = {
+          hosters,
+          isAutoRetry,
+          jobs: jobsToStart.map(serializeUploadJob),
+          sourceCleanupGroups: cleanupPreparation.groups
+        };
+        let result = null;
+        pendingUploadStartCount++;
+        try {
+          const maxBusyRetries = fellBackFromActiveBatch ? 40 : 0;
+          for (let attempt = 0; attempt <= maxBusyRetries; attempt++) {
+            if (attempt > 0) {
+              await new Promise(resolve => setTimeout(resolve, 250));
+              if (await isAutomationPaused()) {
+                result = { error: 'Automatik ist pausiert' };
+                break;
+              }
+            }
+            if (options.guard) await options.guard();
+            result = await window.api.startUpload(uploadPayload);
+            if (!fellBackFromActiveBatch || result?.error !== 'Ein Upload wird bereits ausgeführt oder abgeschlossen') {
+              break;
+            }
+          }
+        } finally {
+          pendingUploadStartCount = Math.max(0, pendingUploadStartCount - 1);
+        }
+        if (result && result.error) {
+          restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
+          restoreUploadJobStates(originalStates);
+          const error = sanitizeUploadControlError(result.error, 'Upload konnte nicht gestartet werden.');
+          uploading = false;
+          _syncRendererPerfLoop();
+          if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
+          renderQueueTable();
+          updateQueueActionButtons();
+          updateStatusBar();
+          if (options.silentAlert) {
+            if (!options.suppressToast) showCopyToast(error, 6500, 'error');
+          } else {
+            await showAppAlert(error, 'Upload-Start fehlgeschlagen');
+          }
+          return { ok: false, added: 0, started: false, error };
+        }
+        const hasZeroTasks = typeof result?.taskCount === 'number' && result.taskCount === 0;
+        if (result?.started !== true || hasZeroTasks) {
+          restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
+          restoreUploadJobStates(originalStates);
+          const skippedJobs = Array.isArray(result?.skippedJobs) ? result.skippedJobs : [];
+          if (skippedJobs.length > 0) {
+            _markSkippedJobs(result);
+          }
+          const skippedReason = skippedJobs.find(s => s && s.reason)?.reason || '';
+          const error = (hasZeroTasks || skippedReason)
+            ? sanitizeUploadControlError(skippedReason, 'Keine Upload-Aufgaben gestartet.')
+            : 'Upload wurde nicht bestätigt.';
+          uploading = false;
+          _syncRendererPerfLoop();
+          if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
+          renderQueueTable();
+          updateQueueActionButtons();
+          updateStatusBar();
+          persistQueueStateSoon();
+          if (options.silentAlert) {
+            if (!options.suppressToast) showCopyToast(error, 6500, 'error');
+          } else {
+            await showAppAlert(error, 'Upload-Start fehlgeschlagen');
+          }
+          return { ok: false, added: 0, started: false, error };
+        }
+        uploading = true;
+        _syncRendererPerfLoop();
+        if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
+        if (isAutoRetry) _cancelAutoRetry(false);
+        else _cancelAutoRetry(true);
+        if (result?.sourceCleanupFingerprints && window.SourceCleanupPolicy) {
+          window.SourceCleanupPolicy.applyFingerprints(queueJobs, result.sourceCleanupFingerprints);
+        }
+        _markSkippedJobs(result);
+        updateQueueActionButtons();
+        updateStatusBar();
+        persistQueueStateSoon();
+
+        const startedCount = typeof result?.taskCount === 'number' && result.taskCount > 0
+          ? result.taskCount
+          : jobsToStart.length;
+        return { ok: true, added: startedCount, started: true };
+      } catch (err) {
+        restoreSourceCleanupStates(cleanupPreparation.rollbackStates);
+        restoreUploadJobStates(originalStates);
+        uploading = false;
+        _syncRendererPerfLoop();
+        if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
+        renderQueueTable();
+        updateQueueActionButtons();
+        updateStatusBar();
+        const error = sanitizeUploadControlError(err, 'Upload konnte nicht gestartet werden.');
+        if (options.silentAlert) {
+          if (!options.suppressToast) showCopyToast(error, 6500, 'error');
+        } else {
+          await showAppAlert(error, 'Upload-Start fehlgeschlagen');
+        }
+        return { ok: false, added: 0, started: false, error };
+      } finally {
+        _releaseInFlightRetryJobs(jobsToStart);
+      }
     } finally {
-      _releaseInFlightRetryJobs(jobsToStart);
+      _uploadStartInFlight = false;
+      if (_uploadStartPromise === runPromise) _uploadStartPromise = null;
     }
-  } finally {
-    _uploadStartInFlight = false;
-  }
+  })();
+  _uploadStartPromise = runPromise;
+  return runPromise;
 }
 
 async function cancelUpload() {
   if (_cancelUploadInFlight) return;
   _cancelUploadInFlight = true;
+  _cancelUploadGen++;
+  _batchManuallyAborted = true;
   try {
     _cancelAutoRetry(true);
     try {
@@ -6549,7 +6917,6 @@ async function cancelUpload() {
   }
 }
 
-// --- Progress handling ---
 function handleProgress(data) {
   try {
     if (!data || typeof data !== 'object') return;
@@ -6559,12 +6926,12 @@ function handleProgress(data) {
   }
 }
 function _handleProgressImpl(data) {
-  if (data.uploadId && _deletedJobIds.has(data.uploadId)) {
+  if ((data.uploadId && _deletedJobIds.has(data.uploadId)) || (data.jobId && _deletedJobIds.has(data.jobId))) {
     return;
   }
   let job = data.jobId ? _jobIndexById.get(data.jobId) : null;
   if (!job && data.uploadId) job = _jobIndexByUploadId.get(data.uploadId);
-  if (!job) {
+  if (!job && !data.jobId) {
     job = queueJobs.find(j =>
       j.fileName === data.fileName && j.hoster === data.hoster && j.status === 'queued'
     ) || queueJobs.find(j =>
@@ -6594,6 +6961,10 @@ function _handleProgressImpl(data) {
   }
 
   if (job.status === 'done' || job.status === 'skipped') return;
+  if (job.status === 'aborted' && (
+    (data.uploadId && job.uploadId && data.uploadId === job.uploadId)
+    || !['done', 'skipped', 'error', 'aborted'].includes(data.status)
+  )) return;
 
   const prevStatus = job.status;
   const prevMegaPhase = job.megaPhase || null;
@@ -6745,6 +7116,10 @@ function handleBatchDone(summary) {
   uploading = pendingUploadStartCount > 0;
   _syncRendererPerfLoop();
   if (typeof _syncUploadSpeedSparklineTimer === 'function') _syncUploadSpeedSparklineTimer();
+  if (Array.isArray(summary?.files) && summary.files.length > 0) _hasCompletedSessionBatch = true;
+  const summaryHasAborted = Array.isArray(summary?.files) && summary.files.some(
+    file => Array.isArray(file?.results) && file.results.some(res => res?.status === 'aborted')
+  );
   applySummaryResults(summary);
   _deletedJobIds.clear();
   if (_sessionTrackedJobs.size > 0 || _sessionDoneJobs.size > 0) {
@@ -6769,18 +7144,8 @@ function handleBatchDone(summary) {
     }
   }
 
-  syncSelectedFilesFromQueue();
-  updateQueueActionButtons();
-  renderQueueTable();
-  renderRecentUploadsPanel();
-  // History is only visible on the Verlauf tab. Mark it dirty and refresh when
-  // batch-done when the user is watching the upload view.
-  _historyDirty = true;
-  if (_isHistoryTabActive()) loadHistory();
-
   const removeOnDone = config.globalSettings && config.globalSettings.removeFromQueueOnDone;
   if (removeOnDone) {
-    // Single pass: build the keep-list and clean up the index for removed jobs.
     const nextJobs = [];
     for (const job of queueJobs) {
       if (job.status === 'done') {
@@ -6791,17 +7156,8 @@ function handleBatchDone(summary) {
       }
     }
     queueJobs = nextJobs;
-    renderQueueTable();
   } else {
-    // Auto-prune for the default (removeOnDone=false) too: cap terminal
-    // jobs (done/skipped/error/aborted) at the most recent N so the queue
-    // can't grow unbounded across long sessions. The algorithm lives in
-    // lib/queue-prune.js (same impl Node-tested, see tests/queue-prune.test.js)
-    // and the result tells us which jobs to drop so we can clean up the
-    // index + selection in one pass.
     const TERMINAL_KEEP_LIMIT = 500;
-    // Optional-chain so the renderer still works if the prune script fails
-    // rather than crashing on every batch-done.
     const result = window.QueuePrune?.pruneOldestTerminalJobs(queueJobs, TERMINAL_KEEP_LIMIT);
     if (result) {
       for (const j of result.dropped) {
@@ -6809,9 +7165,29 @@ function handleBatchDone(summary) {
         selectedJobIds.delete(j.id);
       }
       queueJobs = result.kept;
-      renderQueueTable();
     }
   }
+
+  syncSelectedFilesFromQueue();
+  if (_completedUploadKeys.size > 0 || _suppressedPreviewKeys.size > 0) {
+    const activePaths = new Set();
+    for (const f of selectedFiles) if (f && f.path) activePaths.add(f.path);
+    for (const j of queueJobs) if (j && j.file) activePaths.add(j.file);
+    for (const key of [..._completedUploadKeys]) {
+      const sep = key.lastIndexOf('|');
+      if (sep <= 0 || !activePaths.has(key.slice(0, sep))) _completedUploadKeys.delete(key);
+    }
+    for (const key of [..._suppressedPreviewKeys]) {
+      const sep = key.lastIndexOf('|');
+      if (sep <= 0 || !activePaths.has(key.slice(0, sep))) _suppressedPreviewKeys.delete(key);
+    }
+  }
+  updateQueueActionButtons();
+  renderQueueTable();
+  renderRecentUploadsPanel();
+  syncDataActionState();
+  _historyDirty = true;
+  if (_isHistoryTabActive()) loadHistory();
 
   if (queueJobs.some((job) => !['done', 'skipped'].includes(job.status))) persistQueueStateSoon(true);
   else clearPersistedQueueStateSoon();
@@ -6827,7 +7203,11 @@ function handleBatchDone(summary) {
   updateStatusBar();
   updateMegaStageStrip();
   _refreshSessionFailedSnapshot();
-  if (pendingUploadStartCount === 0) _scheduleAutoRetryIfNeeded();
+  const manualAbort = _batchManuallyAborted;
+  _batchManuallyAborted = false;
+  if (pendingUploadStartCount === 0 && !manualAbort && !summaryHasAborted && createAutomationStatusSnapshot().paused !== true) {
+    _scheduleAutoRetryIfNeeded();
+  }
 }
 
 let _sessionFailedKeys = new Set();
@@ -6847,6 +7227,7 @@ function _collectAutoRetryableJobs() {
     && window.Stats.isRetryableCategory(window.Stats.classifyErrorCategory(j.error)));
 }
 function _scheduleAutoRetryIfNeeded() {
+  if (_batchManuallyAborted || createAutomationStatusSnapshot().paused === true) return;
   const rounds = Math.max(0, Math.min(5, Number(config.globalSettings?.autoRetryRounds) || 0));
   if (rounds <= 0) return;
   if (_autoRetryState.round >= rounds) { _autoRetryState.round = 0; return; }
@@ -6860,20 +7241,12 @@ function _scheduleAutoRetryIfNeeded() {
   _autoRetryState.timer = setTimeout(async () => {
     _autoRetryState.timer = null;
     if (uploading || _uploadStartInFlight || pendingUploadStartCount > 0) return;
+    if (_batchManuallyAborted || createAutomationStatusSnapshot().paused === true) return;
     if (await isAutomationPaused()) return;
     if (uploading || _uploadStartInFlight || pendingUploadStartCount > 0) return;
     const jobs = _collectAutoRetryableJobs();
     if (jobs.length === 0) { _autoRetryState.round = 0; return; }
-    for (const j of jobs) {
-      j.status = 'queued'; j.error = null; j.result = null;
-      j.bytesUploaded = 0; j.speedKbs = 0; j.progress = 0; j.uploadId = null;
-      j.statusDetail = null; j.accountId = null; j.failureDetails = null;
-      j.attempt = 0; j.maxAttempts = 0; j.remoteResume = null;
-      _clearJobMegaRuntimeFields(j);
-      _touchJobRev(j);
-    }
-    renderQueueTable();
-    startUpload({ _autoRetry: true });
+    await startSelectedUpload(jobs, { silentAlert: true, _autoRetry: true });
   }, waitMin * 60_000);
 }
 async function _refreshSessionFailedSnapshot() {
@@ -7042,6 +7415,10 @@ async function showJobLogModal() {
   bodyEl.textContent = 'Lade…';
   modal.style.display = 'flex';
   modal.setAttribute('aria-hidden', 'false');
+  _pushModalFocus(modal, {
+    initialFocus: document.getElementById('copyJobLogBtn') || document.getElementById('closeJobLogBtn2'),
+    syncFocus: true
+  });
 
   let entries = [];
   try { entries = await window.api.getJobLog(jobId); } catch {}
@@ -7086,6 +7463,7 @@ function hideJobLogModal() {
   if (m) {
     m.style.display = 'none';
     m.setAttribute('aria-hidden', 'true');
+    _popModalFocus(m);
   }
 }
 
@@ -7117,53 +7495,77 @@ async function retrySelectedJobs(explicitJobs = null) {
 
   const removedCompletedKeys = [];
   const removedSuppressedKeys = [];
+  const addedSelectedFilePaths = new Set();
+  const remintedJobIds = [];
+  for (const j of retryJobs) {
+    if (j.uploadId) {
+      _jobIndexByUploadId.delete(j.uploadId);
+      _deletedJobIds.add(j.uploadId);
+    }
+    if (uploading && j.status === 'aborted') {
+      const prevId = j.id;
+      const nextId = `retry-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      _jobIndexById.delete(prevId);
+      _deletedJobIds.add(prevId);
+      j.id = nextId;
+      _jobIndexById.set(nextId, j);
+      _queueStructureRev++;
+      remintedJobIds.push([j, prevId, nextId]);
+    }
+    j.status = uploading ? 'queued' : 'preview';
+    j.error = null;
+    j.result = null;
+    j.bytesUploaded = 0;
+    j.speedKbs = 0;
+    j.elapsed = 0;
+    j.remaining = 0;
+    j.progress = 0;
+    j.uploadId = null;
+    j.statusDetail = null;
+    j.accountId = null;
+    j.failureDetails = null;
+    j.attempt = 0;
+    j.maxAttempts = 0;
+    j.remoteResume = null;
+    _clearJobMegaRuntimeFields(j);
+    _touchJobRev(j);
+    if (j.file && j.sourceType !== 'mega' && !String(j.file).startsWith('mega://') && !existingFilePaths.has(j.file)) {
+      selectedFiles.push({ path: j.file, name: j.fileName, size: j.bytesTotal });
+      existingFilePaths.add(j.file);
+      addedSelectedFilePaths.add(j.file);
+    }
+    if (j.file && j.hoster) {
+      const key = `${j.file}|${j.hoster}`;
+      if (_completedUploadKeys.delete(key)) removedCompletedKeys.push(key);
+      if (_suppressedPreviewKeys.delete(key)) removedSuppressedKeys.push(key);
+    }
+  }
   _markInFlightRetryJobs(retryJobs);
   try {
-    for (const j of retryJobs) {
-      if (j.uploadId) {
-        _jobIndexByUploadId.delete(j.uploadId);
-        _deletedJobIds.add(j.uploadId);
-      }
-      j.status = uploading ? 'queued' : 'preview';
-      j.error = null;
-      j.result = null;
-      j.bytesUploaded = 0;
-      j.speedKbs = 0;
-      j.elapsed = 0;
-      j.remaining = 0;
-      j.progress = 0;
-      j.uploadId = null;
-      j.statusDetail = null;
-      j.accountId = null;
-      j.failureDetails = null;
-      j.attempt = 0;
-      j.maxAttempts = 0;
-      j.remoteResume = null;
-      _clearJobMegaRuntimeFields(j);
-      _touchJobRev(j);
-      if (j.file && j.sourceType !== 'mega' && !String(j.file).startsWith('mega://') && !existingFilePaths.has(j.file)) {
-        selectedFiles.push({ path: j.file, name: j.fileName, size: j.bytesTotal });
-        existingFilePaths.add(j.file);
-      }
-      if (j.file && j.hoster) {
-        const key = `${j.file}|${j.hoster}`;
-        if (_completedUploadKeys.delete(key)) removedCompletedKeys.push(key);
-        if (_suppressedPreviewKeys.delete(key)) removedSuppressedKeys.push(key);
-      }
-    }
-
     selectedJobIds.clear();
     retryJobs.forEach(j => selectedJobIds.add(j.id));
     selectionAnchorJobId = retryJobs[0]?.id || null;
     const startResult = await startSelectedUpload(retryJobs);
     if (!startResult || startResult.ok !== true) {
       const toRestore = retryJobs.filter(j => j.status !== 'skipped');
+      const toRestoreSet = new Set(toRestore);
+      for (const [job, prevId, nextId] of remintedJobIds) {
+        if (!toRestoreSet.has(job)) continue;
+        _jobIndexById.delete(nextId);
+        _deletedJobIds.delete(prevId);
+        job.id = prevId;
+        _jobIndexById.set(prevId, job);
+        _queueStructureRev++;
+      }
       restoreUploadJobStates(rollbackStates, toRestore);
       for (const j of toRestore) {
         if (j.uploadId) {
           _deletedJobIds.delete(j.uploadId);
           _jobIndexByUploadId.set(j.uploadId, j);
         }
+      }
+      if (addedSelectedFilePaths.size > 0) {
+        selectedFiles = selectedFiles.filter(f => !addedSelectedFilePaths.has(f.path));
       }
       for (const key of removedCompletedKeys) _completedUploadKeys.add(key);
       for (const key of removedSuppressedKeys) _suppressedPreviewKeys.add(key);
@@ -7228,22 +7630,31 @@ function moveSelectedJobs(direction) {
   if (uploading || selectedJobIds.size === 0) return;
 
   const jobs = queueSortState.key ? sortQueueJobs(queueJobs) : queueJobs.slice();
+  const visibleIds = new Set(_getVisibleQueueJobs().map(job => job.id));
+  const visibleIndices = [];
+  for (let i = 0; i < jobs.length; i++) {
+    if (visibleIds.has(jobs[i].id)) visibleIndices.push(i);
+  }
 
   if (direction === 'top') {
     queueJobs = jobs.filter((job) => selectedJobIds.has(job.id)).concat(jobs.filter((job) => !selectedJobIds.has(job.id)));
   } else if (direction === 'bottom') {
     queueJobs = jobs.filter((job) => !selectedJobIds.has(job.id)).concat(jobs.filter((job) => selectedJobIds.has(job.id)));
   } else if (direction === 'up') {
-    for (let i = 1; i < jobs.length; i++) {
-      if (selectedJobIds.has(jobs[i].id) && !selectedJobIds.has(jobs[i - 1].id)) {
-        [jobs[i - 1], jobs[i]] = [jobs[i], jobs[i - 1]];
+    for (let k = 1; k < visibleIndices.length; k++) {
+      const curIdx = visibleIndices[k];
+      const prevIdx = visibleIndices[k - 1];
+      if (selectedJobIds.has(jobs[curIdx].id) && !selectedJobIds.has(jobs[prevIdx].id)) {
+        [jobs[prevIdx], jobs[curIdx]] = [jobs[curIdx], jobs[prevIdx]];
       }
     }
     queueJobs = jobs;
   } else if (direction === 'down') {
-    for (let i = jobs.length - 2; i >= 0; i--) {
-      if (selectedJobIds.has(jobs[i].id) && !selectedJobIds.has(jobs[i + 1].id)) {
-        [jobs[i], jobs[i + 1]] = [jobs[i + 1], jobs[i]];
+    for (let k = visibleIndices.length - 2; k >= 0; k--) {
+      const curIdx = visibleIndices[k];
+      const nextIdx = visibleIndices[k + 1];
+      if (selectedJobIds.has(jobs[curIdx].id) && !selectedJobIds.has(jobs[nextIdx].id)) {
+        [jobs[curIdx], jobs[nextIdx]] = [jobs[nextIdx], jobs[curIdx]];
       }
     }
     queueJobs = jobs;
@@ -7255,6 +7666,7 @@ function moveSelectedJobs(direction) {
   _dynamicSortCache.clear();
   _invalidateVirtualWindow();
   rebuildJobIndex();
+  syncSelectedFilesFromQueue();
   renderQueueTable();
   updateQueueActionButtons();
   updateStatusBar();
@@ -7437,7 +7849,6 @@ function setUploadSidebarFilter(value) {
   uploadSidebarFilter = value;
   _syncSidebarFilterButtons('[data-upload-sidebar-target]', 'uploadSidebarTarget', value);
   _queueFilterCache = { filter: '', source: null, result: [] };
-  _normalizeQueueSelectionToVisible();
   _invalidateVirtualWindow();
   const container = document.getElementById('queueContainer');
   if (container) container.scrollTop = 0;
@@ -7450,7 +7861,6 @@ function applyQueueDetailFilters() {
   queueHosterFilter = String(document.getElementById('queueHosterFilter')?.value || '');
   queueStatusFilter = String(document.getElementById('queueStatusFilter')?.value || '');
   _queueFilterCache = { filter: '', source: null, result: [] };
-  _normalizeQueueSelectionToVisible();
   _invalidateVirtualWindow();
   syncQueueFilterResetAction();
   renderQueueTable();
@@ -7491,7 +7901,6 @@ function resetQueueFilters() {
   if (status) status.value = '';
   _syncSidebarFilterButtons('[data-upload-sidebar-target]', 'uploadSidebarTarget', 'all');
   _queueFilterCache = { filter: '', source: null, result: [] };
-  _normalizeQueueSelectionToVisible();
   _invalidateVirtualWindow();
   const container = document.getElementById('queueContainer');
   if (container) container.scrollTop = 0;
@@ -7629,6 +8038,7 @@ function setHistorySidebarFilter(value) {
   window.UploadStatisticsView?.showHistory();
   historySidebarFilter = value;
   _syncSidebarFilterButtons('[data-history-filter]', 'historyFilter', value);
+  if (_historyLoadError) return;
   const container = document.getElementById('historyContainer');
   if (container) {
     container.scrollTop = 0;
@@ -7909,10 +8319,12 @@ function initUploadSpeedSparkline() {
 
 function setApplicationVersion(version) {
   if (typeof version !== 'string' || version !== version.trim() || !/^\d+\.\d+\.\d+$/.test(version)) return;
+  _currentAppVersion = version;
   const versionLabel = document.getElementById('versionLabel');
   if (versionLabel) versionLabel.textContent = `v${version}`;
   const development = new URLSearchParams(window.location.search).get('development') === '1';
-  document.title = `Multi-Hoster-Uploader | v.${version}${development ? ' | Entwicklerversion' : ''}`;
+  const devSuffix = development ? ` | ${localizeUiText('Entwicklerversion')}` : '';
+  document.title = `Multi-Hoster-Uploader | v.${version}${devSuffix}`;
 }
 
 function initializeStaticHeader() {
@@ -8125,6 +8537,8 @@ const cloudLogErrors = {
   RATE_LIMIT: 'Clouddrop begrenzt die Anfragen. Die Synchronisierung wird automatisch erneut versucht.',
   LOCAL_WRITE_FAILED: 'Die lokale Synchronisierungsdatei konnte nicht gespeichert werden. Bitte Speicherplatz und Zugriffsrechte prüfen.',
   LOCAL_STATE_INVALID: 'Die lokale Synchronisierungsdatei konnte nicht gelesen werden.',
+  LOCAL_STATE_RECOVERED: 'Die lokale Synchronisierungsdatei wurde nach einem Fehler wiederhergestellt.',
+  REQUEST_ABORTED: 'Die Synchronisierungsanfrage wurde abgebrochen.',
   REMOTE_ERROR: 'Clouddrop hat die Aktualisierung abgelehnt. Ausstehende Einträge bleiben lokal gespeichert.',
   REVISION_REQUIRED: 'Clouddrop verlangt eine Dateirevision. Bitte den Uploader aktualisieren. Ausstehende Einträge bleiben lokal gespeichert.',
   REMOTE_CONTENT_CHANGED: 'Die Cloud-Datei wurde zwischenzeitlich geändert. Sie wird nicht überschrieben; ausstehende Einträge bleiben lokal gespeichert. Bitte den Dateiinhalt prüfen.',
@@ -8327,6 +8741,9 @@ function applyCloudDropBridgeHostersUpdate(payload) {
   const hasActive = Array.isArray(payload.activeHosters) || Array.isArray(payload.availableHosters);
   const hasSelected = Array.isArray(payload.selectedHosters) || Array.isArray(payload.defaultHosters) || Array.isArray(payload.hosters);
   if (!hasActive && !hasSelected) return;
+  if (payload.source === 'clouddrop') {
+    cloudDropBridgeHostersSyncSeq++;
+  }
   const activeHosters = Array.isArray(payload.activeHosters)
     ? payload.activeHosters.filter(h => typeof h === 'string' && h && h !== 'clouddrop.cc')
     : (Array.isArray(payload.availableHosters)
@@ -8505,7 +8922,7 @@ function renderCloudDropBridgeStatus(status) {
 
   const errorEl = document.getElementById('cloudDropBridgeError');
   if (errorEl) {
-    const showError = state === 'error' || state === 'unauthorized';
+    const showError = state === 'error' || state === 'unauthorized' || Boolean(s.enabled && !s.hasToken && s.lastError);
     const errText = showError && typeof s.lastError === 'string' ? s.lastError.trim() : '';
     errorEl.hidden = !errText;
     errorEl.textContent = errText;
@@ -9592,7 +10009,13 @@ function renderSettings() {
   if (rdInput) {
     rdInput.addEventListener('input', () => {
       const flag = document.getElementById('megaClearRealDebridFlag');
-      if (flag && rdInput.value.trim()) flag.value = '0';
+      const btn = document.getElementById('megaClearRealDebridBtn');
+      if (flag && rdInput.value.trim()) {
+        flag.value = '0';
+        const hasSaved = config?.globalSettings?.mega?.hasRealDebridApiKey === true;
+        rdInput.placeholder = localizeUiText(hasSaved ? 'Gespeichert (leer lassen zum Behalten)' : 'Optionalen Real-Debrid API-Key eingeben');
+        if (btn) btn.disabled = false;
+      }
     });
   }
   bindCloudDropBridgeClearTokenButton(pages.mega.querySelector('#cloudDropBridgeClearTokenBtn'));
@@ -9600,7 +10023,13 @@ function renderSettings() {
   if (bridgeTokenInput) {
     bridgeTokenInput.addEventListener('input', () => {
       const flag = document.getElementById('cloudDropBridgeClearTokenFlag');
-      if (flag && bridgeTokenInput.value.trim()) flag.value = '0';
+      const btn = document.getElementById('cloudDropBridgeClearTokenBtn');
+      if (flag && bridgeTokenInput.value.trim()) {
+        flag.value = '0';
+        const hasSaved = config?.globalSettings?.mega?.cloudDropBridge?.hasToken === true;
+        bridgeTokenInput.placeholder = localizeUiText(hasSaved ? 'Gespeichert (leer lassen zum Behalten)' : 'cdmhu_…');
+        if (btn) btn.disabled = false;
+      }
     });
   }
   pages.mega.querySelector('#cloudDropBridgeTestBtn')?.addEventListener('click', testCloudDropBridgeConnection);
@@ -9749,17 +10178,9 @@ function renderSettings() {
         </div>
       </div>
       <div class="settings-section-label">Hoster-Vorauswahl ${folderMonitorHelp('hosters', 'Legt die Upload-Ziele für Dateien aus der Ordnerüberwachung fest. Ohne Auswahl ist eine manuelle Bestätigung erforderlich.')}</div>
-      <div class="settings-grid-mini">
-        ${configuredAccounts.map(({ name }) => {
-          const safeId = `fmHoster_${name.replace(/[^a-z0-9]/gi, '_')}`;
-          return `
-        <div class="settings-row checkbox-row" data-settings-keywords="hoster vorauswahl ziel ordner ${escapeAttr(name)} ${escapeAttr(getHosterLabel(name))}">
-          <label for="${safeId}">${escapeHtml(getHosterLabel(name))}</label>
-          <input type="checkbox" class="settings-autosave fm-hoster-checkbox" id="${safeId}" data-fm-hoster="${name}" ${(fm.hosters || []).includes(name) ? 'checked' : ''}>
-        </div>`;
-        }).join('')}
+      <div id="fmHostersContainer">
+      ${_buildFolderMonitorHostersHtml(configuredAccounts, fm.hosters || [])}
       </div>
-      ${configuredAccounts.length === 0 ? '<p class="hint" style="margin:0">Erst Accounts anlegen, dann hier auswählen.</p>' : '<p class="hint" style="margin:2px 0 0">Keine Vorauswahl = manuelle Hoster-Auswahl für neu erkannte Dateien.</p>'}
       <div class="settings-section-label">Verhalten</div>
       <div class="settings-grid-mini">
         <div class="settings-row checkbox-row folder-monitor-help-row" data-settings-keywords="auto-upload starten autostart ordner automatisch">
@@ -10654,6 +11075,73 @@ async function chooseLogFilePath() {
   markSettingsDirty();
 }
 
+function _buildFolderMonitorHostersHtml(configuredAccounts, selectedHosters) {
+  const selectedSet = new Set(Array.isArray(selectedHosters) ? selectedHosters : []);
+  const grid = configuredAccounts.map(({ name }) => {
+    const safeId = `fmHoster_${name.replace(/[^a-z0-9]/gi, '_')}`;
+    return `
+        <div class="settings-row checkbox-row" data-settings-keywords="hoster vorauswahl ziel ordner ${escapeAttr(name)} ${escapeAttr(getHosterLabel(name))}">
+          <label for="${safeId}">${escapeHtml(getHosterLabel(name))}</label>
+          <input type="checkbox" class="settings-autosave fm-hoster-checkbox" id="${safeId}" data-fm-hoster="${name}" ${selectedSet.has(name) ? 'checked' : ''}>
+        </div>`;
+  }).join('');
+  const hint = configuredAccounts.length === 0
+    ? '<p class="hint" style="margin:0">Erst Accounts anlegen, dann hier auswählen.</p>'
+    : '<p class="hint" style="margin:2px 0 0">Keine Vorauswahl = manuelle Hoster-Auswahl für neu erkannte Dateien.</p>';
+  return `<div class="settings-grid-mini">${grid}</div>${hint}`;
+}
+
+function refreshFolderMonitorHostersDom() {
+  const container = document.getElementById('fmHostersContainer');
+  if (!container) return;
+  const savedHosters = Array.isArray(config?.globalSettings?.folderMonitor?.hosters)
+    ? config.globalSettings.folderMonitor.hosters
+    : [];
+  const currentDomChecked = new Map();
+  container.querySelectorAll('.fm-hoster-checkbox').forEach(cb => {
+    if (cb.dataset.fmHoster) currentDomChecked.set(cb.dataset.fmHoster, cb.checked);
+  });
+  const configuredAccounts = getAvailableHosters();
+  const nextSelected = configuredAccounts
+    .map(({ name }) => name)
+    .filter(name => (currentDomChecked.has(name) ? currentDomChecked.get(name) : savedHosters.includes(name)));
+  container.innerHTML = _buildFolderMonitorHostersHtml(configuredAccounts, nextSelected);
+  container.querySelectorAll('.fm-hoster-checkbox').forEach(input => {
+    input.addEventListener('change', () => markSettingsDirty());
+  });
+  if (settingsBaseline) {
+    try {
+      const prevMap = new Map(JSON.parse(settingsBaseline));
+      const controls = Array.from(document.querySelectorAll('#settings-view .settings-autosave'));
+      settingsBaseline = JSON.stringify(controls.map(control => {
+        const id = control.id || control.name || '';
+        if (prevMap.has(id)) return [id, prevMap.get(id)];
+        return [id, control.type === 'checkbox' ? control.checked : control.value];
+      }));
+    } catch {}
+  }
+  markSettingsDirty();
+}
+
+function _patchSettingsBaselineControl(controlId, nextValue) {
+  if (!settingsBaseline || !controlId) return;
+  try {
+    const entries = JSON.parse(settingsBaseline);
+    if (!Array.isArray(entries)) return;
+    let changed = false;
+    for (const entry of entries) {
+      if (Array.isArray(entry) && entry[0] === controlId) {
+        entry[1] = nextValue;
+        changed = true;
+      }
+    }
+    if (changed) {
+      settingsBaseline = JSON.stringify(entries);
+      markSettingsDirty();
+    }
+  } catch {}
+}
+
 function captureSettingsState() {
   const controls = Array.from(document.querySelectorAll('#settings-view .settings-autosave'));
   return JSON.stringify(controls.map(control => [
@@ -10849,14 +11337,21 @@ async function performSaveSettings(options = {}) {
       const usePublicProxyFallback = elChk('megaUsePublicProxyFallback', curMega.usePublicProxyFallback !== false);
       const rawProxiesInput = elTxt('megaCustomProxiesInput', '');
       const rawProxiesAction = elTxt('megaCustomProxiesActionFlag', 'keep');
-      const customProxiesAction = rawProxiesAction === 'clear'
-        ? 'clear'
-        : (rawProxiesInput.trim().length > 0 ? 'replace' : 'keep');
+      const customProxiesAction = downloadMode === 'direct-only'
+        ? 'keep'
+        : (rawProxiesAction === 'clear'
+          ? 'clear'
+          : (rawProxiesInput.trim().length > 0 ? 'replace' : 'keep'));
       const rawProxyUrlInput = elTxt('megaCustomProxyUrlInput', '').trim();
       const rawProxyUrlAction = elTxt('megaCustomProxyUrlActionFlag', 'keep');
-      const customProxyUrlAction = rawProxyUrlAction === 'clear'
-        ? 'clear'
-        : (rawProxyUrlInput.length > 0 ? 'replace' : 'keep');
+      const customProxyUrlAction = downloadMode === 'direct-only'
+        ? 'keep'
+        : (rawProxyUrlAction === 'clear'
+          ? 'clear'
+          : (rawProxyUrlInput.length > 0 ? 'replace' : 'keep'));
+      const bridgeBase = { ...(curMega.cloudDropBridge || {}) };
+      delete bridgeBase.hosters;
+      delete bridgeBase.hostersUpdatedAt;
       return {
         ...curMega,
         maxConcurrentFiles: elInt('megaMaxConcurrentFilesInput', curMega.maxConcurrentFiles ?? 12, 12, 1, 25),
@@ -10882,32 +11377,22 @@ async function performSaveSettings(options = {}) {
         clearRealDebridApiKey: elTxt('megaClearRealDebridFlag', '0') === '1',
         clearCloudDropBridgeToken: elTxt('cloudDropBridgeClearTokenFlag', '0') === '1',
         cloudDropBridge: {
-          ...(curMega.cloudDropBridge || {}),
+          ...bridgeBase,
           enabled: elChk('cloudDropBridgeEnabledInput', curMega.cloudDropBridge?.enabled === true),
           token: elTxt('cloudDropBridgeTokenInput', '').trim(),
           clearToken: elTxt('cloudDropBridgeClearTokenFlag', '0') === '1',
           baseUrl: elTxt('cloudDropBridgeBaseUrlInput', curMega.cloudDropBridge?.baseUrl || 'https://clouddrop.cc').trim() || 'https://clouddrop.cc',
           clientName: elTxt('cloudDropBridgeClientNameInput', curMega.cloudDropBridge?.clientName || '').trim(),
           autoStart: elChk('cloudDropBridgeAutoStartInput', curMega.cloudDropBridge?.autoStart !== false),
-          skipDuplicates: elChk('cloudDropBridgeSkipDuplicatesInput', curMega.cloudDropBridge?.skipDuplicates === true),
-          hosters: document.querySelector('.clouddrop-bridge-hoster-checkbox')
-            ? Array.from(document.querySelectorAll('.clouddrop-bridge-hoster-checkbox:checked:not(:disabled)')).map(el => el.dataset.bridgeHoster)
-            : (Array.isArray(curMega.cloudDropBridge?.hosters) ? curMega.cloudDropBridge.hosters : [])
+          skipDuplicates: elChk('cloudDropBridgeSkipDuplicatesInput', curMega.cloudDropBridge?.skipDuplicates === true)
         }
       };
     })()
   };
 
   for (const name of HOSTERS) {
-    const hs = { ...(hosterSettings[name] || {}) };
-    document.querySelectorAll(`.hs-input[data-hoster="${name}"]`).forEach(input => {
-      const field = input.dataset.hs;
-      if (input.type === 'checkbox') hs[field] = input.checked;
-      else if (field === 'maxSpeedMbs') hs.maxSpeedKbs = Math.max(0, Math.round((parseFloat(input.value) || 0) * 1000));
-      else if (field === 'maxSizeGb') hs.maxSizeMb = Math.max(0, (Number(input.value) || 0) * 1024);
-      else hs[field] = parseInt(input.value, 10) || 0;
-    });
-    newHosterSettings[name] = hs;
+    const inputs = document.querySelectorAll(`.hs-input[data-hoster="${name}"]`);
+    newHosterSettings[name] = _readHosterSettingsFromInputs(inputs, hosterSettings[name], true);
   }
 
   const globalSaveResult = await saveGlobalSettingsTracked(globalSettings);
@@ -10948,8 +11433,20 @@ async function performSaveSettings(options = {}) {
     _setMegaProxyFeedback('', '');
   }
 
+  const prevBridgeHosters = Array.isArray(cur.mega?.cloudDropBridge?.hosters) ? cur.mega.cloudDropBridge.hosters.slice() : undefined;
+  const prevBridgeHostersUpdatedAt = cur.mega?.cloudDropBridge?.hostersUpdatedAt;
   config.hosterSettings = newHosterSettings;
-  config.globalSettings = globalSettings;
+  config.globalSettings = {
+    ...globalSettings,
+    mega: {
+      ...globalSettings.mega,
+      cloudDropBridge: {
+        ...globalSettings.mega.cloudDropBridge,
+        ...(prevBridgeHosters !== undefined ? { hosters: prevBridgeHosters } : {}),
+        ...(prevBridgeHostersUpdatedAt !== undefined ? { hostersUpdatedAt: prevBridgeHostersUpdatedAt } : {})
+      }
+    }
+  };
   let rebaselineSecrets = false;
   if (window.api && typeof window.api.getMegaSettings === 'function') {
     try {
@@ -11107,7 +11604,10 @@ async function performSaveSettings(options = {}) {
           globalSettings.folderMonitor.includeExisting = false;
           config.globalSettings.folderMonitor.includeExisting = false;
           const includeExistingInput = document.getElementById('fmIncludeExistingInput');
-          if (includeExistingInput) includeExistingInput.checked = false;
+          if (includeExistingInput) {
+            includeExistingInput.checked = false;
+            rebaselineSecrets = true;
+          }
         }
       } catch {
         applyAutomationRuntimeStatus({ ...automationRuntimeStatus, error: 'Ordnerüberwachung fehlgeschlagen' });
@@ -11337,20 +11837,70 @@ function saveHosterSettingsFromDom() {
   return hosterSettingsSaveCoordinator.run();
 }
 
+function _clampHosterNumericField(field, rawValue) {
+  if (field === 'retries') {
+    const n = parseInt(String(rawValue ?? '').trim(), 10);
+    return Number.isFinite(n) ? Math.max(0, Math.min(500, n)) : 3;
+  }
+  if (field === 'parallelCount') {
+    const n = parseInt(String(rawValue ?? '').trim(), 10);
+    return Number.isFinite(n) ? Math.max(1, Math.min(100, n)) : 2;
+  }
+  if (field === 'maxSpeedMbs') {
+    const mbs = _parseDecimalInput(rawValue);
+    const clampedMbs = Number.isFinite(mbs) ? Math.max(0, Math.min(100000, mbs)) : 0;
+    return Math.max(0, Math.min(100000000, Math.round(clampedMbs * 1000)));
+  }
+  if (field === 'restartBelowKbs') {
+    const n = parseInt(String(rawValue ?? '').trim(), 10);
+    return Number.isFinite(n) ? Math.max(0, Math.min(100000000, n)) : 0;
+  }
+  if (field === 'timeIntervalSec') {
+    const n = parseInt(String(rawValue ?? '').trim(), 10);
+    return Number.isFinite(n) ? Math.max(0, Math.min(86400, n)) : 0;
+  }
+  if (field === 'maxSizeGb') {
+    const gb = _parseDecimalInput(rawValue);
+    const clampedGb = Number.isFinite(gb) ? Math.max(0, Math.min(10240, gb)) : 0;
+    return Math.max(0, Math.min(10485760, +(clampedGb * 1024).toFixed(4)));
+  }
+  const fallback = parseInt(String(rawValue ?? '').trim(), 10);
+  return Number.isFinite(fallback) ? Math.max(0, fallback) : 0;
+}
+
+function _syncHosterInputDisplay(input, field, clampedValue) {
+  if (!input || input.type === 'checkbox') return;
+  let display;
+  if (field === 'maxSpeedMbs') display = _formatSpeedMbsValue(clampedValue);
+  else if (field === 'maxSizeGb') display = String(Math.max(0, +(clampedValue / 1024).toFixed(4)));
+  else display = String(clampedValue);
+  if (input.value !== display) input.value = display;
+}
+
+function _readHosterSettingsFromInputs(inputs, baseSettings, syncDom = false) {
+  const hs = { ...(baseSettings || {}) };
+  inputs.forEach(input => {
+    const field = input.dataset.hs;
+    if (!field) return;
+    if (input.type === 'checkbox') {
+      hs[field] = input.checked;
+      return;
+    }
+    const val = _clampHosterNumericField(field, input.value);
+    if (field === 'maxSpeedMbs') hs.maxSpeedKbs = val;
+    else if (field === 'maxSizeGb') hs.maxSizeMb = val;
+    else hs[field] = val;
+    if (syncDom) _syncHosterInputDisplay(input, field, val);
+  });
+  return hs;
+}
+
 async function performHosterSettingsSave() {
   const newHosterSettings = { ...(config.hosterSettings || {}) };
   for (const name of HOSTERS) {
     const inputs = document.querySelectorAll(`.account-hoster-settings-body .hs-input[data-hoster="${name}"]`);
     if (!inputs.length) continue;
-    const hs = { ...(newHosterSettings[name] || {}) };
-    inputs.forEach(input => {
-      const field = input.dataset.hs;
-      if (input.type === 'checkbox') hs[field] = input.checked;
-      else if (field === 'maxSpeedMbs') hs.maxSpeedKbs = Math.max(0, Math.round((parseFloat(input.value) || 0) * 1000));
-      else if (field === 'maxSizeGb') hs.maxSizeMb = Math.max(0, (Number(input.value) || 0) * 1024);
-      else hs[field] = parseInt(input.value, 10) || 0;
-    });
-    newHosterSettings[name] = hs;
+    newHosterSettings[name] = _readHosterSettingsFromInputs(inputs, newHosterSettings[name], true);
   }
   await saveHosterSettingsTracked(newHosterSettings);
   config.hosterSettings = newHosterSettings;
@@ -11368,9 +11918,10 @@ async function recoverSerializedSave(coordinator, retry) {
   }
 }
 
-async function flushPendingSettingsSaves() {
-  const flushSettings = settingsSaveTimer !== null;
-  const flushHosters = _hosterSettingsSaveTimer !== null;
+async function flushPendingSettingsSaves(options = {}) {
+  const skipDirtySettings = options && options.skipDirtySettings === true;
+  const flushSettings = !skipDirtySettings && (settingsDirty || settingsSaveTimer !== null);
+  const flushHosters = !skipDirtySettings && _hosterSettingsSaveTimer !== null;
   clearTimeout(settingsSaveTimer);
   clearTimeout(_hosterSettingsSaveTimer);
   settingsSaveTimer = null;
@@ -11384,7 +11935,12 @@ async function flushPendingSettingsSaves() {
     hosterSettingsSaveCoordinator,
     saveHosterSettingsFromDom
   );
-  if (flushSettings && !settingsRecovered) await saveSettings({ feedbackText: 'Automatisch gespeichert' });
+  if (flushSettings && !settingsRecovered) {
+    const saveResult = await saveSettings({ feedbackText: 'Automatisch gespeichert' });
+    if (saveResult && saveResult.ok === false) {
+      throw new Error(saveResult.error || 'Ungültige Einstellungen');
+    }
+  }
   if (flushHosters && !hostersRecovered) await saveHosterSettingsFromDom();
   await Promise.all([settingsSaveCoordinator.flush(), hosterSettingsSaveCoordinator.flush()]);
   await flushConfigWrites();
@@ -11439,8 +11995,9 @@ function _buildAccountHosterGroupHtml(name, accounts) {
   let cardsHtml = '';
   accounts.forEach((account, idx) => { cardsHtml += _buildAccountCardHtml(name, account, idx); });
   const lifeStat = _hosterLifetimeStat(name);
-  const lifeTotalFormatted = lifeStat && lifeStat.total > 0 ? _formatUiInteger(lifeStat.total) : '';
-  const lifeMeta = lifeStat && lifeStat.total > 0
+  const hasLifeRate = Boolean(lifeStat && lifeStat.total > 0 && lifeStat.rate !== null && Number.isFinite(lifeStat.rate));
+  const lifeTotalFormatted = hasLifeRate ? _formatUiInteger(lifeStat.total) : '';
+  const lifeMeta = hasLifeRate
     ? `<span class="account-hoster-group-meta account-hoster-lifetime-meta" data-hoster-lifetime="${escapeAttr(name)}" title="${escapeAttr(localizeUiText(`Erfolgsrate aus den letzten ${lifeTotalFormatted} Uploads dieses Hosters`))}">${Math.round(lifeStat.rate * 100)}% ok (${lifeTotalFormatted})</span>`
     : `<span class="account-hoster-group-meta account-hoster-lifetime-meta" data-hoster-lifetime="${escapeAttr(name)}" hidden></span>`;
   return `<div class="account-hoster-group" data-hoster-group="${escapeAttr(name)}">
@@ -11473,7 +12030,7 @@ function _refreshAccountHosterLifetimeStats() {
   document.querySelectorAll('[data-hoster-lifetime]').forEach(meta => {
     const name = meta.dataset.hosterLifetime;
     const lifeStat = _hosterLifetimeStat(name);
-    if (!lifeStat || lifeStat.total <= 0) {
+    if (!lifeStat || lifeStat.total <= 0 || lifeStat.rate === null || !Number.isFinite(lifeStat.rate)) {
       meta.hidden = true;
       meta.textContent = '';
       meta.removeAttribute('title');
@@ -11610,6 +12167,13 @@ function bindAccountListeners(container) {
   };
   container.addEventListener('input', onHosterSettingInput);
   container.addEventListener('change', onHosterSettingInput);
+  container.addEventListener('focusout', (e) => {
+    const input = e.target;
+    if (!input || !input.classList || !input.classList.contains('hs-input') || input.type === 'checkbox') return;
+    const field = input.dataset.hs;
+    if (!field) return;
+    _syncHosterInputDisplay(input, field, _clampHosterNumericField(field, input.value));
+  });
 
   let draggedCard = null;
   container.addEventListener('dragstart', (e) => {
@@ -11675,11 +12239,9 @@ async function toggleAccount(accountId) {
   if (!found) return;
   found.account.enabled = !found.account.enabled;
   syncSelectedUploadHosters();
-  // In-place: swap only the one affected card. No full re-render, no IPC
-  // refetch, no flicker. Rapid click-toggles now feel instant even with 50
-  // accounts in the list.
   updateAccountCard(accountId);
   renderHosterSummary();
+  refreshFolderMonitorHostersDom();
   saveConfigTracked({ hosters: config.hosters }).catch(() => {});
 }
 
@@ -11805,10 +12367,7 @@ function wireCredentialVisibilityButtons(container) {
   });
 }
 
-let _accountModalReturnFocus = null;
-
 function openAccountModal(editAccountId) {
-  _accountModalReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   editingAccountId = editAccountId || null;
   _resetAccountModalState();
   const modal = document.getElementById('accountModal');
@@ -11825,7 +12384,6 @@ function openAccountModal(editAccountId) {
   statusEl.className = 'account-modal-status';
 
   if (editingAccountId) {
-    // Edit mode
     const found = findAccountById(editingAccountId);
     if (!found) return;
     title.textContent = 'Account bearbeiten';
@@ -11853,11 +12411,10 @@ function openAccountModal(editAccountId) {
 
   modal.style.display = 'flex';
   modal.setAttribute('aria-hidden', 'false');
-  requestAnimationFrame(() => {
-    const firstControl = editingAccountId
-      ? document.getElementById('accField_label')
-      : hosterSelect;
-    if (firstControl) firstControl.focus();
+  _pushModalFocus(modal, {
+    initialFocus: () => (editingAccountId ? document.getElementById('accField_label') : hosterSelect),
+    fallbackFocusId: 'addAccountBtn',
+    syncFocus: true
   });
 }
 
@@ -11870,12 +12427,7 @@ function closeAccountModal() {
   _hideOtpField();
   editingAccountId = null;
   _resetAccountModalState();
-  const returnFocus = _accountModalReturnFocus;
-  _accountModalReturnFocus = null;
-  const focusTarget = returnFocus && returnFocus.isConnected
-    ? returnFocus
-    : document.getElementById('addAccountBtn');
-  if (focusTarget) focusTarget.focus();
+  _popModalFocus(modal);
 }
 
 function openDeleteAccountModal(accountId) {
@@ -11887,6 +12439,11 @@ function openDeleteAccountModal(accountId) {
   modal.dataset.accountId = accountId;
   modal.style.display = 'flex';
   modal.setAttribute('aria-hidden', 'false');
+  _pushModalFocus(modal, {
+    initialFocus: document.getElementById('cancelDeleteBtn'),
+    fallbackFocusId: 'addAccountBtn',
+    syncFocus: true
+  });
 }
 
 function closeDeleteModal() {
@@ -11894,6 +12451,7 @@ function closeDeleteModal() {
   if (modal) {
     modal.style.display = 'none';
     modal.setAttribute('aria-hidden', 'true');
+    _popModalFocus(modal);
   }
 }
 
@@ -11912,6 +12470,7 @@ async function deleteAccount(accountId) {
   if (getAllAccountsFlat().length === 0) renderHealthCheckResults([]);
   renderAccounts();
   renderHosterSummary();
+  refreshFolderMonitorHostersDom();
   saveConfigTracked({ hosters: config.hosters }).catch((err) => {
     if (window.api && window.api.debugLog) window.api.debugLog(`deleteAccount saveConfig failed: ${err && err.message ? err.message : err}`);
     showCopyToast('Account-Löschung konnte nicht persistiert werden - bitte erneut versuchen.', 6000, 'error');
@@ -11922,8 +12481,8 @@ function readAccountCredsFromModal(authType) {
   const label = (document.getElementById('accField_label')?.value || '').trim();
   if (authType === 'login') {
     const username = (document.getElementById('accField_username')?.value || '').trim();
-    const password = (document.getElementById('accField_password')?.value || '').trim();
-    return { enabled: !!(username && password), authType: 'login', username, password, label };
+    const password = document.getElementById('accField_password')?.value || '';
+    return { enabled: !!(username && password.length > 0), authType: 'login', username, password, label };
   }
   const apiKey = (document.getElementById('accField_apiKey')?.value || '').trim();
   return { enabled: !!apiKey, authType: 'api', apiKey, label };
@@ -12004,6 +12563,27 @@ function _isAccountSubmitCurrent(session, ctx, snapshotKey) {
   return _credsSnapshotKey(currentCtx.authType, currentCreds) === snapshotKey;
 }
 
+function _findDuplicateAccount(ctx, creds) {
+  const existing = Array.isArray(config.hosters?.[ctx.hosterName]) ? config.hosters[ctx.hosterName] : [];
+  const targetAuth = ctx.authType === 'api' ? 'api' : 'login';
+  const targetKey = targetAuth === 'api'
+    ? String(creds.apiKey || '').trim()
+    : String(creds.username || '').trim().toLowerCase();
+  if (!targetKey) return null;
+  return existing.find(account => {
+    if (!account) return false;
+    if (ctx.isEdit && account.id === ctx.accountId) return false;
+    const accAuth = account.authType === 'api'
+      ? 'api'
+      : (account.authType === 'login' ? 'login' : (account.apiKey && !account.username ? 'api' : 'login'));
+    if (accAuth !== targetAuth) return false;
+    const accKey = accAuth === 'api'
+      ? String(account.apiKey || '').trim()
+      : String(account.username || '').trim().toLowerCase();
+    return accKey === targetKey;
+  }) || null;
+}
+
 async function saveAccount() {
   if (_accountSubmitter.isBusy() || _accountModalCommitLocked) return;
 
@@ -12014,6 +12594,11 @@ async function saveAccount() {
   const saveBtn = document.getElementById('saveAccountBtn');
   if (!creds.enabled) {
     statusEl.textContent = 'Bitte Zugangsdaten eingeben.';
+    statusEl.className = 'account-modal-status error';
+    return;
+  }
+  if (_findDuplicateAccount(ctx, creds)) {
+    statusEl.textContent = localizeUiText('Dieser Account ist bereits vorhanden.');
     statusEl.className = 'account-modal-status error';
     return;
   }
@@ -12104,7 +12689,8 @@ async function _persistAccount(ctx, creds) {
   if (ctx.isEdit) {
     const idx = candidateHosters[ctx.hosterName].findIndex(account => account.id === accountId);
     if (idx < 0) throw new Error('Account nicht mehr in der Config - wurde extern gelöscht. Modal schließen und neu anlegen.');
-    candidateHosters[ctx.hosterName][idx] = { ...candidateHosters[ctx.hosterName][idx], ...creds };
+    const prevEnabled = candidateHosters[ctx.hosterName][idx].enabled;
+    candidateHosters[ctx.hosterName][idx] = { ...candidateHosters[ctx.hosterName][idx], ...creds, enabled: prevEnabled };
   } else {
     accountId = `${ctx.hosterName}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     candidateHosters[ctx.hosterName].push({ id: accountId, ...creds });
@@ -12126,6 +12712,7 @@ function _applyCommittedAccount(persisted, validation) {
     renderAccounts();
   }
   renderHosterSummary();
+  refreshFolderMonitorHostersDom();
 }
 
 function _showOtpField() {
@@ -12180,6 +12767,7 @@ function positionHistoryRetentionMenu() {
   if (!trigger || !menu || menu.style.display === 'none' || window.getComputedStyle(menu).display === 'none') return;
   const anchor = trigger.getBoundingClientRect();
   if (anchor.width === 0 || anchor.height === 0) {
+    menu.style.display = 'none';
     closeHistoryRetentionMenu();
     return;
   }
@@ -12208,6 +12796,7 @@ function openHistoryRetentionMenu(focusOption = false) {
   menu.classList.remove('menu-closing', 'menu-opening');
   menu.style.display = 'block';
   positionHistoryRetentionMenu();
+  if (!_historyRetentionMenuOpen) return;
   void menu.offsetHeight;
   menu.classList.add('menu-opening');
   trigger.setAttribute('aria-expanded', 'true');
@@ -12224,14 +12813,21 @@ function openHistoryRetentionMenu(focusOption = false) {
 function closeHistoryRetentionMenu(returnFocus = false) {
   const trigger = document.getElementById('historyRetentionTrigger');
   const menu = document.getElementById('historyRetentionMenu');
-  if (!trigger || !menu || (!_historyRetentionMenuOpen && menu.style.display === 'none')) return;
+  if (!trigger || !menu) return;
+  const wasOpen = _historyRetentionMenuOpen || menu.style.display !== 'none';
   _historyRetentionMenuOpen = false;
-  if (menu.style.display === 'none') return;
+  menu.classList.remove('menu-opening');
+  trigger.setAttribute('aria-expanded', 'false');
+  if (!wasOpen) return;
+  if (returnFocus) trigger.focus();
+  if (menu.style.display === 'none') {
+    menu.classList.remove('menu-closing');
+    return;
+  }
   const token = ++historyRetentionMenuToken;
-  menu.classList.remove('menu-opening', 'menu-closing');
+  menu.classList.remove('menu-closing');
   void menu.offsetHeight;
   menu.classList.add('menu-closing');
-  trigger.setAttribute('aria-expanded', 'false');
   let finished = false;
   const finish = (event) => {
     if (event && event.target !== menu) return;
@@ -12239,7 +12835,6 @@ function closeHistoryRetentionMenu(returnFocus = false) {
     finished = true;
     menu.style.display = 'none';
     menu.classList.remove('menu-closing');
-    if (returnFocus) trigger.focus();
   };
   menu.addEventListener('animationend', finish, { once: true });
   window.setTimeout(finish, 220);
@@ -12265,7 +12860,7 @@ function closeHistoryClearModal() {
   if (!modal) return;
   modal.style.display = 'none';
   modal.setAttribute('aria-hidden', 'true');
-  document.getElementById('clearHistoryBtn')?.focus();
+  _popModalFocus(modal);
 }
 
 function openHistoryClearModal() {
@@ -12274,7 +12869,11 @@ function openHistoryClearModal() {
   if (!modal || !button || button.disabled) return;
   modal.style.display = 'flex';
   modal.setAttribute('aria-hidden', 'false');
-  document.getElementById('cancelHistoryClearBtn')?.focus();
+  _pushModalFocus(modal, {
+    initialFocus: document.getElementById('cancelHistoryClearBtn'),
+    fallbackFocusId: 'clearHistoryBtn',
+    syncFocus: true
+  });
 }
 
 async function confirmHistoryClear() {
@@ -12297,9 +12896,41 @@ async function confirmHistoryClear() {
   }
 }
 
+function _renderHistoryErrorState(container, error) {
+  _historyLoadError = true;
+  historyRowsData = [];
+  _historyWorking = [];
+  historySidebarCounts = { total: 0, success: 0, error: 0, skipped: 0 };
+  const capNotice = document.getElementById('historyCapNotice');
+  if (capNotice) capNotice.style.display = 'none';
+  updateHistorySidebarSummary();
+  syncHistoryClearAction();
+  if (!container) return;
+  container.innerHTML = `<div class="empty-state history-error-state" role="alert"><strong>${escapeHtml(localizeUiText('Verlauf konnte nicht geladen werden.'))}</strong><span>${escapeHtml(error?.message || String(error))}</span><div class="history-error-actions"><button class="btn btn-secondary" type="button" data-retry-history>${escapeHtml(localizeUiText('Erneut versuchen'))}</button><button class="btn btn-danger" type="button" data-reset-corrupt-history>${escapeHtml(localizeUiText('Verlauf zurücksetzen'))}</button></div></div>`;
+  container.querySelector('[data-retry-history]')?.addEventListener('click', loadHistory);
+  container.querySelector('[data-reset-corrupt-history]')?.addEventListener('click', async () => {
+    const confirmed = await showAppConfirm({
+      title: 'Beschädigten Verlauf zurücksetzen?',
+      message: 'Die beschädigte Verlaufsdatei wird zurückgesetzt. Dieser Vorgang kann nicht rückgängig gemacht werden.',
+      confirmText: 'Verlauf zurücksetzen',
+      danger: true
+    });
+    if (!confirmed) return;
+    try {
+      await runConfigWrite(() => window.api.clearHistory(), { kind: 'clear-history' });
+      sessionAutomationCompletions.clear();
+      invalidateAutomationEvidenceSnapshot();
+      await loadHistory();
+    } catch (resetErr) {
+      showCopyToast(resetErr?.message || String(resetErr), 6000, 'error');
+    }
+  });
+}
+
 let _historyLoadGeneration = 0;
 async function loadHistory() {
   const generation = ++_historyLoadGeneration;
+  _historyLoadError = false;
   const container = document.getElementById('historyContainer');
   if (container) container.innerHTML = `<p class="empty-state history-loading-state">${localizeUiText('Wird geladen…')}</p>`;
   let history;
@@ -12307,61 +12938,70 @@ async function loadHistory() {
     history = await window.api.getHistory();
   } catch (error) {
     if (generation !== _historyLoadGeneration) return;
-    historyRowsData = [];
-    historySidebarCounts = { total: 0, success: 0, error: 0, skipped: 0 };
-    updateHistorySidebarSummary();
-    syncHistoryClearAction();
-    if (container) container.innerHTML = `<div class="empty-state history-error-state" role="alert"><strong>${escapeHtml(localizeUiText('Verlauf konnte nicht geladen werden.'))}</strong><span>${escapeHtml(error?.message || String(error))}</span><button class="btn btn-secondary" type="button" data-retry-history>${escapeHtml(localizeUiText('Erneut versuchen'))}</button></div>`;
-    container?.querySelector('[data-retry-history]')?.addEventListener('click', loadHistory);
+    _renderHistoryErrorState(container, error);
     return;
   }
   if (generation !== _historyLoadGeneration) return;
-  window._historyForStats = history || [];
-  _historyEverLoaded = true;
-  _historyDirty = false;
-  _invalidateHosterLifetimeCache();
-  _refreshAccountHosterLifetimeStats();
-  const retSel = document.getElementById('historyRetentionSelect');
-  if (retSel) {
-    retSel.value = (config.globalSettings && config.globalSettings.historyRetention) || 'all';
-    syncHistoryRetentionPicker();
-  }
-  if (!history || history.length === 0) {
+  try {
+    const historyList = Array.isArray(history) ? history : [];
+    window._historyForStats = historyList;
+    _historyEverLoaded = true;
+    _historyDirty = false;
+    _invalidateHosterLifetimeCache();
+    _refreshAccountHosterLifetimeStats();
+    const retSel = document.getElementById('historyRetentionSelect');
+    if (retSel) {
+      retSel.value = (config.globalSettings && config.globalSettings.historyRetention) || 'all';
+      syncHistoryRetentionPicker();
+    }
+    if (historyList.length === 0) {
+      historyRowsData = [];
+      _historyWorking = [];
+      historySidebarCounts = { total: 0, success: 0, error: 0, skipped: 0 };
+      const capNotice = document.getElementById('historyCapNotice');
+      if (capNotice) capNotice.style.display = 'none';
+      updateHistorySidebarSummary();
+      syncHistoryClearAction();
+      if (container) container.innerHTML = '<p class="empty-state">Noch keine Uploads.</p>';
+      return;
+    }
+
+    historySortState = { key: 'date', direction: 'desc' };
     historyRowsData = [];
     historySidebarCounts = { total: 0, success: 0, error: 0, skipped: 0 };
-    updateHistorySidebarSummary();
-    syncHistoryClearAction();
-    container.innerHTML = '<p class="empty-state">Noch keine Uploads.</p>';
-    return;
-  }
+    let order = 0;
 
-  historySortState = { key: 'date', direction: 'desc' };
-  historyRowsData = [];
-  historySidebarCounts = { total: 0, success: 0, error: 0, skipped: 0 };
-  let order = 0;
-
-  for (const batch of history) {
-    const dt = formatDateTime(batch.timestamp);
-    for (const file of (batch.files || [])) {
-      for (const result of (file.results || [])) {
-        historySidebarCounts.total++;
-        const category = window.HistoryStatus.classifyHistoryStatus(result.status);
-        historySidebarCounts[category]++;
-        const detail = window.HistoryStatus.historyDetail(result);
-        historyRowsData.push({
-          date: dt.text, dateTs: dt.ts, rawTimestamp: batch.timestamp,
-          filename: file.name || '', host: result.hoster || '',
-          link: detail,
-          status: result.status || '', category,
-          isError: category === 'error', order: order++
-        });
+    for (const batch of historyList) {
+      if (!batch || typeof batch !== 'object') continue;
+      const dt = formatDateTime(batch.timestamp);
+      const files = Array.isArray(batch.files) ? batch.files : [];
+      for (const file of files) {
+        if (!file || typeof file !== 'object') continue;
+        const results = Array.isArray(file.results) ? file.results : [];
+        for (const result of results) {
+          if (!result || typeof result !== 'object') continue;
+          historySidebarCounts.total++;
+          const category = window.HistoryStatus.classifyHistoryStatus(result.status);
+          historySidebarCounts[category]++;
+          const detail = window.HistoryStatus.historyDetail(result);
+          historyRowsData.push({
+            date: dt.text, dateTs: dt.ts, rawTimestamp: batch.timestamp,
+            filename: file.name || '', host: result.hoster || '',
+            link: detail,
+            status: result.status || '', category,
+            isError: category === 'error', order: order++
+          });
+        }
       }
     }
-  }
 
-  updateHistorySidebarSummary();
-  syncHistoryClearAction();
-  renderHistoryTable(container);
+    updateHistorySidebarSummary();
+    syncHistoryClearAction();
+    renderHistoryTable(container);
+  } catch (error) {
+    if (generation !== _historyLoadGeneration) return;
+    _renderHistoryErrorState(container, error);
+  }
 }
 
 async function exportHistory() {
@@ -12656,7 +13296,8 @@ function renderHistoryTable(container) {
   }
 
   const total = visibleRows.length;
-  const working = total > HISTORY_RENDER_CAP ? visibleRows.slice(-HISTORY_RENDER_CAP) : visibleRows;
+  const sorted = sortHistoryRows(visibleRows);
+  _historyWorking = total > HISTORY_RENDER_CAP ? sorted.slice(0, HISTORY_RENDER_CAP) : sorted;
   const notice = document.getElementById('historyCapNotice');
   if (notice) {
     if (total > HISTORY_RENDER_CAP) {
@@ -12666,8 +13307,6 @@ function renderHistoryTable(container) {
       notice.style.display = 'none';
     }
   }
-
-  _historyWorking = sortHistoryRows(working);
   _historyLastRange = { start: -1, end: -1 };
   const headerCell = (key, label) => {
     const active = historySortState.key === key;
@@ -12689,8 +13328,7 @@ function renderHistoryTable(container) {
       if (th && container.contains(th)) {
         const key = th.dataset.historySort;
         const defaultDir = key === 'date' ? 'desc' : 'asc';
-        if (!_historySortClicked || historySortState.key !== key) {
-          _historySortClicked = true;
+        if (historySortState.key !== key) {
           historySortState.key = key;
           historySortState.direction = defaultDir;
         } else {
@@ -13009,14 +13647,12 @@ function setupListeners() {
   document.getElementById('historyClearModal').addEventListener('click', event => {
     if (event.target.id === 'historyClearModal') closeHistoryClearModal();
   });
-  document.addEventListener('keydown', event => {
-    const modal = document.getElementById('historyClearModal');
-    if (modal?.style.display !== 'flex' || event.key !== 'Escape') return;
-    event.preventDefault();
-    closeHistoryClearModal();
-  }, true);
   document.getElementById('exportHistoryBtn').addEventListener('click', exportHistory);
   document.getElementById('exportSessionReportBtn').addEventListener('click', async () => {
+    if (!_hasCompletedSessionBatch && sessionFilesData.length === 0) {
+      await showAppAlert('Für diese Sitzung liegt noch kein abgeschlossener Upload vor');
+      return;
+    }
     const format = await showAppChoice({ title: 'Sitzungsbericht exportieren', message: 'Welches Format möchtest du speichern?', confirmText: 'CSV', alternateText: 'JSON' });
     if (format === false) return;
     try {
@@ -13083,7 +13719,9 @@ function setupListeners() {
     }, 0);
   });
   document.addEventListener('mousedown', event => {
-    if (!historyRetentionPicker.contains(event.target)) closeHistoryRetentionMenu();
+    if (historyRetentionPicker.contains(event.target)) return;
+    if (event.target instanceof window.Element && event.target.closest('label[for="historyRetentionTrigger"]')) return;
+    closeHistoryRetentionMenu();
   });
   window.addEventListener('resize', positionHistoryRetentionMenu);
   document.addEventListener('scroll', event => {
@@ -13138,7 +13776,7 @@ function setupListeners() {
       autoHealthCheckEnabled = !!e.target.checked;
       try { localStorage.setItem(AUTO_CHECK_PREF_KEY, autoHealthCheckEnabled ? '1' : '0'); } catch {}
       config.globalSettings = { ...(config.globalSettings || {}), autoHealthCheckEnabled };
-      saveGlobalSettingsTracked(config.globalSettings).catch(() => {});
+      saveGlobalSettingsTracked({ autoHealthCheckEnabled }, { kind: 'save-global-settings-patch:autoHealthCheckEnabled' }).catch(() => {});
     });
   }
 
@@ -13184,6 +13822,7 @@ function setupListeners() {
     const overlay = document.getElementById('shutdownOverlay');
     overlay.style.display = 'none';
     overlay.setAttribute('aria-hidden', 'true');
+    _popModalFocus(overlay);
   });
 
   document.getElementById('upload-view').addEventListener('click', (e) => {
@@ -13201,6 +13840,7 @@ function setupListeners() {
     if (e.target.closest('.queue-row, input, textarea, select, .recent-files-panel')) return;
     if (queueJobs.length === 0 && selectedFiles.length === 0) return;
     e.preventDefault();
+    contextMenuTargetJobId = null;
     showContextMenu(e.clientX, e.clientY);
   });
 
@@ -13650,13 +14290,16 @@ let shutdownCountdownInterval = null;
 function handleShutdownCountdown(data) {
   const overlay = document.getElementById('shutdownOverlay');
   const msgEl = document.getElementById('shutdownMessage');
+  const cancelBtn = document.getElementById('cancelShutdownBtn');
   if (!overlay || !msgEl) return;
+  if (cancelBtn) cancelBtn.style.display = '';
   overlay.style.display = 'flex';
 
   const labels = { sleep: 'Ruhezustand', shutdown: 'Herunterfahren', restart: 'Neustart' };
   let remaining = data.seconds || 60;
   msgEl.textContent = localizeUiText(`${labels[data.mode] || data.mode} in ${remaining}s...`);
   overlay.setAttribute('aria-hidden', 'false');
+  _pushModalFocus(overlay, { initialFocus: cancelBtn, syncFocus: true });
 
   if (shutdownCountdownInterval) clearInterval(shutdownCountdownInterval);
   shutdownCountdownInterval = setInterval(() => {
@@ -13759,6 +14402,7 @@ async function importUploadLog() {
 
     const logKeys = new Set();
     for (const entry of entries) {
+      if (!entry || entry.confirmed === false || !entry.fileName || !entry.hoster) continue;
       logKeys.add(`${entry.fileName.toLowerCase()}|${entry.hoster.toLowerCase()}`);
     }
 
@@ -13780,20 +14424,28 @@ async function importUploadLog() {
         inspectedMetadata.set(normalizeAutomationPath(file.path), file);
       }
     }
-    const completionRows = localMatchingJobs.map(job => {
+    const completionRows = [];
+    const verifiedLocalJobIds = new Set();
+    for (const job of localMatchingJobs) {
       const inspected = inspectedMetadata.get(normalizeAutomationPath(job.file));
-      return {
+      const size = job.sourceSize ?? job.automationSize ?? inspected?.size ?? job.bytesTotal;
+      const mtimeMs = job.sourceMtimeMs ?? job.automationMtimeMs ?? inspected?.mtimeMs;
+      if (!hasFiniteMetadata(size) || !hasFiniteMetadata(mtimeMs)) continue;
+      verifiedLocalJobIds.add(job.id);
+      completionRows.push({
         path: job.file,
         hoster: job.hoster,
-        size: job.sourceSize ?? job.automationSize ?? inspected?.size ?? job.bytesTotal,
-        mtimeMs: job.sourceMtimeMs ?? job.automationMtimeMs ?? inspected?.mtimeMs,
+        size,
+        mtimeMs,
         completedAt: Date.now()
-      };
-    }).filter(row => hasFiniteMetadata(row.size) && hasFiniteMetadata(row.mtimeMs));
-    if (completionRows.length !== localMatchingJobs.length) {
-      showCopyToast('Abschlussnachweise konnten nicht vollständig ermittelt werden.', 7000, 'warning');
-      return;
+      });
     }
+    const unverifiedLocalCount = localMatchingJobs.length - verifiedLocalJobIds.size;
+    const removableJobIds = new Set(
+      matchingJobs
+        .filter(job => job.sourceType === 'mega' || verifiedLocalJobIds.has(job.id))
+        .map(job => job.id)
+    );
     if (completionRows.length > 0 && typeof window.api.recordAutomationCompletions === 'function') {
       try {
         await window.api.recordAutomationCompletions(completionRows);
@@ -13805,7 +14457,7 @@ async function importUploadLog() {
     }
 
     const activeMatchIds = matchingJobs
-      .filter(job => ['uploading', 'queued', 'retrying', 'getting-server'].includes(job.status))
+      .filter(job => removableJobIds.has(job.id) && ['uploading', 'queued', 'retrying', 'getting-server'].includes(job.status))
       .map(job => job.id);
     if (activeMatchIds.length > 0) {
       try { await window.api.cancelSelectedJobs(activeMatchIds); } catch {}
@@ -13813,8 +14465,7 @@ async function importUploadLog() {
 
     let removed = 0;
     queueJobs = queueJobs.filter(job => {
-      const key = `${job.fileName.toLowerCase()}|${job.hoster.toLowerCase()}`;
-      if (logKeys.has(key) && job.status !== 'done') {
+      if (removableJobIds.has(job.id) && job.status !== 'done') {
         removeJobFromIndex(job);
         if (job.file && job.hoster) _completedUploadKeys.add(`${job.file}|${job.hoster}`);
         removed++;
@@ -13829,12 +14480,20 @@ async function importUploadLog() {
       syncSelectedFilesFromQueue();
       rebuildJobIndex();
       renderQueueTable();
-      updateUploadView();
+      updateUploadView({ rebuildPreview: false });
       updateStatusBar();
       persistQueueStateSoon(true);
     }
 
-    showCopyToast(`${_formatUiInteger(removed)} bereits hochgeladene Jobs aus Queue entfernt (${_formatUiInteger(entries.length)} Log-Einträge gelesen)`);
+    if (unverifiedLocalCount > 0) {
+      if (removed > 0) {
+        showCopyToast(`${_formatUiInteger(removed)} bereits hochgeladene Jobs aus Queue entfernt (${_formatUiInteger(entries.length)} Log-Einträge gelesen, ${_formatUiInteger(unverifiedLocalCount)} lokale Jobs mangels Dateinachweis übersprungen)`, 7000, 'warning');
+      } else {
+        showCopyToast(`Abschlussnachweise konnten für ${_formatUiInteger(unverifiedLocalCount)} lokale Jobs nicht ermittelt werden.`, 7000, 'warning');
+      }
+    } else {
+      showCopyToast(`${_formatUiInteger(removed)} bereits hochgeladene Jobs aus Queue entfernt (${_formatUiInteger(entries.length)} Log-Einträge gelesen)`);
+    }
   } catch (err) {
     showCopyToast(`Import fehlgeschlagen: ${err?.message || err}`, 6000, 'error');
   } finally {
@@ -13843,14 +14502,24 @@ async function importUploadLog() {
 }
 
 function copyAllLinks() {
-  const rows = queueJobs
-    .filter(j => j.status === 'done' && j.result)
-    .map(j => ({
-      fileName: j.fileName || '',
-      hoster: j.hoster || '',
-      url: j.result.download_url || j.result.embed_url || ''
-    }))
-    .filter(r => r.url);
+  const seen = new Set();
+  const rows = [];
+  for (const j of queueJobs) {
+    if (j.status !== 'done' || !j.result) continue;
+    const url = j.result.download_url || j.result.embed_url || '';
+    if (!url) continue;
+    const key = `${url}\u0001${j.fileName || ''}\u0001${j.hoster || ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    rows.push({ fileName: j.fileName || '', hoster: j.hoster || '', url });
+  }
+  for (const r of sessionFilesData) {
+    if (r.isError || !r.link) continue;
+    const key = `${r.link}\u0001${r.filename || ''}\u0001${r.host || ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    rows.push({ fileName: r.filename || '', hoster: r.host || '', url: r.link });
+  }
   if (rows.length === 0) return;
   const formatEl = document.getElementById('linkExportFormat');
   const fmt = (formatEl && formatEl.value) || 'plain';
@@ -13898,6 +14567,9 @@ function getDateTimeFormatters(locale) {
 }
 
 function formatDateTime(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
+    return { ts: 0, text: localizeUiText('Unbekannt') };
+  }
   const date = value instanceof Date ? value : new Date(value);
   if (Number.isNaN(date.getTime())) return { ts: 0, text: localizeUiText('Unbekannt') };
   const formatters = getDateTimeFormatters(getUiLocale());
@@ -14387,8 +15059,11 @@ function updateStatsPanel() {
       el('statEta').textContent = '--:--';
     }
   }
-  if (el('statRunTime') && statsStartTime > 0) {
-    el('statRunTime').textContent = formatDuration(Math.round((Date.now() - statsStartTime) / 1000));
+  if (el('statRunTime')) {
+    const runSeconds = statsStartTime > 0
+      ? Math.round((Date.now() - statsStartTime) / 1000)
+      : Math.max(0, Math.round(Number(lastUploadStats.elapsed) || 0));
+    el('statRunTime').textContent = formatDuration(runSeconds);
   }
   if (el('statSessionBytes')) el('statSessionBytes').textContent = formatBytes(lastUploadStats.totalBytes || 0);
 }
@@ -14423,9 +15098,6 @@ function initMegaImportModal() {
   cancelBtn?.addEventListener('click', closeMegaImportModal);
   modal.addEventListener('mousedown', (e) => {
     if (e.target === modal) closeMegaImportModal();
-  });
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && modal.style.display !== 'none') closeMegaImportModal();
   });
 
   loadTxtBtn?.addEventListener('click', async () => {
@@ -14519,6 +15191,9 @@ function openMegaImportModal() {
   const modal = document.getElementById('megaImportModal');
   if (!modal) return;
   _megaModalSession++;
+  _megaModalResolving = false;
+  const resolveBtn = document.getElementById('megaResolveLinksBtn');
+  if (resolveBtn) resolveBtn.disabled = false;
   _megaModalResolvedFiles = [];
   _megaModalSelectedIndices = new Set();
   const activeHosters = getSelectedHosters();
@@ -14538,15 +15213,22 @@ function openMegaImportModal() {
 
   modal.style.display = 'flex';
   modal.setAttribute('aria-hidden', 'false');
-  textarea?.focus();
+  _pushModalFocus(modal, { initialFocus: textarea, fallbackFocusId: 'addMegaLinksBtn', syncFocus: true });
 }
 
 function closeMegaImportModal() {
   _megaModalSession++;
+  _megaModalResolving = false;
+  const resolveBtn = document.getElementById('megaResolveLinksBtn');
+  if (resolveBtn) resolveBtn.disabled = false;
+  if (typeof window.api?.cancelMegaResolveLinks === 'function') {
+    Promise.resolve(window.api.cancelMegaResolveLinks()).catch(() => {});
+  }
   const modal = document.getElementById('megaImportModal');
   if (!modal) return;
   modal.style.display = 'none';
   modal.setAttribute('aria-hidden', 'true');
+  _popModalFocus(modal);
 }
 
 function renderMegaHosterChecklist() {
@@ -14664,20 +15346,36 @@ async function resolveMegaLinksFromModal() {
     const res = await window.api.megaResolveLinks({ rawText });
     if (session !== _megaModalSession || !modal || modal.style.display === 'none') return;
     const files = Array.isArray(res?.files) ? res.files : [];
+    const errors = Array.isArray(res?.errors) ? res.errors : [];
+    const linkCount = Number(res?.linkCount) || 0;
     _megaModalResolvedFiles = files;
     _megaModalSelectedIndices = new Set();
     files.forEach((file, idx) => {
       if (file.isVideo && !file.isSample && !file.isDuplicate) _megaModalSelectedIndices.add(idx);
     });
+    const locale = getUiLocale();
     if (files.length === 0) {
       if (preview) preview.hidden = true;
-      setMegaResolveStatus('Keine gültigen Mega-Links erkannt.', true);
+      if (errors.length > 0) {
+        const firstErr = errors[0]?.error || errors[0]?.message || '';
+        const errSummary = errors.length === 1 && firstErr
+          ? firstErr
+          : `${errors.length.toLocaleString(locale)} Mega-Links konnten nicht geprüft werden${firstErr ? `: ${firstErr}` : '.'}`;
+        setMegaResolveStatus(errSummary, true);
+      } else if (linkCount > 0) {
+        setMegaResolveStatus('Der ausgewählte Mega-Ordner enthält keine Dateien.', false);
+      } else {
+        setMegaResolveStatus('Keine gültigen Mega-Links erkannt.', true);
+      }
     } else {
       if (preview) preview.hidden = false;
       const dupCount = files.filter(f => f.isDuplicate).length;
       const videoCount = files.filter(f => f.isVideo && !f.isSample).length;
-      const locale = getUiLocale();
-      setMegaResolveStatus(`${files.length.toLocaleString(locale)} Dateien erkannt · ${videoCount.toLocaleString(locale)} Videos · ${dupCount.toLocaleString(locale)} Duplikate`, false);
+      const baseStatus = `${files.length.toLocaleString(locale)} Dateien erkannt · ${videoCount.toLocaleString(locale)} Videos · ${dupCount.toLocaleString(locale)} Duplikate`;
+      const statusText = errors.length > 0
+        ? `${baseStatus} · ${errors.length.toLocaleString(locale)} Fehler`
+        : baseStatus;
+      setMegaResolveStatus(statusText, errors.length > 0);
       renderMegaHosterChecklist();
       renderMegaPreviewTable();
     }
@@ -14685,9 +15383,11 @@ async function resolveMegaLinksFromModal() {
     if (session !== _megaModalSession || !modal || modal.style.display === 'none') return;
     setMegaResolveStatus(err?.message || 'Mega-Links konnten nicht geprüft werden.', true);
   } finally {
-    _megaModalResolving = false;
-    if (resolveBtn) resolveBtn.disabled = false;
-    updateMegaImportConfirmState();
+    if (session === _megaModalSession) {
+      _megaModalResolving = false;
+      if (resolveBtn) resolveBtn.disabled = false;
+      updateMegaImportConfirmState();
+    }
   }
 }
 
@@ -14696,7 +15396,19 @@ function confirmMegaImport() {
   const targetHosters = [..._megaModalSelectedHosters].filter(h => configuredSet.has(h));
   if (_megaModalSelectedIndices.size === 0 || targetHosters.length === 0) return;
 
-  const existingKeys = new Set(queueJobs.map(j => `${j.file}|${j.hoster}`));
+  const existingKeys = new Set();
+  const replaceableByPairKey = new Map();
+  for (const j of queueJobs) {
+    const pairKey = `${j.file}|${j.hoster}`;
+    if (j.status === 'error' || j.status === 'aborted') {
+      let list = replaceableByPairKey.get(pairKey);
+      if (!list) { list = []; replaceableByPairKey.set(pairKey, list); }
+      list.push(j);
+    } else {
+      existingKeys.add(pairKey);
+    }
+  }
+  const removedJobIds = new Set();
   let added = 0;
 
   for (const idx of _megaModalSelectedIndices) {
@@ -14705,6 +15417,18 @@ function confirmMegaImport() {
     for (const hoster of targetHosters) {
       const pairKey = `${file.canonicalFileKey}|${hoster}`;
       if (existingKeys.has(pairKey)) continue;
+      const oldJobs = replaceableByPairKey.get(pairKey);
+      if (oldJobs) {
+        for (const oldJob of oldJobs) {
+          removedJobIds.add(oldJob.id);
+          selectedJobIds.delete(oldJob.id);
+          _deletedJobIds.add(oldJob.id);
+          if (oldJob.uploadId) _deletedJobIds.add(oldJob.uploadId);
+        }
+        replaceableByPairKey.delete(pairKey);
+      }
+      _completedUploadKeys.delete(pairKey);
+      _suppressedPreviewKeys.delete(pairKey);
       const job = {
         id: `mega-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         file: file.canonicalFileKey,
@@ -14732,11 +15456,15 @@ function confirmMegaImport() {
     }
   }
 
+  if (removedJobIds.size > 0) {
+    queueJobs = queueJobs.filter(j => !removedJobIds.has(j.id));
+  }
+
   closeMegaImportModal();
   if (added > 0) {
     rebuildJobIndex();
     _queueStatsCache = null;
-    updateUploadView();
+    updateUploadView({ rebuildPreview: false });
     updateStatusBar();
     updateStatsPanel();
     persistQueueStateSoon(true);
@@ -15010,7 +15738,7 @@ async function _handleCloudDropBridgeEnqueueImpl(payload) {
     if (queueModified || addedJobs.length > 0) {
       rebuildJobIndex();
       _queueStatsCache = null;
-      updateUploadView();
+      updateUploadView({ rebuildPreview: false });
       updateStatusBar();
       updateStatsPanel();
       persistQueueStateSoon(true);
@@ -15020,6 +15748,11 @@ async function _handleCloudDropBridgeEnqueueImpl(payload) {
     let startError = null;
     if (autoStart && jobsToStart.length > 0) {
       try {
+        for (let waitPass = 0; waitPass < 10; waitPass++) {
+          const inFlight = _uploadStartPromise;
+          if (!inFlight) break;
+          try { await inFlight; } catch {}
+        }
         const startRes = await startSelectedUpload(jobsToStart, { silentAlert: true, suppressToast: true });
         if (startRes && startRes.ok === true && startRes.started !== false && (startRes.added === undefined || startRes.added > 0)) {
           started = true;
