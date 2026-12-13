@@ -492,6 +492,8 @@ body {
   letter-spacing: 0.5px;
   border-bottom: 1px solid var(--border);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   cursor: default;
 }
 .queue-table th.sortable { cursor: pointer; }
@@ -2192,6 +2194,10 @@ select.hs-input { max-width: none; width: auto; min-width: 140px; }
     transition-duration: 360ms !important;
   }
 
+  .update-progress-track span {
+    transition-duration: 120ms, 160ms !important;
+  }
+
   .account-collapse {
     transition-duration: 220ms, 160ms, 0s !important;
   }
@@ -3251,12 +3257,20 @@ select.hs-input { max-width: none; width: auto; min-width: 140px; }
 }
 
 .update-progress-track span {
-  width: 0;
+  width: 100%;
   height: 100%;
   display: block;
   border-radius: inherit;
   background: var(--success);
-  transition: width .48s cubic-bezier(.22, 1, .36, 1), background-color .16s ease;
+  transform-origin: left center;
+  transform: scaleX(0);
+  will-change: transform;
+  transition: transform 120ms linear, background-color 160ms ease;
+}
+
+.update-progress-track span.no-transition,
+.progress-bar-fill.no-transition {
+  transition: none !important;
 }
 
 .update-progress-track span[data-state="downloading"],
