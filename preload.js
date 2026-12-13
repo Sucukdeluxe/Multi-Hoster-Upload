@@ -253,13 +253,15 @@ contextBridge.exposeInMainWorld('api', {
   getPathForFile: (file) => webUtils.getPathForFile(file),
   removeAllListeners: () => {
     folderMonitorCandidateListenerReady = false;
-    folderMonitorRendererGeneration = null;
     folderMonitorReadySentGeneration = null;
-    ipcRenderer.removeAllListeners('folder-monitor:renderer-generation');
     ipcRenderer.removeAllListeners('upload-progress');
+    ipcRenderer.removeAllListeners('upload-progress-batch');
     ipcRenderer.removeAllListeners('upload-batch-done');
     ipcRenderer.removeAllListeners('persist-upload-queue');
     ipcRenderer.removeAllListeners('upload-stats');
+    ipcRenderer.removeAllListeners('upload-log-fallback');
+    ipcRenderer.removeAllListeners('account-rotation-log');
+    ipcRenderer.removeAllListeners('log-path-auto-updated');
     ipcRenderer.removeAllListeners('app:update-available');
     ipcRenderer.removeAllListeners('app:update-progress');
     ipcRenderer.removeAllListeners('app:prepare-close');
@@ -272,5 +274,8 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.removeAllListeners('clouddrop-bridge:status');
     ipcRenderer.removeAllListeners('clouddrop-bridge:enqueue');
     ipcRenderer.removeAllListeners('clouddrop-bridge:notice');
+    ipcRenderer.removeAllListeners('mcp:action');
+    ipcRenderer.removeAllListeners('mcp:cancel');
+    ipcRenderer.removeAllListeners('mcp:status');
   }
 });

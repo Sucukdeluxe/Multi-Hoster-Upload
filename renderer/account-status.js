@@ -91,7 +91,8 @@
       if (!amount || typeof amount.value !== 'number' || !Number.isFinite(amount.value) || amount.value < 0
           || !/^(B|[KMGTPE]I?B)$/.test(amount.unit || '')) return null;
       const unit = amount.unit.replace('IB', 'iB');
-      return `${new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(amount.value)} ${unit}`;
+      const digits = unit === 'B' ? 0 : 2;
+      return `${new Intl.NumberFormat(locale, { minimumFractionDigits: digits, maximumFractionDigits: digits }).format(amount.value)} ${unit}`;
     };
     const used = formatAmount(storage?.used);
     const total = formatAmount(storage?.total);

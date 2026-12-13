@@ -244,7 +244,7 @@
           <div class="upload-overview-divider"></div>
           <div class="upload-availability" id="uploadAvailability" aria-label="Verfügbarkeit">
             <div class="view-sidebar-summary upload-ready-accounts">
-              <span><span class="upload-ready-dot" aria-hidden="true"></span>Bereite Accounts</span>
+              <span><span class="upload-ready-dot" aria-hidden="true"></span><span class="upload-ready-accounts-text">Bereite Accounts</span></span>
               <strong id="uploadSidebarAccountsCount">0</strong>
             </div>
             <div class="view-sidebar-summary view-sidebar-summary-block hoster-summary" id="hosterSummary">Keine Upload-Ziele ausgewählt</div>
@@ -296,16 +296,16 @@
           </button>
           <span class="toolbar-sep"></span>
           <button class="toolbar-btn" id="moveTopBtn" title="Ganz nach oben" aria-label="Ganz nach oben">
-            <svg width="16" height="16" viewBox="0 0 16 16"><rect x="4" y="1" width="8" height="2" rx="0.5" fill="#4caf50"/><path d="M8 5l-4 5h8z" fill="#4caf50"/><path d="M8 9l-4 5h8z" fill="#4caf50"/></svg>
+            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16"><rect x="4" y="1" width="8" height="2" rx="0.5" fill="#4caf50"/><path d="M8 5l-4 5h8z" fill="#4caf50"/><path d="M8 9l-4 5h8z" fill="#4caf50"/></svg>
           </button>
           <button class="toolbar-btn" id="moveUpBtn" title="Nach oben" aria-label="Nach oben">
-            <svg width="16" height="16" viewBox="0 0 16 16"><path d="M8 2l-5 6h10z" fill="#4caf50"/><rect x="6" y="8" width="4" height="6" rx="0.5" fill="#4caf50"/></svg>
+            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16"><path d="M8 2l-5 6h10z" fill="#4caf50"/><rect x="6" y="8" width="4" height="6" rx="0.5" fill="#4caf50"/></svg>
           </button>
           <button class="toolbar-btn" id="moveDownBtn" title="Nach unten" aria-label="Nach unten">
-            <svg width="16" height="16" viewBox="0 0 16 16"><rect x="6" y="2" width="4" height="6" rx="0.5" fill="#4caf50"/><path d="M8 14l-5-6h10z" fill="#4caf50"/></svg>
+            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16"><rect x="6" y="2" width="4" height="6" rx="0.5" fill="#4caf50"/><path d="M8 14l-5-6h10z" fill="#4caf50"/></svg>
           </button>
           <button class="toolbar-btn" id="moveBottomBtn" title="Ganz nach unten" aria-label="Ganz nach unten">
-            <svg width="16" height="16" viewBox="0 0 16 16"><path d="M8 7l-4-5h8z" fill="#4caf50"/><path d="M8 11l-4-5h8z" fill="#4caf50"/><rect x="4" y="13" width="8" height="2" rx="0.5" fill="#4caf50"/></svg>
+            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16"><path d="M8 7l-4-5h8z" fill="#4caf50"/><path d="M8 11l-4-5h8z" fill="#4caf50"/><rect x="4" y="13" width="8" height="2" rx="0.5" fill="#4caf50"/></svg>
           </button>
           <div class="queue-filter-bar" aria-label="Warteschlange filtern">
             <div class="queue-filter-summary">
@@ -351,7 +351,7 @@
             <option value="json">JSON</option>
           </select>
           <button class="btn btn-xs btn-secondary" id="retryFailedBtn" style="display:none">Fehlgeschlagene erneut</button>
-          <button class="btn btn-xs btn-secondary" id="importLogBtn" title="Log importieren — bereits hochgeladene aus Queue entfernen">Log importieren</button>
+          <button class="btn btn-xs btn-secondary" id="importLogBtn" title="Log importieren - bereits hochgeladene aus Queue entfernen">Log importieren</button>
         </div>
 
         <div class="resize-handle" id="recentFilesResizer"></div>
@@ -470,7 +470,7 @@
     </main>
   </div>
 
-  <div class="modal-overlay" id="accountModal" style="display:none">
+  <div class="modal-overlay" id="accountModal" style="display:none" aria-hidden="true">
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle" aria-describedby="accountModalSubtitle">
       <div class="modal-header">
         <div>
@@ -498,7 +498,7 @@
     </div>
   </div>
 
-  <div class="modal-overlay" id="jobLogModal" style="display:none">
+  <div class="modal-overlay" id="jobLogModal" style="display:none" aria-hidden="true">
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="jobLogTitle" style="width:min(820px,96%);max-height:80vh;display:flex;flex-direction:column">
       <div class="modal-header">
         <div><h3 id="jobLogTitle">Upload-Log</h3></div>
@@ -514,7 +514,7 @@
     </div>
   </div>
 
-  <div class="modal-overlay" id="deleteAccountModal" style="display:none">
+  <div class="modal-overlay" id="deleteAccountModal" style="display:none" aria-hidden="true">
     <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="deleteAccountTitle" aria-describedby="deleteAccountMessage" style="width:min(400px,100%)">
       <div class="modal-header">
         <div><h3 id="deleteAccountTitle">Account löschen?</h3></div>
@@ -637,7 +637,7 @@
               <button type="button" class="history-retention-option" role="option" data-history-retention="30d" aria-selected="false">Letzte 30 Tage</button>
               <button type="button" class="history-retention-option" role="option" data-history-retention="90d" aria-selected="false">Letzte 90 Tage</button>
               <button type="button" class="history-retention-option" role="option" data-history-retention="100" aria-selected="false">Letzte 100 Uploads</button>
-              <button type="button" class="history-retention-option" role="option" data-history-retention="1000" aria-selected="false">Letzte 1000 Uploads</button>
+              <button type="button" class="history-retention-option" role="option" data-history-retention="1000" aria-selected="false">Letzte 1.000 Uploads</button>
             </div>
           </div>
           <select id="historyRetentionSelect" class="history-retention-select" hidden aria-hidden="true" tabindex="-1">
@@ -647,7 +647,7 @@
             <option value="30d">Letzte 30 Tage</option>
             <option value="90d">Letzte 90 Tage</option>
             <option value="100">Letzte 100 Uploads</option>
-            <option value="1000">Letzte 1000 Uploads</option>
+            <option value="1000">Letzte 1.000 Uploads</option>
           </select>
           <button class="btn btn-secondary" id="exportHistoryBtn">Verlauf exportieren</button>
           <button class="btn btn-secondary" id="exportSessionReportBtn">Sitzungsbericht</button>
