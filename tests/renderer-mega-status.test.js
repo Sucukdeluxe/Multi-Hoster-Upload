@@ -69,7 +69,18 @@ describe('I18n MEGA-Hybrid and CloudDrop Bridge translations', () => {
       ['Direkt (8 Verb.)', 'Direct (8 conn.)'],
       ['Verbindung wird wiederhergestellt…', 'Reconnecting…'],
       ['4 von 4 aktiv', '4 of 4 active'],
-      ['(kein Account)', '(no account)']
+      ['(kein Account)', '(no account)'],
+      ['Heruntergeladen / Größe', 'Downloaded / Size'],
+      ['MEGA-Downloads', 'MEGA Downloads'],
+      ['Upload-Queue', 'Upload Queue'],
+      ['MEGA-Downloads einklappen', 'Collapse MEGA downloads'],
+      ['MEGA-Downloads anzeigen', 'Show MEGA downloads'],
+      ['Spaltenbreite anpassen', 'Resize split width'],
+      ['Lädt · 68 %', 'Loading · 68%'],
+      ['4 Hoster', '4 hosters'],
+      ['1 Hoster', '1 hoster'],
+      ['Startet', 'Starting'],
+      ['Anzeigen', 'Show']
     ];
 
     for (const [de, en] of cases) {
@@ -107,6 +118,200 @@ describe('Renderer CSS and HTML performance and UI invariants', () => {
     assert.match(css, /\.status-badge\.status-mega-ready/);
     assert.match(css, /\[data-theme="light"\]\s+\.status-badge\.status-mega-downloading/);
     assert.doesNotMatch(css, /\.status-badge[^{]*\{[^}]*border-radius:\s*999px/);
+    assert.match(html, /id="megaTwinSplit"/);
+    assert.match(html, /id="megaTwinPane"/);
+    assert.match(html, /id="megaTwinDivider"/);
+    assert.match(html, /id="queueMainPane"/);
+    assert.match(html, /id="megaTwinTable"/);
+    assert.match(html, /id="megaTwinBody"/);
+    assert.match(html, /id="megaStageExpandBtn"/);
+    assert.match(css, /\.mega-twin-split\s*\{/);
+    assert.match(css, /\.queue-row\.is-just-arrived\s*\{/);
+    assert.match(css, /\[data-theme="light"\]\s+\.twin-caption-bar\s*\{/);
+    assert.match(css, /\.opt-label\s*\{[^}]*text-box:\s*trim-both cap alphabetic/);
+  });
+});
+
+describe('Variant 02 MEGA Twin-Split partition, handoff, and staged-ready status contracts', () => {
+  const appSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer/app.js'), 'utf8');
+  const UploadManager = require('../lib/upload-manager.js');
+
+  function extractFn(name) {
+    const start = appSrc.indexOf(`function ${name}(`);
+    assert.ok(start >= 0, `Missing function ${name}`);
+    let depth = 0;
+    let opened = false;
+    for (let i = start; i < appSrc.length; i++) {
+      const ch = appSrc[i];
+      if (ch === '{') { depth++; opened = true; }
+      else if (ch === '}') {
+        depth--;
+        if (opened && depth === 0) return appSrc.slice(start, i + 1);
+      }
+    }
+    throw new Error(`Unbalanced braces for ${name}`);
+  }
+
+  it('partitions 52 MEGA jobs 6 left / 28 right, handles automatic handoff, and renders staged-ready as calm Wartet', () => {
+    const code = [
+      extractFn('_isMegaStatusDetail'),
+      extractFn('_getJobMegaPct'),
+      extractFn('_resolveJobMegaPhase'),
+      extractFn('_getRowVisualStatus'),
+      extractFn('_isMegaJob'),
+      extractFn('_getMegaFileGroupKey'),
+      extractFn('_isMegaErrorMessage'),
+      extractFn('_getMegaGroupPhaseRank'),
+      extractFn('_resolveMegaGroupMetrics'),
+      extractFn('_partitionQueueJobsForMegaSplit'),
+      extractFn('getHosterLabel'),
+      extractFn('getAccountLabel'),
+      extractFn('getStatusText'),
+      extractFn('getStatusTooltip')
+    ].join('\n');
+
+    const sandbox = {
+      Number,
+      String,
+      Math,
+      Map,
+      Set,
+      Array,
+      Boolean,
+      config: { hosters: {} },
+      localizeUiText: (v) => v,
+      _formatUiInteger: (n) => String(n),
+      _formatMegaModeLabel: (m) => m,
+      _formatMegaSpeedLabel: (bps) => `${Math.round(bps / 1_000_000)} MB/s`,
+      formatSize: (b) => `${(b / (1024 * 1024)).toFixed(1)} MB`,
+      _getStatusLabelCache: () => ({
+        lang: 'de',
+        ready: 'Bereit',
+        interrupted: 'Unterbrochen',
+        queued: 'Wartet',
+        server: 'Server…',
+        upload: 'Upload',
+        uploading: 'Lädt hoch',
+        done: 'Fertig',
+        aborted: 'Abgebrochen',
+        error: 'Fehlgeschlagen',
+        skipped: 'Übersprungen',
+        primary: 'Primär',
+        megaQueued: 'Vorab-Queue',
+        megaStarting: 'MEGA startet',
+        megaLoading: 'MEGA lädt',
+        megaReady: 'Wartet'
+      })
+    };
+    vm.runInNewContext(code, sandbox);
+
+    const hosters = ['voe.sx', 'byse.sx', 'vidmoly.me', 'doodstream.com'];
+    const jobs = [];
+    for (let ep = 1; ep <= 13; ep++) {
+      for (let hIdx = 0; hIdx < hosters.length; hIdx++) {
+        const hoster = hosters[hIdx];
+        const isDl = ep <= 2;
+        const isMegaQueued = ep >= 3 && ep <= 6;
+        const isUploading = ep >= 7 && ep <= 9;
+        jobs.push({
+          id: `ep${ep}-${hoster}`,
+          file: `mega://file/ep${ep}`,
+          fileName: `Show.S01E${String(ep).padStart(2, '0')}.mkv`,
+          hoster,
+          sourceType: 'mega',
+          status: isDl || isUploading ? 'uploading' : 'queued',
+          megaPhase: isDl ? 'downloading' : (isMegaQueued ? 'queued' : (isUploading ? null : 'staged-ready')),
+          megaPct: isDl ? (ep === 1 ? 68 : 29) : (isMegaQueued ? 0 : 100),
+          megaDownloadedBytes: isDl ? (ep === 1 ? 487_900_000 : 208_000_000) : 0,
+          megaSpeedBytesPerSec: isDl && hIdx === 0 ? (ep === 1 ? 82_000_000 : 60_400_000) : 0,
+          megaStageLeader: hIdx === 0,
+          bytesTotal: 717_500_000,
+          bytesUploaded: isUploading ? 200_000_000 : 0,
+          progress: isUploading ? 0.3 : 0
+        });
+      }
+    }
+
+    const p1 = sandbox._partitionQueueJobsForMegaSplit(jobs, jobs);
+    assert.equal(p1.totalLeftFiles, 6);
+    assert.equal(p1.visibleLeftGroups.length, 6);
+    assert.equal(p1.visibleRightJobs.length, 28);
+    assert.equal(p1.visibleLeftGroups[0].pct, 68);
+    assert.equal(p1.visibleLeftGroups[0].downloadedBytes, 487_900_000);
+    assert.equal(p1.visibleLeftGroups[0].hosters.length, 4);
+    assert.equal(p1.totalLeftSpeedBps, 142_400_000);
+
+    const stagedReadyJob = p1.visibleRightJobs.find(j => j.megaPhase === 'staged-ready');
+    assert.ok(stagedReadyJob);
+    assert.equal(sandbox._getRowVisualStatus(stagedReadyJob), 'queued');
+    assert.equal(sandbox.getStatusText(stagedReadyJob), 'Wartet');
+    assert.match(sandbox.getStatusTooltip(stagedReadyJob), /Datei lokal vorgeladen - wartet auf freien Upload-Slot/);
+
+    for (const j of jobs) {
+      if (j.file === 'mega://file/ep1') {
+        j.status = 'queued';
+        j.megaPhase = 'staged-ready';
+        j.megaPct = 100;
+        j.megaSpeedBytesPerSec = 0;
+      }
+    }
+    const p2 = sandbox._partitionQueueJobsForMegaSplit(jobs, jobs);
+    assert.equal(p2.totalLeftFiles, 5);
+    assert.equal(p2.visibleLeftGroups.length, 5);
+    assert.equal(p2.visibleRightJobs.length, 32);
+
+    for (const j of jobs) {
+      if (j.megaPhase === 'downloading' || j.megaPhase === 'queued') {
+        j.status = 'queued';
+        j.megaPhase = 'staged-ready';
+        j.megaPct = 100;
+        j.megaSpeedBytesPerSec = 0;
+      }
+    }
+    const p3 = sandbox._partitionQueueJobsForMegaSplit(jobs, jobs);
+    assert.equal(p3.totalLeftFiles, 0);
+    assert.equal(p3.visibleLeftGroups.length, 0);
+    assert.equal(p3.visibleRightJobs.length, 52);
+
+    const errJobs = hosters.map(hoster => ({
+      id: `err-${hoster}`,
+      file: 'mega://file/err1',
+      fileName: 'Broken.S01E99.mkv',
+      hoster,
+      sourceType: 'mega',
+      status: 'error',
+      isMegaStageError: true,
+      error: 'MEGA quota exceeded',
+      bytesTotal: 500_000_000,
+      bytesUploaded: 0
+    }));
+    const pErr = sandbox._partitionQueueJobsForMegaSplit(errJobs, errJobs);
+    assert.equal(pErr.totalLeftFiles, 1);
+    assert.equal(pErr.visibleLeftGroups[0].phase, 'error');
+    assert.equal(pErr.visibleRightJobs.length, 0);
+
+    const um = new UploadManager({}, {}, {});
+    assert.equal(um._formatMegaStageDetail({ megaPhase: 'staged-ready', percent: 100 }), 'Wartet');
+    let emitted = null;
+    um._emitProgress = (_uid, _fn, _h, payload) => { emitted = payload; };
+    um._resolveMegaStageLeader = () => 'j1';
+    um._emitMegaStageProgress(
+      {
+        uploadId: 'u1',
+        jobId: 'j1',
+        fileName: 'Ep1.mkv',
+        fileSize: 1_000_000,
+        maxAttempts: 3,
+        task: { hoster: 'voe.sx', accountId: 'a1', file: 'mega://file/ep1' },
+        settled: false,
+        enteredHosterUpload: false,
+        lastEmit: 0
+      },
+      { megaPhase: 'downloading', mode: 'hybrid', percent: 45, downloadedBytes: 450_123, totalBytes: 1_000_000, speedBytesPerSec: 12_000_000 },
+      true
+    );
+    assert.ok(emitted);
+    assert.equal(emitted.megaDownloadedBytes, 450_123);
   });
 });
 
