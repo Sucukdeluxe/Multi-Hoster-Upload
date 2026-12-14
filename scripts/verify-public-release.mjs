@@ -162,6 +162,7 @@ const sourceFiles = [
   'tests/updater-progress-smooth.test.js',
   'tests/upload-progress-100-final.test.js',
   'tests/voe-remote-404-guard.test.js',
+  'tests/voe-session-and-503.test.js',
 ];
 const screenshotFiles = [
   'assets/product-overview.png',
