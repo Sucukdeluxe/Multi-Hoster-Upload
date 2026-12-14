@@ -26,8 +26,9 @@ const startupDiagnostics = createStartupDiagnostics({
 app.once('before-quit', () => startupDiagnostics.write('process-quit-requested'));
 const ConfigStore = require('./lib/config-store');
 const UploadManager = require('./lib/upload-manager');
-const { createSourceFileCleanup } = require('./lib/source-file-cleanup');
+const { createSourceFileCleanup, createCompletedSourceSelfHealer } = require('./lib/source-file-cleanup');
 const { createEarlySourceCleanup } = require('./lib/early-source-cleanup');
+const { normalizeFile: normalizeCleanupFile } = require('./lib/source-cleanup-policy');
 const SourceDeleteJournal = require('./lib/source-delete-journal');
 const hostersModule = require('./lib/hosters');
 const { HOSTER_CONFIGS } = hostersModule;
@@ -1904,6 +1905,7 @@ const onlineBackupManager = createOnlineBackupManager({
 let uploadManager = null;
 let lastSessionSummary = null;
 let sourceDeleteJournal = null;
+let completedSourceSelfHealer = null;
 const pendingUploadFinalizations = new Map();
 const pendingQueuePersists = new Map();
 
@@ -3183,9 +3185,12 @@ let _uploadLogFallbackWarned = false;
 // within a second) becomes one file write instead of 20 sync writes.
 const _uploadLogBuffer = [];
 let _uploadLogInFlight = '';
+let _uploadLogInFlightSeq = 0;
 let _uploadLogFlushTimer = null;
 let _uploadLogWriting = false;
 let _uploadLogWrite = Promise.resolve();
+let _uploadLogQueuedSeq = 0;
+let _uploadLogFlushedSeq = 0;
 
 // Cache the resolved upload-log target across flushes — mkdirSync + path
 // assembly on every 500ms flush during uploads is wasted work once we've
@@ -3286,7 +3291,9 @@ async function _resolveUploadLogTargetAsync(excludedPath) {
 function _flushUploadLog() {
   if (_uploadLogWriting || _uploadLogBuffer.length === 0) return _uploadLogWrite;
   const chunk = _uploadLogBuffer.splice(0).join('');
+  const chunkSeq = _uploadLogQueuedSeq;
   _uploadLogInFlight = chunk;
+  _uploadLogInFlightSeq = chunkSeq;
   _uploadLogWriting = true;
   _uploadLogWrite = runtimePerformance.measure('log.upload.write', async () => {
     try {
@@ -3317,7 +3324,11 @@ function _flushUploadLog() {
         }
       }
       if (!writtenTarget) throw lastError || new Error('Upload log directory unavailable');
-      if (_uploadLogInFlight === chunk) _uploadLogInFlight = '';
+      if (_uploadLogInFlight === chunk) {
+        _uploadLogInFlight = '';
+        _uploadLogInFlightSeq = 0;
+      }
+      if (chunkSeq > _uploadLogFlushedSeq) _uploadLogFlushedSeq = chunkSeq;
       _invalidateUploadLogEvidenceCache();
       if (writtenTarget.isFallback && !_uploadLogFallbackWarned) {
         _uploadLogFallbackWarned = true;
@@ -3329,6 +3340,7 @@ function _flushUploadLog() {
       _invalidateUploadLogTargetCache();
       if (_uploadLogInFlight === chunk) {
         _uploadLogInFlight = '';
+        _uploadLogInFlightSeq = 0;
         _uploadLogBuffer.unshift(chunk);
         _capLogBufferBytes(_uploadLogBuffer);
       }
@@ -3347,7 +3359,9 @@ function _flushUploadLog() {
 function _flushUploadLogSync() {
   const pending = (_uploadLogInFlight || '') + _uploadLogBuffer.join('');
   if (!pending) return;
+  const targetSeq = Math.max(_uploadLogQueuedSeq, _uploadLogInFlightSeq);
   _uploadLogInFlight = '';
+  _uploadLogInFlightSeq = 0;
   _uploadLogBuffer.length = 0;
   const excludedPaths = new Set();
   for (let attempt = 0; attempt < 4; attempt += 1) {
@@ -3356,6 +3370,7 @@ function _flushUploadLogSync() {
     try {
       fs.mkdirSync(path.dirname(target.path), { recursive: true });
       fs.appendFileSync(target.path, pending, 'utf-8');
+      if (targetSeq > _uploadLogFlushedSeq) _uploadLogFlushedSeq = targetSeq;
       return;
     } catch {
       excludedPaths.add(target.path);
@@ -3365,13 +3380,15 @@ function _flushUploadLogSync() {
 }
 
 async function flushUploadLogDurably() {
+  const targetSeq = _uploadLogQueuedSeq;
+  if (_uploadLogFlushedSeq >= targetSeq) return true;
   for (let attempt = 0; attempt < 5; attempt++) {
     if (_uploadLogFlushTimer) {
       clearTimeout(_uploadLogFlushTimer);
       _uploadLogFlushTimer = null;
     }
     await _flushUploadLog();
-    if (!_uploadLogWriting && _uploadLogBuffer.length === 0) return true;
+    if (_uploadLogFlushedSeq >= targetSeq) return true;
   }
   if (_uploadLogBuffer.length && !_uploadLogFlushTimer) {
     _uploadLogFlushTimer = setTimeout(() => { _uploadLogFlushTimer = null; _flushUploadLog(); }, 1000);
@@ -3430,6 +3447,7 @@ function shouldLogHosterToFile(hoster) {
 
 function appendUploadLog(hoster, link, fileName) {
   const line = formatUploadLogLine(new Date(), hoster, link, fileName);
+  _uploadLogQueuedSeq += 1;
   _uploadLogBuffer.push(line);
   const cloudLogSourcePath = getEffectiveUploadLogPath();
   const cloudWrite = cloudLogSync.append(cloudLogSourcePath, line).catch(() => {
@@ -3446,6 +3464,82 @@ function appendUploadLog(hoster, link, fileName) {
   }
 }
 
+function createAutomationCompletionRemovalBatcher(options = {}) {
+  const delayMs = Number.isFinite(options.delayMs) ? Math.max(0, options.delayMs) : 3000;
+  const maxBatchSize = Number.isFinite(options.maxBatchSize) ? Math.max(1, Math.floor(options.maxBatchSize)) : 100;
+  const clearFn = typeof options.clear === 'function' ? options.clear : null;
+  const onError = typeof options.onError === 'function' ? options.onError : () => {};
+  const schedule = typeof options.schedule === 'function'
+    ? options.schedule
+    : (callback, ms) => {
+      const handle = setTimeout(callback, ms);
+      handle.unref?.();
+      return handle;
+    };
+  const cancel = typeof options.cancel === 'function' ? options.cancel : (handle) => clearTimeout(handle);
+  const pendingPaths = new Set();
+  let timer = null;
+  let flushTail = Promise.resolve();
+
+  function clearTimer() {
+    if (timer !== null) {
+      cancel(timer);
+      timer = null;
+    }
+  }
+
+  function flush() {
+    clearTimer();
+    if (pendingPaths.size === 0) return flushTail;
+    const removals = [...pendingPaths].map(filePath => ({ path: filePath }));
+    pendingPaths.clear();
+    if (!clearFn) return flushTail;
+    const next = flushTail.then(async () => {
+      try {
+        await clearFn(removals);
+      } catch (err) {
+        try { onError(err); } catch {}
+      }
+    });
+    flushTail = next;
+    return next;
+  }
+
+  function add(filePath) {
+    if (typeof filePath !== 'string' || !filePath) return;
+    if (!clearFn) return;
+    pendingPaths.add(filePath);
+    if (pendingPaths.size >= maxBatchSize) {
+      void flush();
+      return;
+    }
+    if (timer === null) {
+      timer = schedule(() => {
+        timer = null;
+        void flush();
+      }, delayMs);
+    }
+  }
+
+  return Object.freeze({
+    add,
+    flush,
+    pendingCount: () => pendingPaths.size
+  });
+}
+
+const _automationCompletionRemovalBatcher = createAutomationCompletionRemovalBatcher({
+  delayMs: 3000,
+  maxBatchSize: 100,
+  clear: (removals) => {
+    if (typeof configStore.clearAutomationCompletions !== 'function') return Promise.resolve();
+    return configStore.clearAutomationCompletions(removals);
+  },
+  onError: (err) => {
+    debugLog(`clearAutomationCompletions failed: ${err && err.message ? err.message : err}`);
+  }
+});
+
 async function appendUploadAuditLine(line, label) {
   return _uploadAuditWriter.append(line, label);
 }
@@ -3453,11 +3547,7 @@ async function appendUploadAuditLine(line, label) {
 async function appendSourceCleanupAudit(event) {
   debugLog(`source-cleanup: ${event.outcome} ${event.file} trigger=${event.trigger || '-'}`);
   if ((event?.outcome === 'deleted' || event?.outcome === 'recovery-deleted') && typeof event.file === 'string' && event.file) {
-    if (typeof configStore.clearAutomationCompletions === 'function') {
-      void configStore.clearAutomationCompletions([{ path: event.file }]).catch(err => {
-        debugLog(`clearAutomationCompletions failed: ${err && err.message ? err.message : err}`);
-      });
-    }
+    _automationCompletionRemovalBatcher.add(event.file);
   }
   return appendUploadAuditLine(`# SOURCE-CLEANUP ${JSON.stringify(event)}\r\n`, 'source-cleanup');
 }
@@ -4722,6 +4812,14 @@ app.whenReady().then(async () => {
   sourceDeleteJournal = new SourceDeleteJournal(
     path.join(app.getPath('userData'), 'source-delete-journal.jsonl')
   );
+  completedSourceSelfHealer = createCompletedSourceSelfHealer({
+    fs,
+    path,
+    platform: process.platform,
+    isEnabled: () => configStore.getGlobalSetting('deleteSourceAfterSuccessfulUpload') === true,
+    audit: appendSourceCleanupAudit,
+    journal: sourceDeleteJournal
+  });
   try {
     const outcomes = await sourceDeleteJournal.recover();
     for (const outcome of outcomes) {
@@ -4810,6 +4908,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', (event) => {
+  void _automationCompletionRemovalBatcher.flush();
   if (!closeFlushApproved && mainWindow && !mainWindow.isDestroyed() && closeHandshakeReady) {
     event.preventDefault();
     requestClosePreparation();
@@ -4822,6 +4921,8 @@ app.on('before-quit', (event) => {
 app.on('will-quit', () => {
   if (quitTeardownStarted) return;
   quitTeardownStarted = true;
+  clearPendingSelfHealTimer();
+  void _automationCompletionRemovalBatcher.flush();
   try { _quitAbortController.abort(); } catch {}
   clearShutdownTimer();
   releaseUploadPowerSaveBlocker();
@@ -5902,15 +6003,38 @@ ipcMain.handle('start-upload', async (_event, payload) => {
     earlySourceCleanup = createEarlySourceCleanup({
       cleanup: sourceCleanup,
       prepare: async () => {
-        if (configStore.getGlobalSetting('deleteSourceAfterSuccessfulUpload') !== true) return null;
+        if (configStore.getGlobalSetting('deleteSourceAfterSuccessfulUpload') !== true) return { disabled: true };
         const durableJobIds = new Set(_loggedLinkJobIds);
         await _thisManager._automationCompletionWriter?.flush();
-        if (!(await flushUploadLogDurably())) return null;
-        if (!_flushProgressToRendererNow()) return null;
+        if (!(await flushUploadLogDurably())) return { queuePersisted: false, reason: 'upload-log-flush-failed' };
+        if (!_flushProgressToRendererNow()) return { queuePersisted: false, reason: 'renderer-unavailable' };
         const queuePersisted = await requestQueuePersist();
-        return { queuePersisted, isDurable: (job) => durableJobIds.has(job.jobId) };
+        if (!queuePersisted) return { queuePersisted: false, reason: 'queue-persist-timeout' };
+        return { queuePersisted: true, isDurable: (job) => durableJobIds.has(job.jobId) };
       },
-      onError: (error) => debugLog(`source-cleanup per file skipped: ${error && error.message ? error.message : error}`)
+      onError: (error) => debugLog(`source-cleanup per file error: ${error && error.message ? error.message : error}`),
+      onRetry: (info) => {
+        if (info.attempt === 1 || info.attempt % 3 === 0) {
+          const details = sourceCleanup.describeToken?.(info.token) || null;
+          debugLog(`source-cleanup early retry ${info.attempt}/${info.maxRetries}: token=${info.token} file=${info.file || details?.file || '-'} reason=${info.reason || 'retry'}`);
+        }
+      },
+      onDrop: (info) => {
+        const details = sourceCleanup.describeToken?.(info.token) || null;
+        const file = info.file || details?.file || '';
+        const hosters = Array.isArray(details?.hosters) ? details.hosters : [];
+        debugLog(`source-cleanup early retry exhausted: token=${info.token} file=${file || '-'} reason=${info.reason || 'retries-exhausted'} retries=${info.retries}`);
+        void appendSourceCleanupAudit({
+          timestamp: new Date().toISOString(),
+          outcome: 'deferred-exhausted',
+          file,
+          hosters,
+          token: info.token,
+          retries: info.retries,
+          trigger: info.reason || 'early-cleanup-retries-exhausted',
+          ...(info.error ? { error: info.error } : {})
+        });
+      }
     });
     try {
       sourceCleanupFingerprints = await sourceCleanup.registerGroups(sourceCleanupGroups);
@@ -6060,6 +6184,7 @@ ipcMain.handle('start-upload', async (_event, payload) => {
   });
 
   uploadManager.on('job-settled', (event) => {
+    if (event && event.jobId) untrackActiveLocalUploadJob(_thisManager, event.file, event.jobId);
     if (!event || !event.sourceCleanupToken || String(event.file || '').startsWith('mega://')) return;
     sourceCleanup.settle(event);
   });
@@ -6198,6 +6323,8 @@ ipcMain.handle('start-upload', async (_event, payload) => {
     if (!finalizationPersisted) debugLog('upload finalization blocked: queue or automation completion evidence was not persisted');
     await earlySourceCleanup.close();
     await sourceCleanup.finishBatch({ historyPersisted, queuePersisted: finalizationPersisted });
+    await _automationCompletionRemovalBatcher.flush();
+    _thisManager._activeLocalJobIdsByPath?.clear();
     _producerTracker.finish();
 
     if (uploadManager === _thisManager) {
@@ -6241,6 +6368,7 @@ ipcMain.handle('start-upload', async (_event, payload) => {
     }
   });
 
+  trackActiveLocalUploadTasks(_thisManager, tasks);
   const startResult = await startPreparedUploadBatch({
     manager: _thisManager,
     tasks,
@@ -6248,7 +6376,10 @@ ipcMain.handle('start-upload', async (_event, payload) => {
     recovery,
     isAutoRetry
   });
-  if (!startResult.started) return startResult;
+  if (!startResult.started) {
+    _thisManager._activeLocalJobIdsByPath?.clear();
+    return startResult;
+  }
   debugLog('start-upload returning started=true after startBatch acceptance');
   return { ...startResult, taskCount: tasks.length, skippedJobs, sourceCleanupFingerprints };
 });
@@ -6361,8 +6492,16 @@ ipcMain.handle('add-jobs-to-batch', async (_event, payload) => {
       rotLog(`main: pre-resolved fallback for ${hoster} (add-jobs-to-batch) -> ${next.id}`);
     }
   }
+  const trackedLocalTasks = trackActiveLocalUploadTasks(batchManager, tasks);
   const addResult = batchManager.addJobs(tasks);
   if (addResult && addResult.rejected === 'batch-ending') {
+    for (const [trackedKey, trackedJobId] of trackedLocalTasks) {
+      const ids = batchManager._activeLocalJobIdsByPath?.get(trackedKey);
+      if (ids) {
+        ids.delete(trackedJobId);
+        if (ids.size === 0) batchManager._activeLocalJobIdsByPath.delete(trackedKey);
+      }
+    }
     debugLog('add-jobs-to-batch: rejected (batch-ending)');
     return { ok: false, added: 0, rejected: 'batch-ending', error: 'Upload wird gerade abgeschlossen' };
   }
@@ -7255,6 +7394,7 @@ ipcMain.handle('app:finish-close', async (event, payload = true) => {
   clearCloseFlushTimer();
   let approved = false;
   try {
+    await waitForCloseOperation(_automationCompletionRemovalBatcher.flush(), CLOSE_STORAGE_TIMEOUT_MS);
     if (!acquireCloseQuiesce(attempt)) return false;
     await waitForCloseOperation(waitForConfigStoreWrites(), CLOSE_STORAGE_TIMEOUT_MS);
     await waitForCloseOperation(drainRuntimeLogs(), CLOSE_STORAGE_TIMEOUT_MS);
@@ -8015,11 +8155,181 @@ function publishAutomationStatus(extra = null, generation = null) {
   return snapshot;
 }
 
+const SELF_HEAL_DEBOUNCE_MS = 1500;
+const SELF_HEAL_MIN_INTERVAL_MS = 30000;
+const _pendingSelfHealCandidates = new Map();
+let _selfHealTimer = null;
+let _selfHealRunning = false;
+let _lastSelfHealAt = 0;
+
+function canonicalLocalPath(filePath) {
+  if (typeof filePath !== 'string' || !filePath.trim()) return '';
+  if (process.platform === 'win32') return normalizeCleanupFile(filePath, 'win32');
+  return path.resolve(filePath);
+}
+
+function trackActiveLocalUploadTasks(manager, tasks) {
+  if (!manager || !Array.isArray(tasks)) return [];
+  if (!manager._activeLocalJobIdsByPath) manager._activeLocalJobIdsByPath = new Map();
+  const added = [];
+  for (const task of tasks) {
+    if (!task || !task.jobId || typeof task.file !== 'string' || !task.file || task.file.startsWith('mega://')) continue;
+    const key = canonicalLocalPath(task.file);
+    if (!key) continue;
+    let ids = manager._activeLocalJobIdsByPath.get(key);
+    if (!ids) {
+      ids = new Set();
+      manager._activeLocalJobIdsByPath.set(key, ids);
+    }
+    if (!ids.has(task.jobId)) {
+      ids.add(task.jobId);
+      added.push([key, task.jobId]);
+    }
+  }
+  return added;
+}
+
+function untrackActiveLocalUploadJob(manager, filePath, jobId) {
+  if (!manager || !manager._activeLocalJobIdsByPath || !jobId) return;
+  const key = canonicalLocalPath(filePath);
+  if (key) {
+    const ids = manager._activeLocalJobIdsByPath.get(key);
+    if (ids) {
+      ids.delete(jobId);
+      if (ids.size === 0) manager._activeLocalJobIdsByPath.delete(key);
+    }
+    return;
+  }
+  for (const [entryKey, ids] of manager._activeLocalJobIdsByPath.entries()) {
+    ids.delete(jobId);
+    if (ids.size === 0) manager._activeLocalJobIdsByPath.delete(entryKey);
+  }
+}
+
+function hasActiveLocalUploadPath(filePath) {
+  if (uploadManager?.sourceFileCleanup?.hasActivePath?.(filePath)) return true;
+  const map = uploadManager?._activeLocalJobIdsByPath;
+  if (!map || map.size === 0) return false;
+  const key = canonicalLocalPath(filePath);
+  return Boolean(key && map.get(key)?.size > 0);
+}
+
+function clearPendingSelfHealTimer() {
+  if (_selfHealTimer) {
+    clearTimeout(_selfHealTimer);
+    _selfHealTimer = null;
+  }
+  _pendingSelfHealCandidates.clear();
+}
+
+function scheduleCompletedOrphanSelfHeal(files) {
+  if (!completedSourceSelfHealer || !Array.isArray(files) || files.length === 0) return;
+  if (closeFlushRequested || quitTeardownStarted || isAutomationPaused()) return;
+  if (configStore.getGlobalSetting('deleteSourceAfterSuccessfulUpload') !== true) return;
+  let queued = 0;
+  for (const item of files) {
+    if (!item || typeof item !== 'object' || typeof item.path !== 'string' || !item.path) continue;
+    if (item.filterMatched === false) continue;
+    const key = canonicalLocalPath(item.path);
+    if (!key) continue;
+    _pendingSelfHealCandidates.set(key, item);
+    queued += 1;
+  }
+  if (queued === 0 || _selfHealTimer || _selfHealRunning) return;
+  const elapsed = Date.now() - _lastSelfHealAt;
+  const waitMs = Math.max(SELF_HEAL_DEBOUNCE_MS, elapsed < SELF_HEAL_MIN_INTERVAL_MS ? SELF_HEAL_MIN_INTERVAL_MS - elapsed : 0);
+  _selfHealTimer = setTimeout(() => {
+    _selfHealTimer = null;
+    void runCompletedOrphanSelfHeal();
+  }, waitMs);
+  _selfHealTimer.unref?.();
+}
+
+async function runCompletedOrphanSelfHeal() {
+  if (_selfHealRunning || !completedSourceSelfHealer || _pendingSelfHealCandidates.size === 0) return;
+  if (closeFlushRequested || quitTeardownStarted || isAutomationPaused()) {
+    _pendingSelfHealCandidates.clear();
+    return;
+  }
+  if (!settingsImportGate.canStartUpload() || (mcpUpdate.blocksTransfers() && !mcpUpdateResuming)) return;
+  if (configStore.getGlobalSetting('deleteSourceAfterSuccessfulUpload') !== true) {
+    _pendingSelfHealCandidates.clear();
+    return;
+  }
+  const folderSettings = configStore.load().globalSettings?.folderMonitor || {};
+  const requiredHosters = [...new Set(
+    (Array.isArray(folderSettings.hosters) ? folderSettings.hosters : [])
+      .map(value => String(value || '').trim().toLowerCase())
+      .filter(Boolean)
+  )];
+  if (folderSettings.enabled !== true || !folderSettings.folderPath || requiredHosters.length === 0) {
+    _pendingSelfHealCandidates.clear();
+    return;
+  }
+  const candidates = [..._pendingSelfHealCandidates.values()];
+  _pendingSelfHealCandidates.clear();
+  _selfHealRunning = true;
+  _lastSelfHealAt = Date.now();
+  try {
+    const completionRows = await configStore.loadAutomationCompletions();
+    const completedHostersByPath = new Map();
+    for (const row of Array.isArray(completionRows) ? completionRows : []) {
+      if (!row || typeof row.path !== 'string' || typeof row.hoster !== 'string') continue;
+      const key = canonicalLocalPath(row.path);
+      const hoster = row.hoster.trim().toLowerCase();
+      if (!key || !hoster) continue;
+      let hosters = completedHostersByPath.get(key);
+      if (!hosters) {
+        hosters = new Set();
+        completedHostersByPath.set(key, hosters);
+      }
+      hosters.add(hoster);
+    }
+    const eligibleCandidates = candidates.filter(candidate => {
+      const key = canonicalLocalPath(candidate.path);
+      if (!key || hasActiveLocalUploadPath(candidate.path)) return false;
+      const completed = completedHostersByPath.get(key);
+      return Boolean(completed && requiredHosters.every(hoster => completed.has(hoster)));
+    });
+    if (eligibleCandidates.length === 0) return;
+    const queuePersisted = await requestQueuePersist();
+    if (!queuePersisted) return;
+    if (closeFlushRequested || quitTeardownStarted || isAutomationPaused()) return;
+    if (configStore.getGlobalSetting('deleteSourceAfterSuccessfulUpload') !== true) return;
+    const pendingQueue = configStore.getGlobalSetting('pendingQueue');
+    const dismissals = await configStore.loadAutomationDismissals();
+    const result = await completedSourceSelfHealer.healCandidates({
+      candidates: eligibleCandidates,
+      folderPath: folderSettings.folderPath,
+      recursive: folderSettings.recursive === true,
+      requiredHosters,
+      completionRows,
+      dismissals,
+      openQueueJobs: Array.isArray(pendingQueue?.queueJobs) ? pendingQueue.queueJobs : [],
+      selectedFilePaths: Array.isArray(pendingQueue?.selectedFiles)
+        ? pendingQueue.selectedFiles.map(file => file?.path).filter(Boolean)
+        : [],
+      hasActivePath: hasActiveLocalUploadPath,
+      queueSnapshotFresh: true
+    });
+    if (result.deleted.length > 0) {
+      debugLog(`source-cleanup self-heal: deleted=${result.deleted.length} skipped=${result.skipped.length}`);
+    }
+  } catch (error) {
+    debugLog(`source-cleanup self-heal failed: ${error && error.message ? error.message : error}`);
+  } finally {
+    _selfHealRunning = false;
+  }
+}
+
 function bindFolderMonitorEvents(settings) {
   folderMonitor.removeAllListeners();
   folderMonitor.on('new-files', (files) => {
     debugLog(`folder-monitor: ${files.length} new file(s)`);
     safeSend('folder-monitor:new-files', files);
+    if (Array.isArray(files) && files.length > 0 && typeof files[0] === 'object' && files[0] !== null) {
+      scheduleCompletedOrphanSelfHeal(files);
+    }
   });
   folderMonitor.on('error', (err) => {
     debugLog(`folder-monitor error: ${err.message}`);
@@ -8048,6 +8358,7 @@ function invalidateFolderMonitorLifecycle() {
 }
 
 function stopFolderMonitor() {
+  clearPendingSelfHealTimer();
   invalidateFolderMonitorLifecycle();
   return folderMonitor.stop();
 }

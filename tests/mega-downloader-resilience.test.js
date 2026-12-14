@@ -106,8 +106,8 @@ test('constants and decryptMegaChunk match overhaul requirements', () => {
   assert.equal(DEFAULT_PROXY_CHUNK_SIZE_BYTES, 512 * 1024);
   assert.equal(WRITE_COALESCE_BYTES, 4 * 1024 * 1024);
   assert.equal(PROGRESS_MIN_INTERVAL_MS, 250);
-  assert.equal(GLOBAL_DIRECT_SOCKET_CAP, 16);
-  assert.equal(GLOBAL_DISK_WRITE_LIMIT, 8);
+  assert.equal(GLOBAL_DIRECT_SOCKET_CAP, 24);
+  assert.equal(GLOBAL_DISK_WRITE_LIMIT, 20);
 
   const fixture = createEncryptedFixture(65536, 7);
   const decrypted = decryptMegaChunk(fixture.encrypted, fixture.fileKey16, fixture.nonce8, 0);
@@ -473,8 +473,8 @@ test('global 16-socket cap, suggestedDirectConcurrency, and AIMD step-down and r
 
     const results = await Promise.all(downloads);
     assert.equal(results.length, 4);
-    assert.ok(maxObservedSockets <= 16, `expected <= 16 concurrent sockets, got ${maxObservedSockets}`);
-    assert.ok(maxObservedSockets >= 10, `expected concurrent saturation near cap, got ${maxObservedSockets}`);
+    assert.ok(maxObservedSockets <= 24, `expected <= 24 concurrent sockets, got ${maxObservedSockets}`);
+    assert.ok(maxObservedSockets >= 16, `expected concurrent saturation near cap, got ${maxObservedSockets}`);
 
     let suggestedActive = 0;
     let maxSuggestedActive = 0;

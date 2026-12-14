@@ -311,7 +311,7 @@ test('Demand callers get download priority over background prefetches and caller
   await coordinator.cleanupBatch();
 });
 
-test('Bounded disk HoL skip allows up to 2 smaller files past a huge disk-blocked file without starving it', async (t) => {
+test('Bounded disk HoL skip allows up to 16 smaller files past a huge disk-blocked file without starving it', async (t) => {
   const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-stage-hol-'));
   t.after(async () => {
     await fsp.rm(tempRoot, { recursive: true, force: true });
@@ -320,8 +320,8 @@ test('Bounded disk HoL skip allows up to 2 smaller files past a huge disk-blocke
   const coordinator = new MegaStageCoordinator({
     tempRoot,
     batchId: 'batch-hol',
-    maxConcurrentFiles: 4,
-    maxDiskBytes: 1000,
+    maxConcurrentFiles: 24,
+    maxDiskBytes: 2500,
     maxActiveMegaDownloads: 4
   });
 
@@ -334,10 +334,10 @@ test('Bounded disk HoL skip allows up to 2 smaller files past a huge disk-blocke
     return { filePath: destPath, fileSize: 600, fileName: 'hold.bin' };
   });
 
-  coordinator.registerFilePlan('mega://file/HUGE', { nodeId: 'HUGE', fileName: 'huge.bin', fileSize: 700 }, ['byse.sx']);
-  coordinator.registerFilePlan('mega://file/SM1', { nodeId: 'SM1', fileName: 'sm1.bin', fileSize: 100 }, ['byse.sx']);
-  coordinator.registerFilePlan('mega://file/SM2', { nodeId: 'SM2', fileName: 'sm2.bin', fileSize: 100 }, ['byse.sx']);
-  coordinator.registerFilePlan('mega://file/SM3', { nodeId: 'SM3', fileName: 'sm3.bin', fileSize: 150 }, ['byse.sx']);
+  coordinator.registerFilePlan('mega://file/HUGE', { nodeId: 'HUGE', fileName: 'huge.bin', fileSize: 2000 }, ['byse.sx']);
+  for (let i = 1; i <= 17; i += 1) {
+    coordinator.registerFilePlan(`mega://file/SM${i}`, { nodeId: `SM${i}`, fileName: `sm${i}.bin`, fileSize: 100 }, ['byse.sx']);
+  }
 
   const runSimple = (key, label, size) => coordinator.acquireStagedFile(key, async (destPath) => {
     acquiredOrder.push(label);
@@ -345,24 +345,27 @@ test('Bounded disk HoL skip allows up to 2 smaller files past a huge disk-blocke
     return { filePath: destPath, fileSize: size, fileName: `${label}.bin` };
   });
 
-  const pHuge = runSimple('mega://file/HUGE', 'HUGE', 700);
-  const pSm1 = runSimple('mega://file/SM1', 'SM1', 100);
-  const pSm2 = runSimple('mega://file/SM2', 'SM2', 100);
-  const pSm3 = runSimple('mega://file/SM3', 'SM3', 150);
+  const pHuge = runSimple('mega://file/HUGE', 'HUGE', 2000);
+  const smallPromises = [];
+  for (let i = 1; i <= 17; i += 1) {
+    smallPromises.push(runSimple(`mega://file/SM${i}`, `SM${i}`, 100));
+  }
 
-  await Promise.all([pSm1, pSm2]);
+  await Promise.all(smallPromises.slice(0, 16));
   assert.equal(acquiredOrder[0], 'HOLD');
-  assert.deepEqual([...acquiredOrder.slice(1, 3)].sort(), ['SM1', 'SM2']);
-  assert.equal(coordinator._budgetWaiters.length, 2);
-  assert.equal(coordinator._budgetWaiters[0].skippedCount, 2);
+  assert.equal(coordinator._downloadWaiters.length, 2);
+  assert.equal(coordinator._downloadWaiters[0].entry.nodeId, 'HUGE');
+  assert.equal(coordinator._downloadWaiters[0].skippedCount, 16);
 
   await coordinator.releaseHoster('mega://file/HOLD', 'byse.sx');
+  for (let i = 1; i <= 16; i += 1) {
+    await coordinator.releaseHoster(`mega://file/SM${i}`, 'byse.sx');
+  }
   await pHuge;
-  assert.equal(acquiredOrder[3], 'HUGE');
+  assert.equal(acquiredOrder[17], 'HUGE');
 
-  await coordinator.releaseHoster('mega://file/SM1', 'byse.sx');
-  await pSm3;
-  assert.equal(acquiredOrder[4], 'SM3');
+  await smallPromises[16];
+  assert.equal(acquiredOrder[18], 'SM17');
 
   await coordinator.cleanupBatch();
 });
