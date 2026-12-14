@@ -475,6 +475,9 @@ const queuePersistThrottle = (window.ThrottleTimer && window.ThrottleTimer.makeT
 let configWriteQueue = Promise.resolve();
 const failedConfigWriteOperations = [];
 let configFlushPromise = null;
+let pendingQueueWriteQueue = Promise.resolve();
+const failedPendingQueueWriteOperations = [];
+let pendingQueueFlushPromise = null;
 let configWriteEpoch = 0;
 let configImportInProgress = false;
 let closePreparationState = 'open';
@@ -618,8 +621,52 @@ function saveGlobalSettingsTracked(settings, options = {}) {
   return runConfigWrite(() => window.api.saveGlobalSettings(payload), { kind });
 }
 
+function enqueuePendingQueueWriteOperation(operation) {
+  const promise = pendingQueueWriteQueue.then(operation, operation);
+  const tail = promise.then(() => undefined, () => undefined);
+  pendingQueueWriteQueue = tail;
+  return { promise, tail };
+}
+
+function retainFailedPendingQueueWrite(operation, epoch) {
+  failedPendingQueueWriteOperations.length = 0;
+  failedPendingQueueWriteOperations.push({ operation, epoch, preserveAcrossImport: true, kind: 'save-pending-queue' });
+}
+
+async function retryFailedPendingQueueWrites() {
+  while (failedPendingQueueWriteOperations.length > 0) {
+    const entry = failedPendingQueueWriteOperations[0];
+    try {
+      await entry.operation();
+      failedPendingQueueWriteOperations.shift();
+    } catch (error) {
+      if (isRejectedConfigWrite(error)) {
+        failedPendingQueueWriteOperations.shift();
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+function runPendingQueueWrite(operation, options = {}) {
+  const epoch = configWriteEpoch;
+  const allowedDuringClose = options.allowDuringClose === true || closeWriteAccessDepth > 0;
+  const blockedByClose = closePreparationState !== 'open' && !allowedDuringClose;
+  return enqueuePendingQueueWriteOperation(async () => {
+    if (blockedByClose || (closePreparationState === 'sealed' && !allowedDuringClose)) throw createClosedConfigWriteError();
+    failedPendingQueueWriteOperations.length = 0;
+    try {
+      return await operation();
+    } catch (error) {
+      if (!isRejectedConfigWrite(error)) retainFailedPendingQueueWrite(operation, epoch);
+      throw error;
+    }
+  }).promise;
+}
+
 function savePendingQueueTracked(pendingQueue) {
-  return runConfigWrite(() => window.api.savePendingQueue(pendingQueue), { preserveAcrossImport: true, kind: 'save-pending-queue' });
+  return runPendingQueueWrite(() => window.api.savePendingQueue(pendingQueue));
 }
 
 function setAlwaysOnTopTracked(value) {
@@ -627,14 +674,35 @@ function setAlwaysOnTopTracked(value) {
   return runConfigWrite(() => window.api.setAlwaysOnTop(enabled), { kind: 'set-always-on-top' });
 }
 
+function flushPendingQueueWrites() {
+  if (pendingQueueFlushPromise) return pendingQueueFlushPromise;
+  pendingQueueFlushPromise = (async () => {
+    while (true) {
+      const { promise, tail } = enqueuePendingQueueWriteOperation(retryFailedPendingQueueWrites);
+      await promise;
+      if (pendingQueueWriteQueue === tail && failedPendingQueueWriteOperations.length === 0) return;
+    }
+  })();
+  pendingQueueFlushPromise.then(
+    () => { pendingQueueFlushPromise = null; },
+    () => { pendingQueueFlushPromise = null; }
+  );
+  return pendingQueueFlushPromise;
+}
+
 function flushConfigWrites() {
   if (configFlushPromise) return configFlushPromise;
   configFlushPromise = (async () => {
-    while (true) {
-      const { promise, tail } = enqueueConfigWriteOperation(retryFailedConfigWrites);
-      await promise;
-      if (configWriteQueue === tail && failedConfigWriteOperations.length === 0) return;
-    }
+    await Promise.all([
+      (async () => {
+        while (true) {
+          const { promise, tail } = enqueueConfigWriteOperation(retryFailedConfigWrites);
+          await promise;
+          if (configWriteQueue === tail && failedConfigWriteOperations.length === 0) return;
+        }
+      })(),
+      flushPendingQueueWrites()
+    ]);
   })();
   configFlushPromise.then(
     () => { configFlushPromise = null; },
@@ -1974,6 +2042,7 @@ async function init() {
       let ok = false;
       if (closePreparationState === 'open') {
         try {
+          if (_doneRemovalCoalescer) _doneRemovalCoalescer.drainSync();
           queuePersistThrottle.cancel();
           await persistQueueStateNow();
           ok = true;
@@ -14456,7 +14525,9 @@ async function recoverWindowClose(generation, attempt, originalError) {
       if (!isCurrentClosePreparation(generation, attempt)) return;
       await persistQueueStateNow();
       await flushConfigWrites();
-      if (failedConfigWriteOperations.length !== 0) throw new Error('Nicht alle Einstellungen konnten gespeichert werden');
+      if (failedConfigWriteOperations.length !== 0 || failedPendingQueueWriteOperations.length !== 0) {
+        throw new Error('Nicht alle Einstellungen konnten gespeichert werden');
+      }
     }));
   } catch (error) {
     recoveryError = error;
@@ -15370,14 +15441,18 @@ async function _autoDeduplicateFromLog() {
     }
     const removed = [];
     if (ledgerRemovedIds.size > 0) {
-      queueJobs = queueJobs.filter(job => {
-        if (!ledgerRemovedIds.has(job.id)) return true;
+      for (const job of queueJobs) {
+        if (!ledgerRemovedIds.has(job.id)) continue;
+        if (window.SourceCleanupPolicy) window.SourceCleanupPolicy.markCompleted(queueJobs, job, 'win32');
         removed.push(job);
-        return false;
-      });
+      }
+      queueJobs = queueJobs.filter(job => !ledgerRemovedIds.has(job.id));
     }
     if (Array.isArray(entries) && entries.length > 0) {
       const partitioned = window.QueueDedup.partitionRestoredJobsByLog(queueJobs.filter(job => !job.sourceFileIdentity), entries, _restoredSnapshotSavedAt);
+      for (const job of partitioned.removed) {
+        if (window.SourceCleanupPolicy) window.SourceCleanupPolicy.markCompleted(queueJobs, job, 'win32');
+      }
       queueJobs = queueJobs.filter(job => job.sourceFileIdentity).concat(partitioned.kept);
       removed.push(...partitioned.removed);
     }
@@ -15400,6 +15475,7 @@ async function _autoDeduplicateFromLog() {
     if (removed.length > 0) {
       rebuildJobIndex();
       syncSelectedFilesFromQueue();
+      persistQueueStateSoon(true);
       window.api.debugLog(`auto-dedup: removed ${removed.length} completed jobs from restored queue`);
     }
     if (Array.isArray(entries) && entries.length > 0) {
@@ -15494,8 +15570,13 @@ async function importUploadLog() {
     }
 
     let removed = 0;
+    const jobsToRemove = queueJobs.filter(job => removableJobIds.has(job.id) && job.status !== 'done');
+    for (const job of jobsToRemove) {
+      if (window.SourceCleanupPolicy) window.SourceCleanupPolicy.markCompleted(queueJobs, job, 'win32');
+    }
+    const jobsToRemoveSet = new Set(jobsToRemove);
     queueJobs = queueJobs.filter(job => {
-      if (removableJobIds.has(job.id) && job.status !== 'done') {
+      if (jobsToRemoveSet.has(job)) {
         removeJobFromIndex(job);
         if (job.file && job.hoster) _completedUploadKeys.add(`${job.file}|${job.hoster}`);
         removed++;
