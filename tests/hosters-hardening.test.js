@@ -2088,3 +2088,68 @@ test('VOE, Vidmoly, Doodstream, and remote/storage helpers classify JSON/HTTP st
   await assert.rejects(() => largeCaller, (err) => err.storageFull === true && err.accountError === true);
   assert.equal(await smallCaller, 'SharedDerivedVoeApiKey12345678');
 });
+
+test('VidmolyUploader rejects filename-as-filecode JSON, recovers via VM API, classifies item disk-full, and marks unconfirmed transientNetwork', async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mhu-vm-filecode-'));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+  const sampleFile = path.join(tempDir, 'Unser.Planet.2019.S01E05.German.Doku.720p.WEB.x264-BiGiNT.mkv');
+  fs.writeFileSync(sampleFile, Buffer.alloc(1024, 7));
+
+  let mode = 'filename-ok';
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.setHeader('Content-Type', 'application/json');
+      if (mode === 'filename-ok') {
+        res.end(JSON.stringify({ files: [{ filecode: path.basename(sampleFile), status: 'OK' }] }));
+      } else if (mode === 'disk-full') {
+        res.end(JSON.stringify({ files: [{ filecode: path.basename(sampleFile), status: 'not enough disk space' }] }));
+      } else {
+        res.end(JSON.stringify([{ file_code: path.basename(sampleFile), file_status: 'upload backend busy' }]));
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const port = server.address().port;
+
+  let pollCalls = 0;
+  let pollResult = { file_code: 'abc123def456', download_url: 'https://vidmoly.me/w/abc123def456', embed_url: 'https://vidmoly.me/embed-abc123def456.html' };
+  const makeVm = () => {
+    const vm = new VidmolyUploader({ cookies: [['vidmoly_session', 's1']], csrfToken: 'c1', userId: '1' });
+    vm.getUploadParams = async () => ({ uploadUrl: `http://127.0.0.1:${port}/upload`, params: { sess_id: 's1' }, fileFieldName: 'file' });
+    vm._captureVmFileCodes = async () => new Set();
+    vm._resolveUploadedFileFromVmApi = async () => {
+      pollCalls += 1;
+      return pollResult;
+    };
+    return vm;
+  };
+
+  assert.equal(makeVm()._buildUrlsFromCode(path.basename(sampleFile)), null);
+
+  mode = 'filename-ok';
+  pollCalls = 0;
+  const recovered = await makeVm().upload(sampleFile);
+  assert.equal(recovered.file_code, 'abc123def456');
+  assert.equal(pollCalls, 1);
+
+  mode = 'disk-full';
+  pollCalls = 0;
+  await assert.rejects(() => makeVm().upload(sampleFile), (err) => {
+    assert.equal(err.storageFull, true);
+    assert.equal(err.accountError, true);
+    return true;
+  });
+  assert.equal(pollCalls, 0);
+
+  mode = 'array-busy';
+  pollCalls = 0;
+  pollResult = null;
+  await assert.rejects(() => makeVm().upload(sampleFile), (err) => {
+    assert.equal(err.transientNetwork, true);
+    assert.match(err.message, /upload backend busy/i);
+    return true;
+  });
+  assert.equal(pollCalls, 1);
+});
