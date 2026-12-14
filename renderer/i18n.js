@@ -1228,7 +1228,17 @@
     ['Beschädigten Verlauf zurücksetzen?', 'Reset damaged history?'],
     ['Die beschädigte Verlaufsdatei wird zurückgesetzt. Dieser Vorgang kann nicht rückgängig gemacht werden.', 'The damaged history file will be reset. This action cannot be undone.'],
     ['Der ausgewählte Mega-Ordner enthält keine Dateien.', 'The selected Mega folder contains no files.'],
-    ['Ausblenden', 'Dismiss']
+    ['Ausblenden', 'Dismiss'],
+    ['Heruntergeladen / Größe', 'Downloaded / Size'],
+    ['MEGA-Downloads', 'MEGA Downloads'],
+    ['Upload-Queue', 'Upload Queue'],
+    ['MEGA-Downloads einklappen', 'Collapse MEGA downloads'],
+    ['MEGA-Downloads anzeigen', 'Show MEGA downloads'],
+    ['Spaltenbreite anpassen', 'Resize split width'],
+    ['Keine passenden MEGA-Downloads.', 'No matching MEGA downloads.'],
+    ['Startet', 'Starting'],
+    ['Anzeigen', 'Show'],
+    ['Datei lokal vorgeladen - wartet auf freien Upload-Slot', 'File pre-staged locally - waiting for free upload slot']
   ];
   const deToEn = new Map(pairs);
   const enToDe = new Map(pairs.map(([de, en]) => [en, de]));
@@ -1438,7 +1448,10 @@
     [/^Proxy-Test fehlgeschlagen: (.+)$/, 'Proxy test failed: $1'],
     [/^MEGA startet · ([\d.,]+)%$/, 'MEGA starting · $1%'],
     [/^MEGA lädt · ([\d.,]+)%$/, 'MEGA loading · $1%'],
+    [/^Lädt · ([\d.,]+) %$/, 'Loading · $1%'],
     [/^Lädt hoch · ([\d.,]+)%(.*)$/, 'Uploading · $1%$2'],
+    [/^1 Hoster$/, '1 hoster'],
+    [/^([\d.,]+) Hoster$/, '$1 hosters'],
     [/^([\d.,]+) von ([\d.,]+) aktiv$/, '$1 of $2 active'],
     [/^([\d.,]+) aktiv$/, '$1 active'],
     [/^([\d.,]+) bereit$/, '$1 ready'],
@@ -1517,7 +1530,10 @@
     [/^Proxy test failed: (.+)$/, 'Proxy-Test fehlgeschlagen: $1'],
     [/^MEGA starting · ([\d.,]+)%$/, 'MEGA startet · $1%'],
     [/^MEGA loading · ([\d.,]+)%$/, 'MEGA lädt · $1%'],
+    [/^Loading · ([\d.,]+)%$/, 'Lädt · $1 %'],
     [/^Uploading · ([\d.,]+)%(.*)$/, 'Lädt hoch · $1%$2'],
+    [/^([\d.,]+) hosters$/, '$1 Hoster'],
+    [/^1 hoster$/, '1 Hoster'],
     [/^([\d.,]+) of ([\d.,]+) active$/, '$1 von $2 aktiv'],
     [/^([\d.,]+) active$/, '$1 aktiv'],
     [/^([\d.,]+) ready$/, '$1 bereit'],

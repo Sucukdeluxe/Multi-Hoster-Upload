@@ -335,25 +335,66 @@
           <span class="mega-stage-metrics">
             <span class="mega-stage-disk" id="megaStageDisk"></span>
             <span class="mega-stage-speed" id="megaStageSpeed"></span>
+            <button type="button" class="twin-caption-btn is-mega mega-stage-expand-btn" id="megaStageExpandBtn" title="MEGA-Downloads anzeigen" aria-label="MEGA-Downloads anzeigen" hidden><span class="opt-label" id="megaStageExpandBtnText">Anzeigen</span></button>
           </span>
         </div>
 
-        <div class="queue-container" id="queueContainer">
-          <table class="queue-table" id="queueTable">
-            <thead>
-              <tr>
-                <th class="col-filename sortable" data-col="filename" data-sort="filename" tabindex="0" aria-sort="ascending">Dateiname<span class="col-resizer"></span></th>
-                <th class="col-size sortable" data-col="size" data-sort="size" tabindex="0" aria-sort="none">Hochgeladen / Größe<span class="col-resizer"></span></th>
-                <th class="col-host sortable" data-col="host" data-sort="host" tabindex="0" aria-sort="none">Hoster<span class="col-resizer"></span></th>
-                <th class="col-status sortable" data-col="status" data-sort="status" tabindex="0" aria-sort="none">Status<span class="col-resizer"></span></th>
-                <th class="col-elapsed" data-col="elapsed">Zeit<span class="col-resizer"></span></th>
-                <th class="col-remaining" data-col="remaining">Rest<span class="col-resizer"></span></th>
-                <th class="col-speed sortable" data-col="speed" data-sort="speed" tabindex="0" aria-sort="none">Geschwindigkeit<span class="col-resizer"></span></th>
-                <th class="col-progress sortable" data-col="progress" data-sort="progress" tabindex="0" aria-sort="none">Fortschritt</th>
-              </tr>
-            </thead>
-            <tbody id="queueBody"></tbody>
-          </table>
+        <div class="mega-twin-split" id="megaTwinSplit">
+          <section class="mega-twin-pane" id="megaTwinPane" aria-label="MEGA-Downloads" hidden>
+            <div class="twin-caption-bar" id="megaTwinCaptionBar" data-i18n-ignore="1">
+              <div class="twin-caption-left">
+                <span class="twin-caption-dot is-mega" aria-hidden="true"></span>
+                <span class="twin-caption-title opt-label" id="megaTwinCaptionTitle">MEGA-Downloads (0)</span>
+                <span class="twin-caption-meta" id="megaTwinCaptionMeta"></span>
+              </div>
+              <div class="twin-caption-right">
+                <button type="button" class="twin-caption-btn" id="megaTwinCollapseBtn" title="MEGA-Downloads einklappen" aria-label="MEGA-Downloads einklappen">
+                  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.5 3.5 6 8l4.5 4.5"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="queue-container mega-twin-container" id="megaTwinContainer">
+              <table class="queue-table mega-twin-table" id="megaTwinTable">
+                <thead>
+                  <tr>
+                    <th class="col-filename" data-mega-col="filename">Dateiname</th>
+                    <th class="col-size" data-mega-col="size">Heruntergeladen / Größe</th>
+                    <th class="col-host" data-mega-col="host">Hoster</th>
+                    <th class="col-status" data-mega-col="status">Status</th>
+                    <th class="col-progress" data-mega-col="progress">Fortschritt</th>
+                  </tr>
+                </thead>
+                <tbody id="megaTwinBody" data-i18n-ignore="1"></tbody>
+              </table>
+            </div>
+          </section>
+          <div class="twin-divider-h" id="megaTwinDivider" role="separator" aria-orientation="vertical" aria-label="Spaltenbreite anpassen" aria-valuemin="24" aria-valuemax="55" aria-valuenow="40" tabindex="0" hidden></div>
+          <section class="mega-queue-pane" id="queueMainPane">
+            <div class="twin-caption-bar" id="queueMainCaptionBar" data-i18n-ignore="1" hidden>
+              <div class="twin-caption-left">
+                <span class="twin-caption-dot is-upload" aria-hidden="true"></span>
+                <span class="twin-caption-title opt-label" id="queueMainCaptionTitle">Upload-Queue (0)</span>
+                <span class="twin-caption-meta" id="queueMainCaptionMeta"></span>
+              </div>
+            </div>
+            <div class="queue-container" id="queueContainer">
+              <table class="queue-table" id="queueTable">
+                <thead>
+                  <tr>
+                    <th class="col-filename sortable" data-col="filename" data-sort="filename" tabindex="0" aria-sort="ascending">Dateiname<span class="col-resizer"></span></th>
+                    <th class="col-size sortable" data-col="size" data-sort="size" tabindex="0" aria-sort="none">Hochgeladen / Größe<span class="col-resizer"></span></th>
+                    <th class="col-host sortable" data-col="host" data-sort="host" tabindex="0" aria-sort="none">Hoster<span class="col-resizer"></span></th>
+                    <th class="col-status sortable" data-col="status" data-sort="status" tabindex="0" aria-sort="none">Status<span class="col-resizer"></span></th>
+                    <th class="col-elapsed" data-col="elapsed">Zeit<span class="col-resizer"></span></th>
+                    <th class="col-remaining" data-col="remaining">Rest<span class="col-resizer"></span></th>
+                    <th class="col-speed sortable" data-col="speed" data-sort="speed" tabindex="0" aria-sort="none">Geschwindigkeit<span class="col-resizer"></span></th>
+                    <th class="col-progress sortable" data-col="progress" data-sort="progress" tabindex="0" aria-sort="none">Fortschritt</th>
+                  </tr>
+                </thead>
+                <tbody id="queueBody"></tbody>
+              </table>
+            </div>
+          </section>
         </div>
 
         <div class="queue-actions" id="queueActions" style="display:none">
