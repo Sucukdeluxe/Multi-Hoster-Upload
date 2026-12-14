@@ -1740,6 +1740,23 @@ test('Throttle ignores non-finite bytes and upload-file-io retries transient EPE
   assert.equal(Buffer.concat(chunks).toString('utf8'), 'eperm-ok-payload');
 });
 
+test('upload-file-io defaults to 16 concurrent read slots and 2 MiB read chunks', async (t) => {
+  const reader = createUploadFileReader();
+  assert.equal(reader.snapshot().limit, 16);
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-chunk2m-'));
+  t.after(() => fsp.rm(tmpDir, { recursive: true, force: true }));
+  const sampleFile = path.join(tmpDir, 'payload.bin');
+  const payload = Buffer.alloc(3 * 1024 * 1024, 0x5a);
+  await fsp.writeFile(sampleFile, payload);
+
+  const sizes = [];
+  for await (const chunk of reader.read(sampleFile, undefined, { expectedSize: payload.length })) {
+    sizes.push(chunk.length);
+  }
+  assert.deepEqual(sizes, [2 * 1024 * 1024, 1024 * 1024]);
+});
+
 test('hosters fixes parseDoodstreamResult URL synthesis, apiGet non-200 status, payloadStatus 400 throw, UND_ERR_SOCKET recovery, and recovery abort', async (t) => {
   const doodParsed = hosters.__test.parseDoodstreamResult({ status: 200, result: [{ filecode: 'abc123def456' }] });
   assert.deepEqual(doodParsed, {
