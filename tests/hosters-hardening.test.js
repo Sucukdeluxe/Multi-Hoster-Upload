@@ -30,6 +30,7 @@ const {
   fetchByseFileInfo
 } = require('../lib/byse-remote-upload');
 const VidmolyUploader = require('../lib/vidmoly-upload');
+const { assertUploadConfirmation } = require('../lib/upload-confirmation');
 const DoodstreamUploader = require('../lib/doodstream-upload');
 const UploadManager = require('../lib/upload-manager');
 const ClouddropUploader = require('../lib/clouddrop-upload');
@@ -2152,4 +2153,514 @@ test('VidmolyUploader rejects filename-as-filecode JSON, recovers via VM API, cl
     return true;
   });
   assert.equal(pollCalls, 1);
+});
+
+test('VidmolyUploader blocks 12-char filename prefix false-positives, parses redirects/HTML/result strings, and canonicalizes mirror URLs', async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mhu-vm-edge-'));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+  const prefixTrapFile = path.join(tempDir, 'Transformers.2007.German.720p.BluRay.x264-GROUP.mkv');
+  const underscoreFile = path.join(tempDir, 'Parks_and_Recreation_S07E06.mkv');
+  fs.writeFileSync(prefixTrapFile, Buffer.alloc(512, 5));
+  fs.writeFileSync(underscoreFile, Buffer.alloc(512, 6));
+
+  let mode = 'prefix-trap-json';
+  const mockServer = createTrackedHttpServer((req, res) => {
+    req.resume();
+    req.once('end', () => {
+      if (req.url.startsWith('/result-broken')) {
+        res.writeHead(502, { 'Content-Type': 'text/plain' });
+        res.end('Bad Gateway');
+      } else if (req.url.startsWith('/result-empty')) {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<html><body>done</body></html>');
+      } else if (req.url.startsWith('/login')) {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<html><form action="/login"><input name="login"><input name="password"></form></html>');
+      } else if (mode === 'prefix-trap-json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'OK', file_code: path.basename(prefixTrapFile), msg: 'Upload Completed' }));
+      } else if (mode === 'underscore-stem-json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'OK', file_code: 'Parks_and_Recreation_S07E06', msg: 'Upload Completed' }));
+      } else if (mode === 'empty-files-json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'OK', files: [] }));
+      } else if (mode === 'bool-status-json') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: true, file_code: 'okcode123456' }));
+      } else if (mode === 'string-result-code') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 'OK', result: 'rescode12345' }));
+      } else if (mode === 'string-result-mirror-url') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ status: 200, result: 'https://vidmoly.to/w/mirr12345678' }));
+      } else if (mode === 'empty-200') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('');
+      } else if (mode === 'redirect-ok-broken-target') {
+        res.writeHead(302, { Location: `http://127.0.0.1:${port}/result-broken?op=upload_result&st=OK&fn=redir1234567` });
+        res.end();
+      } else if (mode === 'redirect-disk-full') {
+        res.writeHead(302, { Location: `http://127.0.0.1:${port}/result-empty?op=upload_result&st=Not+enough+disk+space&fn=${encodeURIComponent(path.basename(prefixTrapFile))}` });
+        res.end();
+      } else if (mode === 'redirect-login') {
+        res.writeHead(302, { Location: `http://127.0.0.1:${port}/login` });
+        res.end();
+      } else if (mode === 'html-mirror-embed') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end('<textarea>https://vidmoly.net/embed-emb123456789-854x480.html</textarea>');
+      } else if (mode === 'html-fn-st-diskfull') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end(`<form><input name="fn" value="${path.basename(prefixTrapFile)}"><input name="st" value="Not enough disk space"></form>`);
+      } else if (mode === 'html-prefix-trap') {
+        res.writeHead(200, { 'Content-Type': 'text/html' });
+        res.end(`<script>var file_code = "${path.basename(prefixTrapFile)}";</script>`);
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+  });
+  const port = await mockServer.listen();
+  t.after(() => mockServer.close());
+
+  let pollCalls = 0;
+  let pollResult = null;
+  const makeVm = () => {
+    const vm = new VidmolyUploader({ cookies: [['vidmoly_session', 's1']], csrfToken: 'c1', userId: '1' });
+    vm.getUploadParams = async () => ({ uploadUrl: `http://127.0.0.1:${port}/upload`, params: { sess_id: 's1' }, fileFieldName: 'file' });
+    vm._captureVmFileCodes = async () => new Set();
+    vm._resolveUploadedFileFromVmApi = async () => {
+      pollCalls += 1;
+      return pollResult;
+    };
+    return vm;
+  };
+
+  mode = 'prefix-trap-json';
+  pollCalls = 0;
+  pollResult = null;
+  await assert.rejects(() => makeVm().upload(prefixTrapFile), (err) => {
+    assert.equal(err.vidmolyUnconfirmedCode, true);
+    assert.notEqual(err.transientNetwork, true);
+    assert.notEqual(err.hosterTransient, true);
+    assert.match(err.message, /Transformers\.2007/);
+    return true;
+  });
+  assert.equal(pollCalls, 1);
+
+  mode = 'underscore-stem-json';
+  pollCalls = 0;
+  await assert.rejects(() => makeVm().upload(underscoreFile), (err) => {
+    assert.equal(err.vidmolyUnconfirmedCode, true);
+    assert.notEqual(err.transientNetwork, true);
+    return true;
+  });
+  assert.equal(pollCalls, 1);
+
+  mode = 'empty-files-json';
+  pollCalls = 0;
+  await assert.rejects(() => makeVm().upload(prefixTrapFile), (err) => {
+    assert.equal(err.transientNetwork, true);
+    assert.notEqual(err.vidmolyUnconfirmedCode, true);
+    assert.match(err.message, /"files":\[\]/);
+    return true;
+  });
+  assert.equal(pollCalls, 1);
+
+  mode = 'bool-status-json';
+  assert.equal((await makeVm().upload(prefixTrapFile)).file_code, 'okcode123456');
+
+  mode = 'string-result-code';
+  assert.equal((await makeVm().upload(prefixTrapFile)).file_code, 'rescode12345');
+
+  mode = 'string-result-mirror-url';
+  const mirrorRes = await makeVm().upload(prefixTrapFile);
+  assert.equal(mirrorRes.file_code, 'mirr12345678');
+  assert.equal(mirrorRes.download_url, 'https://vidmoly.me/w/mirr12345678');
+
+  mode = 'empty-200';
+  pollCalls = 0;
+  await assert.rejects(() => makeVm().upload(prefixTrapFile), (err) => {
+    assert.equal(err.transientNetwork, true);
+    return true;
+  });
+  assert.equal(pollCalls, 1);
+
+  mode = 'redirect-ok-broken-target';
+  const redirRes = await makeVm().upload(prefixTrapFile);
+  assert.equal(redirRes.file_code, 'redir1234567');
+  assert.equal(redirRes.download_url, 'https://vidmoly.me/w/redir1234567');
+
+  mode = 'redirect-disk-full';
+  pollCalls = 0;
+  await assert.rejects(() => makeVm().upload(prefixTrapFile), (err) => {
+    assert.equal(err.storageFull, true);
+    assert.equal(err.accountError, true);
+    return true;
+  });
+  assert.equal(pollCalls, 0);
+
+  mode = 'redirect-login';
+  pollCalls = 0;
+  await assert.rejects(() => makeVm().upload(prefixTrapFile), (err) => {
+    assert.equal(err.accountError, true);
+    assert.equal(err.vidmolyAuthExpired, true);
+    return true;
+  });
+  assert.equal(pollCalls, 0);
+
+  mode = 'html-mirror-embed';
+  const htmlMirror = await makeVm().upload(prefixTrapFile);
+  assert.equal(htmlMirror.file_code, 'emb123456789');
+  assert.equal(htmlMirror.download_url, 'https://vidmoly.me/w/emb123456789');
+
+  mode = 'html-fn-st-diskfull';
+  await assert.rejects(() => makeVm().upload(prefixTrapFile), (err) => {
+    assert.equal(err.storageFull, true);
+    assert.equal(err.accountError, true);
+    return true;
+  });
+
+  mode = 'html-prefix-trap';
+  pollCalls = 0;
+  await assert.rejects(() => makeVm().upload(prefixTrapFile), (err) => {
+    assert.equal(err.transientNetwork, true);
+    return true;
+  });
+  assert.equal(pollCalls, 1);
+
+  const confirmedVidmoly = assertUploadConfirmation({
+    file_code: 'vm1234567890',
+    download_url: 'https://vidmoly.to/w/vm1234567890',
+    embed_url: 'https://vidmoly.net/embed-vm1234567890.html'
+  }, 'vidmoly.me');
+  assert.equal(confirmedVidmoly.download_url, 'https://vidmoly.me/w/vm1234567890');
+  assert.equal(confirmedVidmoly.embed_url, 'https://vidmoly.me/embed-vm1234567890.html');
+
+  const confirmedDood = assertUploadConfirmation({
+    file_code: 'dd1234567890',
+    download_url: 'https://dood.wf/d/dd1234567890',
+    embed_url: 'https://myvidplay.com/e/dd1234567890'
+  }, 'doodstream.com');
+  assert.equal(confirmedDood.download_url, 'https://doodstream.com/d/dd1234567890');
+  assert.equal(confirmedDood.embed_url, 'https://doodstream.com/e/dd1234567890');
+
+  assert.throws(
+    () => assertUploadConfirmation({
+      file_code: 'Parks.and.Recreation.S07E06.mkv',
+      download_url: 'https://vidmoly.me/w/Parks.and.Recreation.S07E06.mkv'
+    }, 'vidmoly.me'),
+    (err) => {
+      assert.equal(err.hosterTransient, true);
+      assert.equal(err.uploadUnconfirmed, true);
+      const diag = JSON.parse(err.diagnostic.payloadSnippet);
+      assert.equal(diag.reason, 'invalid_file_code');
+      assert.equal(diag.fileCodeHasDot, true);
+      return true;
+    }
+  );
+});
+
+test('VidmolyUploader VM API matches truncated German series titles, paginates >100 items, relogs expired sessions, and guards ambiguous truncations', async () => {
+  const vm = new VidmolyUploader({
+    cookies: [['vidmoly_session', 's1']],
+    _credentials: { username: 'user1', password: 'pw1' }
+  });
+  vm._sleep = async () => {};
+
+  const parksName = 'Parks.and.Recreation.S07E06.GERMAN.DUBBED.720p.BluRay.x264-TSCC.mkv';
+  assert.ok(
+    vm._scoreVmCandidate(
+      { file_code: 'parks0000001', title_txt: 'Parks and Recreation S07E06 GERMAN DUBBED 720...' },
+      parksName
+    ) >= 110
+  );
+
+  const planetName = 'Unser.Planet.2019.S01E05.German.Doku.720p.WEB.x264-BiGiNT.mkv';
+  assert.ok(
+    vm._scoreVmCandidate(
+      { file_code: 'planet000001', full_title: 'Unser Planet 2019 S01E05 German Doku 720p WEB x264-BiGiNT (1)' },
+      planetName
+    ) >= 110
+  );
+
+  const umlautLong = 'Die.Straße.der.Ölquellen.S06E06.Über-Größe.und.Äpfel.German.DL.1080p.WEB.H264-GROUPNAME.mkv';
+  assert.ok(
+    vm._scoreVmCandidate(
+      { file_code: 'umlaut000001', title: 'Die Strasse der Oelquellen S06E06 Ueber-Groesse und Aepfel Ger...' },
+      umlautLong
+    ) >= 110
+  );
+
+  vm._fetchVmList = async (_sig, page = 1) => {
+    if (page === 1) {
+      const list = Array.from({ length: 100 }, (_, i) => ({
+        file_code: `oldcode${String(i).padStart(5, '0')}`,
+        full_title: `Other Show ${i}`
+      }));
+      return list;
+    }
+    return [{ file_code: 'page2code999', full_title: 'Parks and Recreation S07E06 GERMAN DUBBED 720...' }];
+  };
+  const baselineBefore = new Set(Array.from({ length: 100 }, (_, i) => `oldcode${String(i).padStart(5, '0')}`));
+  const pagedHit = await vm._resolveUploadedFileFromVmApi(parksName, baselineBefore, undefined, { maxAttempts: 1 });
+  assert.equal(pagedHit.file_code, 'page2code999');
+
+  const ambigA = 'Sehr.Langer.Serientitel.Ueber.Die.Geschichte.Der.Welt.Und.Mehr.S01E01.German.1080p.mkv';
+  vm._fetchVmList = async () => [
+    { file_code: 'ambigcode001', full_title: 'Sehr Langer Serientitel Ueber Die Geschichte Der Welt Und Mehr...', file_size: 100_000 },
+    { file_code: 'ambigcode002', full_title: 'Sehr Langer Serientitel Ueber Die Geschichte Der Welt Und Mehr...', file_size: 200_000 }
+  ];
+  const noGuess = await vm._resolveUploadedFileFromVmApi(ambigA, new Set(), undefined, { maxAttempts: 1 });
+  assert.equal(noGuess, null);
+  const sizeDisambiguated = await vm._resolveUploadedFileFromVmApi(ambigA, new Set(), undefined, { maxAttempts: 1, fileSize: 200_000 });
+  assert.equal(sizeDisambiguated.file_code, 'ambigcode002');
+
+  const relogVm = new VidmolyUploader({
+    cookies: [['vidmoly_session', 'expired']],
+    _credentials: { username: 'user1', password: 'pw1' }
+  });
+  let vmListCalls = 0;
+  let relogCalls = 0;
+  relogVm.login = async () => {
+    relogCalls += 1;
+    relogVm.cookies.set('vidmoly_session', 'fresh-sess');
+  };
+  relogVm._fetch = async () => {
+    vmListCalls += 1;
+    if (vmListCalls === 1) {
+      return makeFetchResponse('<html><form action="/login"><input name="password"></form></html>', 200, { 'content-type': 'text/html' });
+    }
+    return makeFetchResponse({ files: [{ file_code: 'relog1234567', full_title: 'Parks and Recreation S07E06 GERMAN DUBBED 720p BluRay x264-TSCC' }] }, 200, { 'content-type': 'application/json' });
+  };
+  const relogList = await relogVm._fetchVmList();
+  assert.equal(relogCalls, 1);
+  assert.equal(relogList[0].file_code, 'relog1234567');
+});
+
+test('UploadManager preserves Vidmoly baseline across retries for delayed indexing, shares live claimedCodes across parallel jobs, rotates vm-acc-1->vm-acc-2->vm-acc-3 on filename-as-filecode, and retries post-upload unconfirmed once', async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mhu-vm-rot-'));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+  const sampleFile = path.join(tempDir, 'Parks.and.Recreation.S07E06.GERMAN.DUBBED.720p.BluRay.x264-TSCC.mkv');
+  fs.writeFileSync(sampleFile, Buffer.alloc(1024, 9));
+
+  const origLogin = VidmolyUploader.prototype.login;
+  const origGetUploadParams = VidmolyUploader.prototype.getUploadParams;
+  const origCapture = VidmolyUploader.prototype._captureVmFileCodes;
+  const origResolve = VidmolyUploader.prototype._resolveUploadedFileFromVmApi;
+  const origUpload = VidmolyUploader.prototype.upload;
+  t.after(() => {
+    VidmolyUploader.prototype.login = origLogin;
+    VidmolyUploader.prototype.getUploadParams = origGetUploadParams;
+    VidmolyUploader.prototype._captureVmFileCodes = origCapture;
+    VidmolyUploader.prototype._resolveUploadedFileFromVmApi = origResolve;
+    VidmolyUploader.prototype.upload = origUpload;
+  });
+
+  let uploadPosts = 0;
+  let delayedIndexed = false;
+  const delayServer = createTrackedHttpServer((req, res) => {
+    req.resume();
+    req.once('end', () => {
+      uploadPosts += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'OK', file_code: path.basename(sampleFile), msg: 'Upload Completed' }));
+    });
+  });
+  const delayPort = await delayServer.listen();
+  t.after(() => delayServer.close());
+
+  VidmolyUploader.prototype.login = async function () {
+    this.cookies.set('vidmoly_session', 'sess-delay');
+  };
+  VidmolyUploader.prototype.getUploadParams = async () => ({
+    uploadUrl: `http://127.0.0.1:${delayPort}/upload`,
+    params: { sess_id: 's1' },
+    fileFieldName: 'file'
+  });
+  let capturedCount = 0;
+  VidmolyUploader.prototype._captureVmFileCodes = async () => {
+    capturedCount += 1;
+    return delayedIndexed ? new Set(['old001', 'lateCode1234']) : new Set(['old001']);
+  };
+  VidmolyUploader.prototype._resolveUploadedFileFromVmApi = async function (_fileName, baselineCodes) {
+    if (delayedIndexed && baselineCodes instanceof Set && !baselineCodes.has('lateCode1234')) {
+      return {
+        file_code: 'lateCode1234',
+        download_url: 'https://vidmoly.me/w/lateCode1234',
+        embed_url: 'https://vidmoly.me/embed-lateCode1234.html'
+      };
+    }
+    return null;
+  };
+
+  const singleAccMgr = new UploadManager(
+    { 'vidmoly.me': { parallelCount: 1, retries: 3 } },
+    {},
+    { 'vidmoly.me': [{ id: 'vm-acc-1', label: 'UserAlpha', enabled: true, authType: 'login', username: 'UserAlpha', password: 'pw' }] }
+  );
+  singleAccMgr._sleepUntilAbortOrStop = async () => {
+    delayedIndexed = true;
+  };
+
+  let singleSummary = null;
+  singleAccMgr.once('batch-done', (s) => { singleSummary = s; });
+  await singleAccMgr.startBatch([{
+    jobId: 'j-delayed',
+    hoster: 'vidmoly.me',
+    accountId: 'vm-acc-1',
+    username: 'UserAlpha',
+    password: 'pw',
+    file: sampleFile
+  }]);
+  assert.equal(singleSummary.succeeded, 1);
+  assert.equal(singleSummary.files[0].results[0].file_code, 'lateCode1234');
+  assert.equal(uploadPosts, 1);
+  assert.equal(capturedCount, 1);
+
+  VidmolyUploader.prototype.login = origLogin;
+  VidmolyUploader.prototype.getUploadParams = origGetUploadParams;
+  VidmolyUploader.prototype._captureVmFileCodes = origCapture;
+  VidmolyUploader.prototype._resolveUploadedFileFromVmApi = origResolve;
+
+  const parallelSample2 = path.join(tempDir, 'Parks.and.Recreation.S07E07.GERMAN.DUBBED.720p.BluRay.x264-TSCC.mkv');
+  fs.writeFileSync(parallelSample2, Buffer.alloc(1024, 10));
+  const receivedClaimedSets = [];
+  let releaseSecondJob;
+  const secondJobGate = new Promise((resolve) => { releaseSecondJob = resolve; });
+  let bothStartedResolve;
+  const bothStarted = new Promise((resolve) => { bothStartedResolve = resolve; });
+  let startedParallel = 0;
+
+  VidmolyUploader.prototype.login = async function (u) {
+    this.cookies.set('vidmoly_session', `sess-${u}`);
+  };
+  VidmolyUploader.prototype.upload = async function (filePath, _cb, _sig, _thr, uploadOpts) {
+    receivedClaimedSets.push(uploadOpts && uploadOpts.claimedCodes);
+    startedParallel += 1;
+    if (startedParallel === 2) bothStartedResolve();
+    await bothStarted;
+    if (path.basename(filePath) === path.basename(sampleFile)) {
+      return {
+        file_code: 'parcode00001',
+        download_url: 'https://vidmoly.me/w/parcode00001',
+        embed_url: 'https://vidmoly.me/embed-parcode00001.html'
+      };
+    }
+    await secondJobGate;
+    assert.equal(uploadOpts.claimedCodes.has('parcode00001'), true);
+    return {
+      file_code: 'parcode00002',
+      download_url: 'https://vidmoly.me/w/parcode00002',
+      embed_url: 'https://vidmoly.me/embed-parcode00002.html'
+    };
+  };
+
+  const parallelMgr = new UploadManager(
+    { 'vidmoly.me': { parallelCount: 2, retries: 0 } },
+    {},
+    { 'vidmoly.me': [{ id: 'vm-par-1', label: 'UserGamma', enabled: true, authType: 'login', username: 'UserGamma', password: 'pw' }] }
+  );
+  parallelMgr.on('progress', (ev) => {
+    if (ev && ev.jobId === 'j-par-1' && ev.status === 'done') releaseSecondJob();
+  });
+  let parallelSummary = null;
+  parallelMgr.once('batch-done', (s) => { parallelSummary = s; });
+  await parallelMgr.startBatch([
+    { jobId: 'j-par-1', hoster: 'vidmoly.me', accountId: 'vm-par-1', username: 'UserGamma', password: 'pw', file: sampleFile },
+    { jobId: 'j-par-2', hoster: 'vidmoly.me', accountId: 'vm-par-1', username: 'UserGamma', password: 'pw', file: parallelSample2 }
+  ]);
+  assert.equal(parallelSummary.succeeded, 2);
+  assert.ok(receivedClaimedSets[0] instanceof Set);
+  assert.equal(receivedClaimedSets[0], receivedClaimedSets[1]);
+
+  const attemptLog = [];
+  VidmolyUploader.prototype.upload = async function () {
+    const user = this._credentials ? this._credentials.username : 'unknown';
+    attemptLog.push(user);
+    if (user.toLowerCase() === 'useralpha') {
+      const err = new Error('Vidmoly Upload nicht bestätigt: Server lieferte Dateinamen statt file_code ({"status":"OK","file_code":"Parks.mkv","msg":"Upload Completed"})');
+      err.vidmolyUnconfirmedCode = true;
+      throw err;
+    }
+    return {
+      file_code: 'beta12345678',
+      download_url: 'https://vidmoly.me/w/beta12345678',
+      embed_url: 'https://vidmoly.me/embed-beta12345678.html'
+    };
+  };
+
+  const accounts = [
+    { id: 'vm-acc-1', label: 'UserAlpha', enabled: true, authType: 'login', username: 'UserAlpha', password: 'pw1' },
+    { id: 'vm-acc-2', label: 'useralpha', enabled: true, authType: 'login', username: 'useralpha', password: 'pw1' },
+    { id: 'vm-acc-3', label: 'UserBeta', enabled: true, authType: 'login', username: 'UserBeta', password: 'pw2' }
+  ];
+  const rotMgr = new UploadManager(
+    { 'vidmoly.me': { parallelCount: 1, retries: 3 } },
+    {},
+    { 'vidmoly.me': accounts }
+  );
+  rotMgr._sleepUntilAbortOrStop = async () => {};
+  const pausedEvents = [];
+  rotMgr.on('account-paused', (ev) => pausedEvents.push(ev));
+
+  let rotSummary = null;
+  rotMgr.once('batch-done', (s) => { rotSummary = s; });
+  await rotMgr.startBatch([
+    { jobId: 'j-rot-1', hoster: 'vidmoly.me', accountId: 'vm-acc-1', username: 'UserAlpha', password: 'pw1', file: sampleFile },
+    { jobId: 'j-rot-2', hoster: 'vidmoly.me', accountId: 'vm-acc-1', username: 'UserAlpha', password: 'pw1', file: sampleFile },
+    { jobId: 'j-rot-3', hoster: 'vidmoly.me', accountId: 'vm-acc-1', username: 'UserAlpha', password: 'pw1', file: sampleFile }
+  ]);
+  assert.equal(rotSummary.succeeded, 3);
+  assert.equal(rotSummary.failed, 0);
+  assert.deepEqual(attemptLog, ['UserAlpha', 'useralpha', 'UserBeta', 'UserAlpha', 'useralpha', 'UserBeta', 'UserBeta']);
+  assert.deepEqual(pausedEvents, [
+    { hoster: 'vidmoly.me', accountId: 'vm-acc-1', mode: 'cooldown' },
+    { hoster: 'vidmoly.me', accountId: 'vm-acc-2', mode: 'cooldown' }
+  ]);
+
+  const cf403 = new Error('Vidmoly Upload: Cloudflare-Schutzseite (HTTP 403)');
+  cf403.httpStatus = 403;
+  cf403.transientNetwork = true;
+  assert.equal(rotMgr._isVidmolyAuthError(cf403), false);
+
+  const unconfirmedMgr = new UploadManager(
+    { 'doodstream.com': { parallelCount: 1, retries: 3 } },
+    {},
+    { 'doodstream.com': [{ id: 'd1', enabled: true, apiKey: 'k1' }] }
+  );
+  unconfirmedMgr._sleepUntilAbortOrStop = async () => {};
+  let unconfirmedCalls = 0;
+  unconfirmedMgr._executeUpload = async () => {
+    unconfirmedCalls += 1;
+    if (unconfirmedCalls === 1) {
+      assertUploadConfirmation({ file_code: 'bad.name.mkv', download_url: 'https://doodstream.com/d/bad.name.mkv' }, 'doodstream.com');
+    }
+    return { file_code: 'dood12345678', download_url: 'https://doodstream.com/d/dood12345678', embed_url: 'https://doodstream.com/e/dood12345678' };
+  };
+  let unconfirmedSummary = null;
+  unconfirmedMgr.once('batch-done', (s) => { unconfirmedSummary = s; });
+  await unconfirmedMgr.startBatch([{ jobId: 'j-unconf', hoster: 'doodstream.com', accountId: 'd1', apiKey: 'k1', file: sampleFile }]);
+  assert.equal(unconfirmedCalls, 2);
+  assert.equal(unconfirmedSummary.succeeded, 1);
+
+  const outageMgr = new UploadManager(
+    { 'doodstream.com': { parallelCount: 1, retries: 3 } },
+    {},
+    { 'doodstream.com': [{ id: 'd1', enabled: true, apiKey: 'k1' }] }
+  );
+  outageMgr._sleepUntilAbortOrStop = async () => {};
+  let outageCalls = 0;
+  outageMgr._executeUpload = async () => {
+    outageCalls += 1;
+    const err = new Error('Kein Upload-Server erhalten: No servers available');
+    err.hosterTransient = true;
+    throw err;
+  };
+  let outageSummary = null;
+  outageMgr.once('batch-done', (s) => { outageSummary = s; });
+  await outageMgr.startBatch([{ jobId: 'j-outage', hoster: 'doodstream.com', accountId: 'd1', apiKey: 'k1', file: sampleFile }]);
+  assert.equal(outageCalls, 1);
+  assert.equal(outageSummary.failed, 1);
 });

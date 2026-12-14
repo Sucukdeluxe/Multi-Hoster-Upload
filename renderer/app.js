@@ -4211,6 +4211,17 @@ function _isMegaErrorMessage(errorText) {
   return typeof errorText === 'string' && /(?:mega|vorab|proxy|quota|staging|eoverquota)/i.test(errorText);
 }
 
+function _shouldPreferRightOnRetry(job) {
+  if (!_isMegaJob(job)) return false;
+  if (job.status === 'done') return true;
+  if (job.status === 'error') {
+    if (job.isMegaStageError === true) return false;
+    if (job.isMegaStageError === false) return true;
+    return !_isMegaErrorMessage(job.error);
+  }
+  return false;
+}
+
 function _getMegaGroupPhaseRank(phase) {
   if (phase === 'downloading') return 0;
   if (phase === 'starting') return 1;
@@ -4319,7 +4330,7 @@ function _partitionQueueJobsForMegaSplit(allJobs, visibleJobs) {
       && meta.jobs.every(j =>
         j.status === 'error'
         && !(Number(j.bytesUploaded) > 0)
-        && (j.isMegaStageError === true || _isMegaErrorMessage(j.error))
+        && (j.isMegaStageError === true || (j.isMegaStageError !== false && _isMegaErrorMessage(j.error)))
       );
   }
 
@@ -4340,7 +4351,7 @@ function _partitionQueueJobsForMegaSplit(allJobs, visibleJobs) {
       || phase === 'starting'
       || phase === 'downloading'
       || j.status === 'preview'
-      || (j.status === 'queued' && phase !== 'staged-ready' && !meta.hasHandedOff)
+      || (j.status === 'queued' && phase !== 'staged-ready' && !meta.hasHandedOff && j._megaPreferRightWhileQueued !== true)
       || meta.allMegaStageError;
     if (isLeft) {
       allLeftJobIds.add(j.id);
@@ -4356,9 +4367,21 @@ function _partitionQueueJobsForMegaSplit(allJobs, visibleJobs) {
   }
 
   let totalLeftSpeedBps = 0;
+  const leftHostersByKey = new Map();
   for (const [key, bucket] of allLeftGroupBuckets.entries()) {
     const meta = megaGroupsMeta.get(key);
-    const resolved = _resolveMegaGroupMetrics(key, bucket, meta.hosters, meta.order);
+    const hosters = [];
+    const seen = new Set();
+    for (let i = 0; i < bucket.length; i++) {
+      const h = bucket[i].hoster;
+      if (h && !seen.has(h)) {
+        seen.add(h);
+        hosters.push(h);
+      }
+    }
+    const effectiveHosters = hosters.length > 0 ? hosters : meta.hosters;
+    leftHostersByKey.set(key, effectiveHosters);
+    const resolved = _resolveMegaGroupMetrics(key, bucket, effectiveHosters, meta.order);
     totalLeftSpeedBps += resolved.speedBps;
   }
 
@@ -4382,7 +4405,7 @@ function _partitionQueueJobsForMegaSplit(allJobs, visibleJobs) {
   const visibleLeftGroups = [];
   for (const [key, bucket] of visibleLeftBuckets.entries()) {
     const meta = megaGroupsMeta.get(key);
-    visibleLeftGroups.push(_resolveMegaGroupMetrics(key, bucket, meta.hosters, meta.order));
+    visibleLeftGroups.push(_resolveMegaGroupMetrics(key, bucket, leftHostersByKey.get(key) || meta.hosters, meta.order));
   }
   visibleLeftGroups.sort((a, b) => {
     const rankDiff = _getMegaGroupPhaseRank(a.phase) - _getMegaGroupPhaseRank(b.phase);
@@ -5429,6 +5452,7 @@ function _clearJobMegaRuntimeFields(job) {
   delete job.proxyPoolReady;
   delete job.distinctProxiesUsed;
   delete job.proxyAuthWarning;
+  delete job._megaPreferRightWhileQueued;
 }
 window._clearJobMegaRuntimeFields = _clearJobMegaRuntimeFields;
 
@@ -7318,8 +7342,10 @@ function applyAddJobsOutcome(jobs, result, options = {}) {
   restoreSourceCleanupStates(options.cleanupStates, cleanupRollbackJobs);
   restoreUploadJobStates(options.uploadStates || [], outcome.unconfirmedJobs);
   for (const job of [...outcome.addedJobs, ...outcome.alreadyJobs]) {
-    job.status = 'queued';
-    _touchJobRev(job);
+    if (!job.uploadId && isStartableQueueStatus(job.status)) {
+      job.status = 'queued';
+      _touchJobRev(job);
+    }
   }
   for (let index = 0; index < outcome.skippedJobs.length; index++) {
     const job = outcome.skippedJobs[index];
@@ -7381,6 +7407,7 @@ function startUpload(opts) {
       try {
         cleanupPreparation = prepareSourceCleanup(jobsToStart);
         jobsToStart.forEach(j => {
+          const preferRight = j._megaPreferRightWhileQueued === true || _shouldPreferRightOnRetry(j);
           j.status = 'queued';
           j.error = null;
           j.result = null;
@@ -7397,6 +7424,7 @@ function startUpload(opts) {
           j.maxAttempts = 0;
           j.remoteResume = null;
           _clearJobMegaRuntimeFields(j);
+          if (preferRight) j._megaPreferRightWhileQueued = true;
           _touchJobRev(j);
         });
         updateQueueActionButtons();
@@ -7527,11 +7555,13 @@ function startSelectedUpload(explicitJobs, options = {}) {
           const addRequest = createAddJobsRequest(addable);
           const cleanupPreparation = addRequest.cleanupPreparation;
           addable.forEach(j => {
+            const preferRight = j._megaPreferRightWhileQueued === true || _shouldPreferRightOnRetry(j);
             j.status = 'queued'; j.error = null; j.result = null;
             j.bytesUploaded = 0; j.speedKbs = 0; j.progress = 0; j.uploadId = null;
             j.statusDetail = null; j.accountId = null; j.failureDetails = null;
             j.attempt = 0; j.maxAttempts = 0; j.remoteResume = null;
             _clearJobMegaRuntimeFields(j);
+            if (preferRight) j._megaPreferRightWhileQueued = true;
             _touchJobRev(j);
           });
           renderQueueTable();
@@ -7653,6 +7683,7 @@ function startSelectedUpload(explicitJobs, options = {}) {
       try {
         cleanupPreparation = prepareSourceCleanup(jobsToStart);
         jobsToStart.forEach(j => {
+          const preferRight = j._megaPreferRightWhileQueued === true || _shouldPreferRightOnRetry(j);
           j.status = 'queued';
           j.error = null;
           j.result = null;
@@ -7667,6 +7698,7 @@ function startSelectedUpload(explicitJobs, options = {}) {
           j.maxAttempts = 0;
           j.remoteResume = null;
           _clearJobMegaRuntimeFields(j);
+          if (preferRight) j._megaPreferRightWhileQueued = true;
           _touchJobRev(j);
         });
         updateQueueActionButtons();
@@ -7917,6 +7949,7 @@ function _handleProgressImpl(data) {
     && (Boolean(incomingMegaPhase) || Boolean(data.megaStage) || Boolean(data.megaMode) || _isMegaStatusDetail(data.statusDetail))
   );
   if (isActiveMegaProgress) {
+    delete job._megaPreferRightWhileQueued;
     if (incomingMegaPhase) job.megaPhase = incomingMegaPhase;
     else delete job.megaPhase;
     if (typeof data.megaStage === 'string') job.megaStage = data.megaStage;
@@ -7965,8 +7998,12 @@ function _handleProgressImpl(data) {
   } else {
     _clearJobMegaRuntimeFields(job);
   }
-  if (data.status === 'error' && data.isMegaStageError === true) job.isMegaStageError = true;
-  else if (data.status !== 'error') delete job.isMegaStageError;
+  if (data.status === 'error') {
+    if (data.isMegaStageError === true) job.isMegaStageError = true;
+    else if (data.isMegaStageError === false) job.isMegaStageError = false;
+  } else {
+    delete job.isMegaStageError;
+  }
   if (Object.prototype.hasOwnProperty.call(data, 'remoteJobMeta')) {
     job.remoteResume = data.remoteJobMeta || null;
     persistableChanged = true;
@@ -8428,7 +8465,8 @@ async function retrySelectedJobs(explicitJobs = null) {
       _queueStructureRev++;
       remintedJobIds.push([j, prevId, nextId]);
     }
-    j.status = uploading ? 'queued' : 'preview';
+    const preferRight = _shouldPreferRightOnRetry(j);
+    j.status = 'queued';
     j.error = null;
     j.result = null;
     j.bytesUploaded = 0;
@@ -8444,6 +8482,7 @@ async function retrySelectedJobs(explicitJobs = null) {
     j.maxAttempts = 0;
     j.remoteResume = null;
     _clearJobMegaRuntimeFields(j);
+    if (preferRight) j._megaPreferRightWhileQueued = true;
     _touchJobRev(j);
     if (j.file && j.sourceType !== 'mega' && !String(j.file).startsWith('mega://') && !existingFilePaths.has(j.file)) {
       selectedFiles.push({ path: j.file, name: j.fileName, size: j.bytesTotal });
@@ -8672,6 +8711,7 @@ function applySummaryResults(summary) {
         }
       }
       if (!job) continue;
+      const prevMegaStageError = job.status === 'error' ? job.isMegaStageError : undefined;
       if (result.status === 'done') {
         job.status = 'done';
         job.result = {
@@ -8699,6 +8739,9 @@ function applySummaryResults(summary) {
         job.statusDetail = null;
       }
       _clearJobMegaRuntimeFields(job);
+      if (result.status === 'error' && typeof prevMegaStageError === 'boolean') {
+        job.isMegaStageError = prevMegaStageError;
+      }
       _touchJobRev(job);
       maybeAddSessionFile(job);
     }

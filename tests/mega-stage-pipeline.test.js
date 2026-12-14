@@ -1325,3 +1325,535 @@ test('UploadManager _planMegaTasks skips maxSizeMb-exceeding hosters so oversize
   assert.deepEqual([...mixedEntry.remainingHosters.keys()], ['vidmoly.me']);
   await coordinator.cleanupBatch();
 });
+
+test('MegaStageCoordinator in-batch preserveOnError retains failed staged files across multi-hoster completion and reuses without re-download', async (t) => {
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-stage-retain-inbatch-'));
+  t.after(async () => {
+    await MegaStageCoordinator.clearRetryCache(tempRoot);
+    await fsp.rm(tempRoot, { recursive: true, force: true });
+  });
+
+  const coordinator = new MegaStageCoordinator({
+    tempRoot,
+    batchId: 'batch-retain-1',
+    maxConcurrentFiles: 4,
+    maxDiskBytes: 1024 * 1024
+  });
+
+  const key = 'mega://file/RET1';
+  const meta = { nodeId: 'RET1', fileName: 'Episode01.mkv', fileSize: 256 };
+  coordinator.registerFilePlan(key, meta, ['vidmoly.me', 'voe.sx']);
+
+  let downloads = 0;
+  const downloadFn = async (destPath) => {
+    downloads += 1;
+    await fsp.writeFile(destPath, Buffer.alloc(256, 0x42));
+    return { filePath: destPath, fileSize: 256, fileName: meta.fileName };
+  };
+
+  const staged1 = await coordinator.acquireStagedFile(key, downloadFn, { hoster: 'vidmoly.me', leaseId: 'l-vm-1' });
+  const staged2 = await coordinator.acquireStagedFile(key, downloadFn, { hoster: 'voe.sx', leaseId: 'l-voe-1' });
+  assert.equal(downloads, 1);
+  assert.equal(staged1.filePath, staged2.filePath);
+
+  const vmFailRel = await coordinator.releaseHoster(key, 'vidmoly.me', { leaseId: 'l-vm-1', preserveOnError: true });
+  assert.equal(vmFailRel.deleted, false);
+  assert.equal(vmFailRel.remaining, 1);
+
+  const voeDoneRel = await coordinator.releaseHoster(key, 'voe.sx', { leaseId: 'l-voe-1', preserveOnError: false });
+  assert.equal(voeDoneRel.deleted, false);
+  assert.equal(voeDoneRel.retained, true);
+  assert.equal(voeDoneRel.remaining, 0);
+  assert.equal(fs.existsSync(staged1.filePath), true);
+  assert.equal(coordinator.getStagedIfReady(key), null);
+  assert.equal(coordinator.getStats().readyFiles, 0);
+  assert.equal(coordinator.getStats().retainedFiles, 1);
+  assert.equal(coordinator.getStats().retainedDiskBytes, 256);
+
+  coordinator.registerFilePlan(key, meta, ['vidmoly.me'], { allowRetry: true, autoPrefetch: false });
+  assert.equal(coordinator.getStats().readyFiles, 1);
+  assert.equal(coordinator.getStats().retainedFiles, 0);
+
+  const reused = await coordinator.acquireReadyIfVerified(key, { leaseId: 'l-vm-2' });
+  assert.ok(reused);
+  assert.equal(reused.filePath, staged1.filePath);
+  assert.equal(downloads, 1);
+
+  const vmRetryDone = await coordinator.releaseHoster(key, 'vidmoly.me', { leaseId: 'l-vm-2', preserveOnError: false });
+  assert.equal(vmRetryDone.deleted, true);
+  assert.equal(fs.existsSync(staged1.filePath), false);
+  assert.equal(coordinator.getStats().retainedFiles, 0);
+  assert.equal(coordinator.getStats().activeFiles, 0);
+
+  await coordinator.cleanupBatch();
+});
+
+test('MegaStageCoordinator evicts oldest retained entries (LRU) under slot pressure, disk pressure, and TTL expiry without deadlock', async (t) => {
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-stage-retain-lru-'));
+  t.after(async () => {
+    await MegaStageCoordinator.clearRetryCache(tempRoot);
+    await fsp.rm(tempRoot, { recursive: true, force: true });
+  });
+
+  const coordinator = new MegaStageCoordinator({
+    tempRoot,
+    batchId: 'batch-lru',
+    maxConcurrentFiles: 2,
+    maxDiskBytes: 600,
+    retainFailedTtlMs: 5000
+  });
+
+  const stageAndFail = async (id, size) => {
+    const key = `mega://file/${id}`;
+    const meta = { nodeId: id, fileName: `${id}.mkv`, fileSize: size };
+    coordinator.registerFilePlan(key, meta, ['vidmoly.me'], { autoPrefetch: false });
+    const staged = await coordinator.acquireStagedFile(key, async (destPath) => {
+      await fsp.writeFile(destPath, Buffer.alloc(size, 0x31));
+      return { filePath: destPath, fileSize: size, fileName: meta.fileName };
+    }, { hoster: 'vidmoly.me', leaseId: `lease-${id}` });
+    const rel = await coordinator.releaseHoster(key, 'vidmoly.me', { leaseId: `lease-${id}`, preserveOnError: true });
+    assert.equal(rel.retained, true);
+    return staged;
+  };
+
+  const s1 = await stageAndFail('LRU1', 250);
+  const s2 = await stageAndFail('LRU2', 250);
+  assert.equal(fs.existsSync(s1.filePath), true);
+  assert.equal(fs.existsSync(s2.filePath), true);
+  assert.equal(coordinator.getStats().retainedFiles, 2);
+
+  coordinator.registerFilePlan('mega://file/NEW1', { nodeId: 'NEW1', fileName: 'new1.mkv', fileSize: 250 }, ['vidmoly.me'], { autoPrefetch: false });
+  const sNew1 = await coordinator.acquireStagedFile('mega://file/NEW1', async (destPath) => {
+    await fsp.writeFile(destPath, Buffer.alloc(250, 0x32));
+    return { filePath: destPath, fileSize: 250, fileName: 'new1.mkv' };
+  }, { hoster: 'vidmoly.me', leaseId: 'lease-new1' });
+
+  assert.equal(fs.existsSync(s1.filePath), false);
+  assert.equal(fs.existsSync(s2.filePath), true);
+  assert.equal(fs.existsSync(sNew1.filePath), true);
+  assert.equal(coordinator.getStats().retainedFiles, 1);
+
+  coordinator.registerFilePlan('mega://file/BIG1', { nodeId: 'BIG1', fileName: 'big1.mkv', fileSize: 350 }, ['vidmoly.me'], { autoPrefetch: false });
+  const sBig = await coordinator.acquireStagedFile('mega://file/BIG1', async (destPath) => {
+    await fsp.writeFile(destPath, Buffer.alloc(350, 0x33));
+    return { filePath: destPath, fileSize: 350, fileName: 'big1.mkv' };
+  }, { hoster: 'vidmoly.me', leaseId: 'lease-big1' });
+
+  assert.equal(fs.existsSync(s2.filePath), false);
+  assert.equal(fs.existsSync(sBig.filePath), true);
+  assert.equal(coordinator.getStats().retainedFiles, 0);
+  await coordinator.cleanupBatch();
+
+  const ttlCoord = new MegaStageCoordinator({
+    tempRoot,
+    batchId: 'batch-ttl',
+    maxConcurrentFiles: 2,
+    maxDiskBytes: 1024,
+    retainFailedTtlMs: 60
+  });
+  ttlCoord.registerFilePlan('mega://file/TTL1', { nodeId: 'TTL1', fileName: 'ttl1.mkv', fileSize: 128 }, ['vidmoly.me'], { autoPrefetch: false });
+  const ttlStaged = await ttlCoord.acquireStagedFile('mega://file/TTL1', async (destPath) => {
+    await fsp.writeFile(destPath, Buffer.alloc(128, 0x34));
+    return { filePath: destPath, fileSize: 128, fileName: 'ttl1.mkv' };
+  }, { hoster: 'vidmoly.me', leaseId: 'lease-ttl1' });
+  await ttlCoord.releaseHoster('mega://file/TTL1', 'vidmoly.me', { leaseId: 'lease-ttl1', preserveOnError: true });
+  assert.equal(fs.existsSync(ttlStaged.filePath), true);
+
+  await waitForCondition(() => !fs.existsSync(ttlStaged.filePath) && ttlCoord.getStats().activeFiles === 0, 1500, 15);
+  assert.equal(ttlCoord.getStats().retainedFiles, 0);
+  assert.equal(ttlCoord.getStats().activeFiles, 0);
+  await ttlCoord.cleanupBatch();
+});
+
+test('MegaStageCoordinator cross-batch retry cache reuses failed files across batches, enforces disk cap, recovers missing files, and clears on abort or orphan cleanup', async (t) => {
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-stage-crossbatch-'));
+  t.after(async () => {
+    await MegaStageCoordinator.clearRetryCache(tempRoot);
+    await fsp.rm(tempRoot, { recursive: true, force: true });
+  });
+
+  const batch1 = new MegaStageCoordinator({
+    tempRoot,
+    batchId: 'batch-one',
+    maxConcurrentFiles: 4,
+    maxDiskBytes: 1000,
+    retainFailedTtlMs: 60_000
+  });
+
+  const k1 = 'mega://file/CB1';
+  const k2 = 'mega://file/CB2';
+  const m1 = { nodeId: 'CB1', fileName: 'Show.S01E01.mkv', fileSize: 300 };
+  const m2 = { nodeId: 'CB2', fileName: 'Show.S01E02.mkv', fileSize: 300 };
+  batch1.registerFilePlan(k1, m1, ['vidmoly.me'], { autoPrefetch: false });
+  batch1.registerFilePlan(k2, m2, ['vidmoly.me'], { autoPrefetch: false });
+
+  let downloads = 0;
+  const dlFn = async (destPath, ctx) => {
+    downloads += 1;
+    const size = Number(ctx && ctx.meta && ctx.meta.fileSize) || 300;
+    await fsp.writeFile(destPath, Buffer.alloc(size, 0x51));
+    return { filePath: destPath, fileSize: size, fileName: path.basename(destPath) };
+  };
+
+  await batch1.acquireStagedFile(k1, dlFn, { hoster: 'vidmoly.me', leaseId: 'b1-1' });
+  await batch1.acquireStagedFile(k2, dlFn, { hoster: 'vidmoly.me', leaseId: 'b1-2' });
+  assert.equal(downloads, 2);
+
+  await batch1.releaseHoster(k1, 'vidmoly.me', { leaseId: 'b1-1', preserveOnError: true });
+  await batch1.releaseHoster(k2, 'vidmoly.me', { leaseId: 'b1-2', preserveOnError: true });
+  await batch1.cleanupBatch({ preserveRetained: true });
+  assert.equal(fs.existsSync(batch1.batchDir), false);
+
+  const batch2 = new MegaStageCoordinator({
+    tempRoot,
+    batchId: 'batch-two',
+    maxConcurrentFiles: 1,
+    maxDiskBytes: 1000,
+    retainFailedTtlMs: 60_000
+  });
+
+  batch2.registerFilePlan(k1, m1, ['vidmoly.me'], { allowRetry: true, autoPrefetch: false });
+  batch2.registerFilePlan(k2, m2, ['vidmoly.me'], { allowRetry: true, autoPrefetch: false });
+  assert.equal(batch2.getStats().readyFiles, 1);
+
+  const b2Ready1 = await batch2.acquireReadyIfVerified(k1, { leaseId: 'b2-1' });
+  assert.ok(b2Ready1);
+  assert.equal(fs.existsSync(b2Ready1.filePath), true);
+  assert.ok(b2Ready1.filePath.length + 8 <= 248);
+  assert.equal(downloads, 2);
+
+  await batch2.releaseHoster(k1, 'vidmoly.me', { leaseId: 'b2-1', preserveOnError: false });
+  assert.equal(fs.existsSync(b2Ready1.filePath), false);
+
+  const b2Staged2 = await batch2.acquireStagedFile(k2, dlFn, { hoster: 'vidmoly.me', leaseId: 'b2-2', meta: m2 });
+  assert.ok(b2Staged2);
+  assert.equal(downloads, 2);
+
+  await fsp.unlink(b2Staged2.filePath);
+  await batch2.releaseHoster(k2, 'vidmoly.me', { leaseId: 'b2-2', preserveOnError: true });
+  await batch2.cleanupBatch({ preserveRetained: true });
+
+  const batch3 = new MegaStageCoordinator({
+    tempRoot,
+    batchId: 'batch-three',
+    maxConcurrentFiles: 2,
+    maxDiskBytes: 600,
+    retainFailedTtlMs: 60_000
+  });
+  batch3.registerFilePlan(k2, m2, ['vidmoly.me'], { allowRetry: true, autoPrefetch: false });
+  const redownloaded = await batch3.acquireStagedFile(k2, dlFn, { hoster: 'vidmoly.me', leaseId: 'b3-2', meta: m2 });
+  assert.equal(downloads, 3);
+  assert.equal(fs.existsSync(redownloaded.filePath), true);
+  await batch3.releaseHoster(k2, 'vidmoly.me', { leaseId: 'b3-2', preserveOnError: true });
+  await batch3.cleanupBatch({ preserveRetained: true });
+
+  const batch4 = new MegaStageCoordinator({
+    tempRoot,
+    batchId: 'batch-four',
+    maxConcurrentFiles: 2,
+    maxDiskBytes: 500,
+    retainFailedTtlMs: 60_000
+  });
+  const kOther = 'mega://file/OTHER1';
+  const mOther = { nodeId: 'OTHER1', fileName: 'Other.mkv', fileSize: 400 };
+  batch4.registerFilePlan(kOther, mOther, ['voe.sx'], { autoPrefetch: false });
+  const otherRes = await batch4.acquireStagedFile(kOther, dlFn, { hoster: 'voe.sx', leaseId: 'b4-1', meta: mOther });
+  assert.equal(fs.existsSync(otherRes.filePath), true);
+  assert.equal(downloads, 4);
+  await batch4.cleanupBatch({ preserveRetained: false, clearRetryCache: true });
+
+  const stageRoot = path.join(tempRoot, '.mhu-mega-stage');
+  assert.equal(fs.existsSync(stageRoot), false);
+});
+
+test('UploadManager end-to-end retains failed MEGA staged files for mid-batch addJobs retry and post-batch retry without MEGA re-download, and clears cache on cancel', async (t) => {
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-um-retain-e2e-'));
+  t.after(async () => {
+    await MegaStageCoordinator.clearRetryCache(tempRoot);
+    await fsp.rm(tempRoot, { recursive: true, force: true });
+  });
+
+  const downloadsByNode = new Map();
+  const downloadMegaFileToPath = async (meta, destPath) => {
+    downloadsByNode.set(meta.nodeId, (downloadsByNode.get(meta.nodeId) || 0) + 1);
+    const size = Number(meta.fileSize) || 512;
+    await fsp.writeFile(destPath, Buffer.alloc(size, 0x62));
+    return { filePath: destPath, fileSize: size, mode: 'hybrid', stage: 'hybrid' };
+  };
+
+  const makeTask = (jobId, nodeId, hoster) => ({
+    jobId,
+    hoster,
+    accountId: 'acc-1',
+    sourceType: 'mega',
+    file: `mega://file/${nodeId}`,
+    displayName: `${nodeId}.mkv`,
+    megaMeta: {
+      canonicalFileKey: `mega://file/${nodeId}`,
+      nodeId,
+      fileName: `${nodeId}.mkv`,
+      fileSize: 512,
+      sourceKind: 'file'
+    }
+  });
+
+  const holdGate = createDeferred();
+  const aSettled = createDeferred();
+  let aSettledCount = 0;
+  let aVmAttempts = 0;
+
+  const manager1 = new UploadManager(
+    {
+      'vidmoly.me': { parallelCount: 2, retries: 0 },
+      'voe.sx': { parallelCount: 2, retries: 0 }
+    },
+    {
+      mega: {
+        tempDir: tempRoot,
+        downloadMode: 'direct-only',
+        maxConcurrentFiles: 8,
+        maxActiveMegaDownloads: 2,
+        preferVoeNative: false,
+        byseViaVoeChain: false
+      }
+    },
+    {},
+    { downloadMegaFileToPath }
+  );
+
+  const m1Progress = [];
+  manager1.on('progress', (ev) => {
+    m1Progress.push(ev);
+    if ((ev.jobId === 'a-vm' || ev.jobId === 'a-voe') && (ev.status === 'done' || ev.status === 'error')) {
+      aSettledCount += 1;
+      if (aSettledCount === 2) aSettled.resolve();
+    }
+  });
+
+  manager1._executeUpload = async (task) => {
+    if (task.jobId === 'hold-1') {
+      await holdGate.promise;
+    }
+    if (task.jobId === 'a-vm') {
+      aVmAttempts += 1;
+      if (aVmAttempts === 1) {
+        const err = new Error('Upload zu vidmoly.me wurde nicht bestätigt');
+        err.hosterTransient = true;
+        throw err;
+      }
+    }
+    if (task.jobId === 'b-vm') {
+      const err = new Error('Upload zu vidmoly.me wurde nicht bestätigt');
+      err.hosterTransient = true;
+      throw err;
+    }
+    assert.equal(fs.existsSync(task.file), true);
+    return {
+      download_url: `https://${task.hoster}/w/${task.jobId}`,
+      embed_url: `https://${task.hoster}/e/${task.jobId}`,
+      file_code: task.jobId
+    };
+  };
+
+  const b1Promise = manager1.startBatch([
+    makeTask('hold-1', 'HOLD', 'voe.sx'),
+    makeTask('a-vm', 'EPA', 'vidmoly.me'),
+    makeTask('a-voe', 'EPA', 'voe.sx'),
+    makeTask('b-vm', 'EPB', 'vidmoly.me')
+  ]);
+
+  await aSettled.promise;
+  assert.equal(downloadsByNode.get('EPA'), 1);
+
+  const retryEventsStart = m1Progress.length;
+  const addRes = manager1.addJobs([makeTask('a-vm', 'EPA', 'vidmoly.me')]);
+  assert.equal(addRes.added, 1);
+
+  holdGate.resolve();
+  await b1Promise;
+
+  assert.equal(downloadsByNode.get('EPA'), 1);
+  assert.equal(downloadsByNode.get('EPB'), 1);
+  const midBatchRetryEvents = m1Progress.slice(retryEventsStart).filter(e => e.jobId === 'a-vm');
+  assert.equal(midBatchRetryEvents.some(e => e.megaPhase === 'downloading'), false);
+  assert.equal(midBatchRetryEvents.some(e => e.status === 'done'), true);
+
+  const manager2 = new UploadManager(
+    { 'vidmoly.me': { parallelCount: 2, retries: 0 } },
+    {
+      mega: {
+        tempDir: tempRoot,
+        downloadMode: 'direct-only',
+        maxConcurrentFiles: 8,
+        maxActiveMegaDownloads: 2,
+        preferVoeNative: false,
+        byseViaVoeChain: false
+      }
+    },
+    {},
+    { downloadMegaFileToPath }
+  );
+
+  const m2Progress = [];
+  manager2.on('progress', (ev) => m2Progress.push(ev));
+  manager2._executeUpload = async (task) => {
+    assert.equal(fs.existsSync(task.file), true);
+    return {
+      download_url: `https://${task.hoster}/w/${task.jobId}`,
+      embed_url: `https://${task.hoster}/e/${task.jobId}`,
+      file_code: task.jobId
+    };
+  };
+
+  let m2Summary = null;
+  manager2.once('batch-done', (s) => { m2Summary = s; });
+  await manager2.startBatch([makeTask('b-vm', 'EPB', 'vidmoly.me')]);
+
+  assert.equal(downloadsByNode.get('EPB'), 1);
+  assert.equal(m2Summary.succeeded, 1);
+  assert.equal(m2Summary.failed, 0);
+  assert.equal(m2Progress.some(e => e.jobId === 'b-vm' && e.megaPhase === 'downloading'), false);
+  assert.equal(m2Progress.some(e => e.jobId === 'b-vm' && e.megaPhase === 'staged-ready'), true);
+  assert.equal(fs.existsSync(path.join(tempRoot, '.mhu-mega-stage')), false);
+
+  const manager3 = new UploadManager(
+    { 'vidmoly.me': { parallelCount: 1, retries: 0 } },
+    { mega: { tempDir: tempRoot, downloadMode: 'direct-only', preferVoeNative: false, byseViaVoeChain: false } },
+    {},
+    { downloadMegaFileToPath }
+  );
+  manager3._executeUpload = async () => {
+    const err = new Error('Upload zu vidmoly.me wurde nicht bestätigt');
+    err.hosterTransient = true;
+    throw err;
+  };
+  await manager3.startBatch([makeTask('c-vm', 'EPC', 'vidmoly.me')]);
+  assert.equal(fs.existsSync(path.join(tempRoot, '.mhu-mega-stage', 'rc')), true);
+
+  const cancelStarted = createDeferred();
+  const manager4 = new UploadManager(
+    { 'voe.sx': { parallelCount: 1, retries: 0 } },
+    { mega: { tempDir: tempRoot, downloadMode: 'direct-only', preferVoeNative: false, byseViaVoeChain: false } },
+    {},
+    {
+      downloadMegaFileToPath: async (_meta, _destPath, opts) => {
+        cancelStarted.resolve();
+        await new Promise((_, reject) => {
+          opts.signal.addEventListener('abort', () => {
+            const err = new Error('Aborted');
+            err.name = 'AbortError';
+            reject(err);
+          }, { once: true });
+        });
+      }
+    }
+  );
+  const b4Promise = manager4.startBatch([makeTask('d-voe', 'EPD', 'voe.sx')]);
+  await cancelStarted.promise;
+  manager4.cancel();
+  await b4Promise;
+  assert.equal(fs.existsSync(path.join(tempRoot, '.mhu-mega-stage')), false);
+});
+
+test('MegaStageCoordinator delayed retry-cache claim above half maxDiskBytes avoids self-deadlock and preserves healthy neighbor cache entries', async (t) => {
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-stage-selfbudget-'));
+  t.after(async () => {
+    await MegaStageCoordinator.clearRetryCache(tempRoot);
+    await fsp.rm(tempRoot, { recursive: true, force: true });
+  });
+
+  const k1 = 'mega://file/D1';
+  const k2 = 'mega://file/D2';
+  const k3 = 'mega://file/D3';
+  const m1 = { nodeId: 'D1', fileName: 'd1.mkv', fileSize: 200 };
+  const m2 = { nodeId: 'D2', fileName: 'd2.mkv', fileSize: 600 };
+  const m3 = { nodeId: 'D3', fileName: 'd3.mkv', fileSize: 200 };
+
+  let downloads = 0;
+  const dlFn = async (destPath, ctx) => {
+    downloads += 1;
+    const size = Number(ctx && ctx.meta && ctx.meta.fileSize) || 200;
+    await fsp.writeFile(destPath, Buffer.alloc(size, 0x77));
+    return { filePath: destPath, fileSize: size, fileName: path.basename(destPath) };
+  };
+
+  const batch1 = new MegaStageCoordinator({
+    tempRoot,
+    batchId: 'self-batch-1',
+    maxConcurrentFiles: 3,
+    maxDiskBytes: 1000,
+    retainFailedTtlMs: 60_000
+  });
+  batch1.registerFilePlan(k1, m1, ['vidmoly.me'], { autoPrefetch: false });
+  batch1.registerFilePlan(k2, m2, ['vidmoly.me'], { autoPrefetch: false });
+  batch1.registerFilePlan(k3, m3, ['vidmoly.me'], { autoPrefetch: false });
+
+  await batch1.acquireStagedFile(k1, dlFn, { hoster: 'vidmoly.me', leaseId: 'l1' });
+  await batch1.acquireStagedFile(k2, dlFn, { hoster: 'vidmoly.me', leaseId: 'l2' });
+  await batch1.acquireStagedFile(k3, dlFn, { hoster: 'vidmoly.me', leaseId: 'l3' });
+  assert.equal(downloads, 3);
+
+  await batch1.releaseHoster(k1, 'vidmoly.me', { leaseId: 'l1', preserveOnError: true });
+  await batch1.releaseHoster(k2, 'vidmoly.me', { leaseId: 'l2', preserveOnError: true });
+  await batch1.releaseHoster(k3, 'vidmoly.me', { leaseId: 'l3', preserveOnError: true });
+  await batch1.cleanupBatch({ preserveRetained: true });
+
+  const batch2 = new MegaStageCoordinator({
+    tempRoot,
+    batchId: 'self-batch-2',
+    maxConcurrentFiles: 1,
+    maxDiskBytes: 1000,
+    retainFailedTtlMs: 60_000
+  });
+  batch2.registerFilePlan(k1, m1, ['vidmoly.me'], { allowRetry: true, autoPrefetch: false });
+  batch2.registerFilePlan(k2, m2, ['vidmoly.me'], { allowRetry: true, autoPrefetch: false });
+  batch2.registerFilePlan(k3, m3, ['vidmoly.me'], { allowRetry: true, autoPrefetch: false });
+
+  const s1 = await batch2.acquireReadyIfVerified(k1, { leaseId: 'b2-l1' });
+  assert.ok(s1);
+  await batch2.releaseHoster(k1, 'vidmoly.me', { leaseId: 'b2-l1', preserveOnError: false });
+
+  const s2 = await batch2.acquireStagedFile(k2, dlFn, { hoster: 'vidmoly.me', leaseId: 'b2-l2', meta: m2 });
+  assert.ok(s2);
+  assert.equal(fs.existsSync(s2.filePath), true);
+  assert.equal(downloads, 3);
+  await batch2.releaseHoster(k2, 'vidmoly.me', { leaseId: 'b2-l2', preserveOnError: false });
+
+  const s3 = await batch2.acquireStagedFile(k3, dlFn, { hoster: 'vidmoly.me', leaseId: 'b2-l3', meta: m3 });
+  assert.ok(s3);
+  assert.equal(fs.existsSync(s3.filePath), true);
+  assert.equal(downloads, 3);
+  await batch2.releaseHoster(k3, 'vidmoly.me', { leaseId: 'b2-l3', preserveOnError: false });
+  await batch2.cleanupBatch({ preserveRetained: true });
+
+  const batchA = new MegaStageCoordinator({
+    tempRoot,
+    batchId: 'overwrite-a',
+    maxConcurrentFiles: 2,
+    maxDiskBytes: 1000,
+    retainFailedTtlMs: 60_000
+  });
+  batchA.registerFilePlan(k1, m1, ['vidmoly.me'], { autoPrefetch: false });
+  await batchA.acquireStagedFile(k1, dlFn, { hoster: 'vidmoly.me', leaseId: 'oa-1' });
+  await batchA.releaseHoster(k1, 'vidmoly.me', { leaseId: 'oa-1', preserveOnError: true });
+  await batchA.cleanupBatch({ preserveRetained: true });
+  const rcDir = path.join(tempRoot, '.mhu-mega-stage', 'rc');
+  const firstRcDirs = await fsp.readdir(rcDir);
+  assert.equal(firstRcDirs.length, 1);
+
+  const batchB = new MegaStageCoordinator({
+    tempRoot,
+    batchId: 'overwrite-b',
+    maxConcurrentFiles: 2,
+    maxDiskBytes: 1000,
+    retainFailedTtlMs: 60_000
+  });
+  const m1New = { nodeId: 'D1', fileName: 'd1.mkv', fileSize: 250 };
+  batchB.registerFilePlan(k1, m1New, ['vidmoly.me'], { allowRetry: true, autoPrefetch: false });
+  await batchB.acquireStagedFile(k1, dlFn, { hoster: 'vidmoly.me', leaseId: 'ob-1', meta: m1New });
+  await batchB.releaseHoster(k1, 'vidmoly.me', { leaseId: 'ob-1', preserveOnError: true });
+  await batchB.cleanupBatch({ preserveRetained: true });
+  const secondRcDirs = await fsp.readdir(rcDir);
+  assert.equal(secondRcDirs.length, 1);
+  assert.notEqual(secondRcDirs[0], firstRcDirs[0]);
+});

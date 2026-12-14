@@ -155,6 +155,7 @@ const sourceFiles = [
   'tests/mega-proxy-swarm-bundling.test.js',
   'tests/mega-smart-proxy-turbo.test.js',
   'tests/mega-stage-pipeline.test.js',
+  'tests/mega-twin-table-ui.test.js',
   'tests/mega-upload-parity.test.js',
   'tests/qa-storage-infra.test.js',
   'tests/renderer-mega-status.test.js',
