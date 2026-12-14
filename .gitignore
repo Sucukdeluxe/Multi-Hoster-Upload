@@ -3,6 +3,8 @@ node_modules/
 /services/backup-api/test/
 /cloud-log-sync/
 PROJECT_MEMORY.md
+.env
+.env.*
 .dev-runner.lock
 release/
 .artifacts/
@@ -43,6 +45,9 @@ mcp-disabled.marker
 !/tests/doodstream-api-turbo.test.js
 !/tests/full-app-stability-simulation.test.js
 !/tests/hosters-hardening.test.js
+!/tests/log-audit-main-store-regression.test.js
+!/tests/log-audit-renderer-regression.test.js
+!/tests/log-audit-uploaders-regression.test.js
 !/tests/mass-upload-resilience.test.js
 !/tests/mega-account-failover.test.js
 !/tests/mega-downloader-resilience.test.js

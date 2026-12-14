@@ -542,7 +542,7 @@ function reconfigureCloudDropBridge() {
 }
 
 function getCloudDropBridgeAvailableHosters(cfg) {
-  const pools = buildAccountPools(cfg || configStore.load());
+  const pools = buildAccountPools(cfg || { hosters: configStore.getHosters() });
   const poolKeys = Object.keys(pools).filter(h => h !== 'clouddrop.cc');
   const ordered = CLOUDDROP_BRIDGE_HOSTER_ORDER.filter(h => poolKeys.includes(h));
   for (const h of poolKeys) {
@@ -552,9 +552,9 @@ function getCloudDropBridgeAvailableHosters(cfg) {
 }
 
 function getCloudDropBridgeSettings(cfg) {
-  const loaded = cfg || configStore.load();
-  const mega = loaded.globalSettings?.mega;
-  const raw = mega && typeof mega === 'object' ? mega.cloudDropBridge : null;
+  const raw = cfg
+    ? (cfg.globalSettings?.mega && typeof cfg.globalSettings.mega === 'object' ? cfg.globalSettings.mega.cloudDropBridge : null)
+    : configStore.getCloudDropBridgeSettings();
   const rawBaseUrl = typeof raw?.baseUrl === 'string' ? raw.baseUrl : '';
   const normalized = normalizeCloudDropBridgeSettings(raw || {});
   const fallbackName = String(os.hostname() || '').trim().slice(0, 64) || 'MHU-Client';
@@ -569,9 +569,9 @@ function getCloudDropBridgeSettings(cfg) {
 }
 
 function buildCloudDropBridgeHostersState(cfg) {
-  const loaded = cfg || configStore.load();
-  const activeHosters = getCloudDropBridgeAvailableHosters(loaded);
-  const bridge = getCloudDropBridgeSettings(loaded);
+  const snapshot = cfg ? null : configStore.getCloudDropBridgeSnapshot();
+  const activeHosters = getCloudDropBridgeAvailableHosters(cfg || { hosters: snapshot.hosters });
+  const bridge = getCloudDropBridgeSettings(cfg || { globalSettings: { mega: { cloudDropBridge: snapshot.cloudDropBridge } } });
   const selectedHosters = resolveBridgeSelectedHosters(bridge.hosters, activeHosters);
   const hosterLabels = buildBridgeHosterLabels(activeHosters);
   const status = typeof cloudDropBridge !== 'undefined' && cloudDropBridge ? cloudDropBridge.getStatus() : null;
@@ -2644,16 +2644,21 @@ function getAllLogPaths() {
   };
 }
 
+function sanitizeSingleLogLine(value) {
+  return String(value ?? '').replace(/[\r\n\u2028\u2029]+/g, ' ').trimEnd();
+}
+
 function rotLog(msg, ts) {
   try {
     const iso = new Date(ts || Date.now()).toISOString();
-    const line = `[${iso}] ${msg}\n`;
+    const safeMsg = sanitizeSingleLogLine(msg);
+    const line = `[${iso}] ${safeMsg}\n`;
     _rotLogBuffer.push(line);
     if (!_rotLogFlushTimer) {
       _rotLogFlushTimer = setTimeout(() => { _rotLogFlushTimer = null; _flushRotLog(); }, 500);
       _rotLogFlushTimer.unref?.();
     }
-    _debugLogBuffer.push(`[${iso}] [ROT] ${msg}\n`);
+    _debugLogBuffer.push(`[${iso}] [ROT] ${safeMsg}\n`);
     if (!_debugLogFlushTimer) {
       _debugLogFlushTimer = setTimeout(() => { _debugLogFlushTimer = null; _flushDebugLog(); }, 500);
       _debugLogFlushTimer.unref?.();
@@ -3539,6 +3544,54 @@ const _automationCompletionRemovalBatcher = createAutomationCompletionRemovalBat
     debugLog(`clearAutomationCompletions failed: ${err && err.message ? err.message : err}`);
   }
 });
+
+let _automationCompletionPruneStartupTimer = null;
+let _automationCompletionPruneInterval = null;
+
+function clearAutomationCompletionPruneTimers() {
+  if (_automationCompletionPruneStartupTimer) {
+    clearTimeout(_automationCompletionPruneStartupTimer);
+    _automationCompletionPruneStartupTimer = null;
+  }
+  if (_automationCompletionPruneInterval) {
+    clearInterval(_automationCompletionPruneInterval);
+    _automationCompletionPruneInterval = null;
+  }
+}
+
+async function runAutomationCompletionPrune() {
+  if (quitTeardownStarted || closeFlushRequested) return null;
+  if (typeof configStore.pruneMissingAutomationCompletions !== 'function') return null;
+  try {
+    const folderSettings = configStore.getGlobalSetting('folderMonitor') || {};
+    const result = await configStore.pruneMissingAutomationCompletions({
+      watchFolderPath: typeof folderSettings.folderPath === 'string' ? folderSettings.folderPath : '',
+      watchFolderRecursive: folderSettings.recursive === true,
+      isActivePath: hasActiveLocalUploadPath,
+      signal: _quitAbortController.signal
+    });
+    if (result && result.removed > 0) {
+      debugLog(`automation-completions prune: removed=${result.removed} remaining=${result.remaining} checkedPaths=${result.checkedPaths}`);
+    }
+    return result;
+  } catch (error) {
+    debugLog(`automation-completions prune failed: ${error && error.message ? error.message : error}`);
+    return null;
+  }
+}
+
+function startAutomationCompletionPruneScheduler() {
+  clearAutomationCompletionPruneTimers();
+  _automationCompletionPruneStartupTimer = setTimeout(() => {
+    _automationCompletionPruneStartupTimer = null;
+    void runAutomationCompletionPrune();
+  }, 15000);
+  _automationCompletionPruneStartupTimer.unref?.();
+  _automationCompletionPruneInterval = setInterval(() => {
+    void runAutomationCompletionPrune();
+  }, 6 * 60 * 60 * 1000);
+  _automationCompletionPruneInterval.unref?.();
+}
 
 async function appendUploadAuditLine(line, label) {
   return _uploadAuditWriter.append(line, label);
@@ -4868,6 +4921,7 @@ app.whenReady().then(async () => {
   void runAutomaticUpdateCheck(true);
   updateCheckInterval = setInterval(() => { void runAutomaticUpdateCheck(true); }, 5 * 60 * 1000);
   updateCheckInterval.unref?.();
+  startAutomationCompletionPruneScheduler();
   try {
     screen?.on?.('display-metrics-changed', handleDisplayMetricsChange);
     screen?.on?.('display-removed', handleDisplayMetricsChange);
@@ -4922,6 +4976,7 @@ app.on('will-quit', () => {
   if (quitTeardownStarted) return;
   quitTeardownStarted = true;
   clearPendingSelfHealTimer();
+  clearAutomationCompletionPruneTimers();
   void _automationCompletionRemovalBatcher.flush();
   try { _quitAbortController.abort(); } catch {}
   clearShutdownTimer();
@@ -6237,10 +6292,10 @@ ipcMain.handle('start-upload', async (_event, payload) => {
           let sv;
           try { sv = typeof v === 'string' ? v : JSON.stringify(v); }
           catch { sv = '<unserializable>'; }
-          return `${k}=${sv}`;
+          return `${sanitizeSingleLogLine(k)}=${sanitizeSingleLogLine(sv)}`;
         })
         .join(' ');
-      rotLog(`[${event}] ${pairs}`, ts);
+      rotLog(`[${sanitizeSingleLogLine(event)}] ${pairs}`, ts);
       if (entry.jobId) {
         _appendJobLog(entry.jobId, { ts: ts || Date.now(), kind: 'rot', event, ...rest });
       }
@@ -7044,11 +7099,8 @@ function _invalidateUploadLogEvidenceCache() {
   _uploadLogEvidenceGeneration++;
 }
 
-async function _scanOwnUploadLog() {
+async function _collectOwnUploadLogFileInfos() {
   const MAX_FILES = 256;
-  const MAX_ENTRIES = 250000;
-  const MAX_BYTES = 256 * 1024 * 1024;
-  const entries = new Map();
   const basePath = getBaseLogFilePath();
   const dir = path.dirname(basePath);
   const ext = path.extname(basePath);
@@ -7103,7 +7155,14 @@ async function _scanOwnUploadLog() {
     debugLog(`upload-log scan: capping ${fileInfos.length} managed log files to newest ${MAX_FILES}`);
     selectedFiles = fileInfos.slice(0, MAX_FILES);
   }
+  const signature = selectedFiles.map(info => `${info.path}\u0000${info.mtimeMs}\u0000${info.size}`).join('\n');
+  return { selectedFiles, signature };
+}
 
+async function _scanOwnUploadLogFiles(selectedFiles) {
+  const MAX_ENTRIES = 250000;
+  const MAX_BYTES = 256 * 1024 * 1024;
+  const entries = new Map();
   let actualBytes = 0;
   let reachedCap = false;
   for (const fileInfo of selectedFiles) {
@@ -7149,16 +7208,23 @@ async function _scanOwnUploadLog() {
 }
 
 async function _getCachedOwnUploadLog() {
-  const now = Date.now();
-  if (_uploadLogEvidenceCache?.expiresAt > now) return _uploadLogEvidenceCache.entries;
   const generation = _uploadLogEvidenceGeneration;
   if (_uploadLogEvidenceInFlight?.generation === generation) return _uploadLogEvidenceInFlight.promise;
-  const pending = _scanOwnUploadLog().then(entries => {
+  const pending = (async () => {
+    const { selectedFiles, signature } = await _collectOwnUploadLogFileInfos();
+    if (
+      generation === _uploadLogEvidenceGeneration
+      && _uploadLogEvidenceCache
+      && _uploadLogEvidenceCache.signature === signature
+    ) {
+      return _uploadLogEvidenceCache.entries;
+    }
+    const entries = await _scanOwnUploadLogFiles(selectedFiles);
     if (generation === _uploadLogEvidenceGeneration) {
-      _uploadLogEvidenceCache = { entries, expiresAt: Date.now() + 5000 };
+      _uploadLogEvidenceCache = { entries, signature };
     }
     return entries;
-  });
+  })();
   const inFlight = { generation, promise: pending };
   _uploadLogEvidenceInFlight = inFlight;
   try {
@@ -7972,6 +8038,26 @@ async function validateUploadLogPath(filePath) {
   }
 }
 
+function arePlainConfigValuesEqual(left, right) {
+  if (left === right || (Number.isNaN(left) && Number.isNaN(right))) return true;
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') return false;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i += 1) {
+      if (!arePlainConfigValuesEqual(left[i], right[i])) return false;
+    }
+    return true;
+  }
+  const leftKeys = Object.keys(left).filter(key => left[key] !== undefined);
+  const rightKeys = Object.keys(right).filter(key => right[key] !== undefined);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (!Object.prototype.hasOwnProperty.call(right, key)) return false;
+    if (!arePlainConfigValuesEqual(left[key], right[key])) return false;
+  }
+  return true;
+}
+
 ipcMain.handle('save-global-settings', async (_event, globalSettings) => {
   assertConfigWriteAllowed();
   if (globalSettings !== undefined && !isPlainObject(globalSettings)) {
@@ -8001,13 +8087,14 @@ ipcMain.handle('save-global-settings', async (_event, globalSettings) => {
     }
   }
   let prevMega = null;
+  let changed = false;
   await configStore.updateGlobalSettings((currentGlobalSettings) => {
     prevMega = currentGlobalSettings.mega ? { ...currentGlobalSettings.mega } : null;
     const currentFolderMonitor = currentGlobalSettings.folderMonitor || {};
     const incomingFolderMonitor = incomingSnapshot.folderMonitor || {};
     const preparedMega = prepareIncomingMegaSettings(incomingSnapshot.mega, currentGlobalSettings.mega);
     const nextMega = configStore._normalizeMegaSettings(preparedMega, currentGlobalSettings.mega);
-    return {
+    const candidateGlobal = {
       ...currentGlobalSettings,
       ...incomingSnapshot,
       speedUnits: 'decimal',
@@ -8024,8 +8111,23 @@ ipcMain.handle('save-global-settings', async (_event, globalSettings) => {
         pausedAt: currentFolderMonitor.pausedAt ?? null
       }
     };
-  });
-  const nextGlobal = configStore.load().globalSettings;
+    const normalizedCurrent = configStore._normalizeConfigWithMeta({
+      globalSettings: { ...currentGlobalSettings, pendingQueue: null }
+    }).config.globalSettings;
+    const normalizedCandidate = configStore._normalizeConfigWithMeta({
+      globalSettings: { ...candidateGlobal, pendingQueue: null }
+    }).config.globalSettings;
+    if (arePlainConfigValuesEqual(normalizedCurrent, normalizedCandidate)) {
+      changed = false;
+      return null;
+    }
+    changed = true;
+    return candidateGlobal;
+  }, { skipPendingQueue: true });
+  if (!changed) {
+    return true;
+  }
+  const nextGlobal = configStore.getGlobalSettingsSnapshot();
   _invalidateLogSettings(nextGlobal);
   notifyUploadManagerMegaSettingsChanged(prevMega, nextGlobal);
   reconfigureCloudDropBridge();
@@ -8135,7 +8237,7 @@ async function withAutomationStatusSuppressed(operation) {
 }
 
 function automationStatusSnapshot() {
-  const settings = configStore.load().globalSettings?.folderMonitor || {};
+  const settings = configStore.getGlobalSetting('folderMonitor') || {};
   const normalized = normalizeAutomationSettings(settings);
   return Object.freeze({
     ...folderMonitor.status(),
@@ -8256,7 +8358,7 @@ async function runCompletedOrphanSelfHeal() {
     _pendingSelfHealCandidates.clear();
     return;
   }
-  const folderSettings = configStore.load().globalSettings?.folderMonitor || {};
+  const folderSettings = configStore.getGlobalSetting('folderMonitor') || {};
   const requiredHosters = [...new Set(
     (Array.isArray(folderSettings.hosters) ? folderSettings.hosters : [])
       .map(value => String(value || '').trim().toLowerCase())
@@ -8271,7 +8373,7 @@ async function runCompletedOrphanSelfHeal() {
   _selfHealRunning = true;
   _lastSelfHealAt = Date.now();
   try {
-    const completionRows = await configStore.loadAutomationCompletions();
+    const completionRows = await configStore.loadAutomationCompletions({ clone: false });
     const completedHostersByPath = new Map();
     for (const row of Array.isArray(completionRows) ? completionRows : []) {
       if (!row || typeof row.path !== 'string' || typeof row.hoster !== 'string') continue;
@@ -8392,7 +8494,7 @@ function deferFolderMonitorStartupReconcile(monitorGeneration) {
 async function startFolderMonitor(settings, options = {}) {
   try {
     const monitorGeneration = invalidateFolderMonitorLifecycle();
-    const persisted = configStore.load().globalSettings?.folderMonitor || {};
+    const persisted = configStore.getGlobalSetting('folderMonitor') || {};
     const normalized = normalizeAutomationSettings(settings);
     const effectiveSettings = {
       ...settings,
@@ -8450,7 +8552,7 @@ ipcMain.handle('automation:get-status', () => {
 });
 
 ipcMain.handle('automation:get-completions', () => {
-  return configStore.loadAutomationCompletions();
+  return configStore.loadAutomationCompletions({ clone: false });
 });
 
 ipcMain.handle('automation:record-completions', async (_event, entries) => {
@@ -8550,7 +8652,7 @@ ipcMain.handle('automation:resume', () => {
 });
 
 ipcMain.handle('folder-monitor:test-scan', () => {
-  return folderMonitor.testScan(configStore.load().globalSettings?.folderMonitor || {});
+  return folderMonitor.testScan(configStore.getGlobalSetting('folderMonitor') || {});
 });
 
 ipcMain.handle('folder-monitor:reconcile', () => {
