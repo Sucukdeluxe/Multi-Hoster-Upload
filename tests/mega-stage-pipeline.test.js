@@ -553,7 +553,7 @@ test('cleanupBatch returns within bounded timeout even when a download ignores a
   hangGate.resolve();
 });
 
-test('ConfigStore sets new mega defaults, clamps maxActiveMegaDownloads 1..4, and preserves _cacheKey across _atomicWrite', async (t) => {
+test('ConfigStore sets new mega defaults, clamps maxActiveMegaDownloads 1..12 and maxConcurrentFiles 1..100, and preserves _cacheKey across _atomicWrite', async (t) => {
   const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-config-cache-'));
   t.after(async () => {
     await fsp.rm(tempRoot, { recursive: true, force: true });
@@ -574,10 +574,10 @@ test('ConfigStore sets new mega defaults, clamps maxActiveMegaDownloads 1..4, an
   assert.equal(initial.globalSettings.mega.maxDiskGb, 80);
   assert.equal(initial.globalSettings.mega.maxActiveMegaDownloads, 2);
 
-  await store.saveMegaSettings({ maxActiveMegaDownloads: 99, maxConcurrentFiles: 30, maxDiskGb: 500 });
+  await store.saveMegaSettings({ maxActiveMegaDownloads: 99, maxConcurrentFiles: 150, maxDiskGb: 500 });
   const afterClampHigh = store.load();
-  assert.equal(afterClampHigh.globalSettings.mega.maxActiveMegaDownloads, 4);
-  assert.equal(afterClampHigh.globalSettings.mega.maxConcurrentFiles, 25);
+  assert.equal(afterClampHigh.globalSettings.mega.maxActiveMegaDownloads, 12);
+  assert.equal(afterClampHigh.globalSettings.mega.maxConcurrentFiles, 100);
   assert.equal(afterClampHigh.globalSettings.mega.maxDiskGb, 250);
 
   await store.saveMegaSettings({ maxActiveMegaDownloads: 0 });
@@ -1177,4 +1177,151 @@ test('resolveMegaMetadata rejects wrong folder key and 32-byte file key on folde
     })
   });
   assert.deepEqual(emptyFolderRes, []);
+});
+
+test('MegaStageCoordinator supports 6 parallel MEGA downloads and 40 concurrent stage files with accurate stage-slot waitReason', async (t) => {
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-stage-6x40-'));
+  t.after(async () => {
+    await fsp.rm(tempRoot, { recursive: true, force: true });
+  });
+
+  const coordinator = new MegaStageCoordinator({
+    tempRoot,
+    batchId: 'batch-6x40',
+    maxConcurrentFiles: 40,
+    maxActiveMegaDownloads: 6,
+    maxDiskBytes: 150 * 1024 ** 3
+  });
+  assert.equal(coordinator.maxConcurrentFiles, 40);
+  assert.equal(coordinator.maxActiveMegaDownloads, 6);
+
+  const activeNow = new Set();
+  let peakDownloads = 0;
+  const gates = new Map();
+
+  coordinator.setDownloadFactory(async (meta, ctx) => {
+    activeNow.add(meta.nodeId);
+    peakDownloads = Math.max(peakDownloads, activeNow.size);
+    const gate = createDeferred();
+    gates.set(meta.nodeId, gate);
+    await gate.promise;
+    activeNow.delete(meta.nodeId);
+    await fsp.writeFile(ctx.destPath, Buffer.alloc(64, 1));
+    return { filePath: ctx.destPath, fileSize: 64, fileName: meta.fileName };
+  });
+
+  for (let i = 1; i <= 10; i += 1) {
+    coordinator.registerFilePlan(
+      `mega://file/PAR${i}`,
+      { nodeId: `PAR${i}`, fileName: `ep-${i}.mkv`, fileSize: 64 },
+      ['vidmoly.me'],
+      { autoPrefetch: false }
+    );
+  }
+  const started = coordinator.kickPrefetch();
+  assert.equal(started, 6);
+  await waitForCondition(() => gates.size === 6);
+  assert.equal(peakDownloads, 6);
+
+  for (let i = 1; i <= 6; i += 1) {
+    gates.get(`PAR${i}`).resolve();
+  }
+  await waitForCondition(() => gates.size === 10);
+  for (let i = 7; i <= 10; i += 1) {
+    gates.get(`PAR${i}`).resolve();
+  }
+  await waitForCondition(() => coordinator.getStats().readyFiles === 10);
+
+  coordinator.updateLimits({ maxConcurrentFiles: 10 });
+  coordinator.registerFilePlan(
+    'mega://file/PAR11',
+    { nodeId: 'PAR11', fileName: 'ep-11.mkv', fileSize: 64 },
+    ['vidmoly.me'],
+    { autoPrefetch: false }
+  );
+  const snapshots = [];
+  const p11 = coordinator.acquireStagedFile('mega://file/PAR11', null, {
+    hoster: 'vidmoly.me',
+    onProgress: (snap) => snapshots.push(snap)
+  });
+  await waitForCondition(() => snapshots.some(s => s && s.waitReason === 'stage-slot'));
+  await coordinator.releaseHoster('mega://file/PAR1', 'vidmoly.me');
+  await waitForCondition(() => gates.has('PAR11'));
+  gates.get('PAR11').resolve();
+  await p11;
+  await coordinator.cleanupBatch();
+});
+
+test('UploadManager _planMegaTasks skips maxSizeMb-exceeding hosters so oversized files are not downloaded for skipped-only batches', async (t) => {
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-maxsize-plan-'));
+  t.after(async () => {
+    await fsp.rm(tempRoot, { recursive: true, force: true });
+  });
+
+  const downloadedKeys = [];
+  const coordinator = new MegaStageCoordinator({
+    tempRoot,
+    batchId: 'batch-maxsize',
+    maxConcurrentFiles: 12,
+    maxActiveMegaDownloads: 4,
+    maxDiskBytes: 50 * 1024 ** 3
+  });
+
+  const um = new UploadManager(
+    {
+      'doodstream.com': { parallelCount: 4, maxSizeMb: 5120, retries: 0 },
+      'vidmoly.me': { parallelCount: 4, maxSizeMb: 0, retries: 0 }
+    },
+    {
+      mega: {
+        maxConcurrentFiles: 12,
+        maxActiveMegaDownloads: 4,
+        maxDiskGb: 50,
+        downloadMode: 'direct-only',
+        preferVoeNative: false,
+        byseViaVoeChain: false
+      }
+    },
+    {},
+    {
+      megaStageCoordinator: coordinator,
+      downloadMegaFileToPath: async (meta, opts) => {
+        downloadedKeys.push(meta.canonicalFileKey || meta.nodeId);
+        await fsp.writeFile(opts.destPath, Buffer.alloc(64, 2));
+        return { filePath: opts.destPath, fileSize: 64, fileName: meta.fileName };
+      }
+    }
+  );
+
+  const bigBytes = 6 * 1024 * 1024 * 1024;
+  const tasks = [
+    {
+      jobId: 'dood-only-big',
+      file: 'mega://file/BIGDOOD1',
+      hoster: 'doodstream.com',
+      sourceType: 'mega',
+      megaMeta: { canonicalFileKey: 'mega://file/BIGDOOD1', nodeId: 'BIGDOOD1', fileName: 'big-dood.mkv', fileSize: bigBytes, sourceKind: 'file' }
+    },
+    {
+      jobId: 'mixed-big-dood',
+      file: 'mega://file/BIGMIXED',
+      hoster: 'doodstream.com',
+      sourceType: 'mega',
+      megaMeta: { canonicalFileKey: 'mega://file/BIGMIXED', nodeId: 'BIGMIXED', fileName: 'big-mixed.mkv', fileSize: bigBytes, sourceKind: 'file' }
+    },
+    {
+      jobId: 'mixed-big-vidmoly',
+      file: 'mega://file/BIGMIXED',
+      hoster: 'vidmoly.me',
+      sourceType: 'mega',
+      megaMeta: { canonicalFileKey: 'mega://file/BIGMIXED', nodeId: 'BIGMIXED', fileName: 'big-mixed.mkv', fileSize: bigBytes, sourceKind: 'file' }
+    }
+  ];
+
+  um._planMegaTasks(tasks, 'batch-maxsize');
+  assert.equal(coordinator._plans.has('mega://file/BIGDOOD1'), false);
+  const mixedEntry = coordinator._plans.get('mega://file/BIGMIXED');
+  assert.ok(mixedEntry);
+  assert.deepEqual([...mixedEntry.remainingHosters.keys()], ['vidmoly.me']);
+  await coordinator.cleanupBatch();
 });

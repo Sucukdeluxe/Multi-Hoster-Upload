@@ -1075,7 +1075,7 @@ function prepareIncomingMegaSettings(incomingMega, existingMega, options = {}) {
     src.maxActiveMegaDownloads !== undefined ? src.maxActiveMegaDownloads : existing.maxActiveMegaDownloads,
     2,
     1,
-    4
+    12
   );
 
   const smartProxyConfig = (proxiesChangedExplicitly || urlChangedExplicitly || customProxiesEnc || customProxyUrlEnc)
@@ -3702,8 +3702,8 @@ function sanitizeMegaSettingsForRenderer(mega) {
   const savedProxyCount = proxySummary.validCount > 0 ? proxySummary.validCount : proxySummary.listUrlCount;
   const mddInfo = inspectMddProxyListSync();
   return {
-    maxConcurrentFiles: clampMegaInt(src.maxConcurrentFiles, 12, 1, 25),
-    maxActiveMegaDownloads: clampMegaInt(src.maxActiveMegaDownloads, 2, 1, 4),
+    maxConcurrentFiles: clampMegaInt(src.maxConcurrentFiles, 12, 1, 100),
+    maxActiveMegaDownloads: clampMegaInt(src.maxActiveMegaDownloads, 2, 1, 12),
     maxDiskGb: clampMegaInt(src.maxDiskGb, 80, 5, 250),
     directConcurrency: clampMegaInt(src.directConcurrency, 8, 1, 16),
     proxyConcurrency: proxyMaxParallelSlots,

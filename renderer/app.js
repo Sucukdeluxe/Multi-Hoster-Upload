@@ -4307,7 +4307,7 @@ function _partitionQueueJobsForMegaSplit(allJobs, visibleJobs) {
     const p = _resolveJobMegaPhase(j);
     if (
       p === 'staged-ready'
-      || (!p && (j.status === 'getting-server' || j.status === 'uploading' || j.status === 'retrying' || j.status === 'done' || j.status === 'skipped'))
+      || (!p && (j.status === 'getting-server' || j.status === 'uploading' || j.status === 'retrying' || j.status === 'done'))
     ) {
       meta.hasHandedOff = true;
     }
@@ -4489,7 +4489,9 @@ function _getMegaTwinStatusTooltip(group) {
   if (group.phase === 'queued') {
     const reason = job.megaWaitReason === 'disk-budget'
       ? (isEn ? 'Waiting for free temp cache space' : 'Wartet auf freien Zwischenspeicher')
-      : (isEn ? 'Waiting for a free MEGA download slot' : 'Wartet auf freien MEGA-Download-Slot');
+      : (job.megaWaitReason === 'stage-slot'
+        ? (isEn ? 'Waiting for a free temp stage slot' : 'Wartet auf freien Temp-Slot')
+        : (isEn ? 'Waiting for a free MEGA download slot' : 'Wartet auf freien MEGA-Download-Slot'));
     return `${base} - ${reason}`;
   }
   if (group.phase === 'starting' || group.phase === 'downloading') {
@@ -5525,7 +5527,9 @@ function getStatusTooltip(job) {
   if (phase === 'queued') {
     const reason = job.megaWaitReason === 'disk-budget'
       ? (isEn ? 'Waiting for free temp cache space' : 'Wartet auf freien Zwischenspeicher')
-      : (isEn ? 'Waiting for a free MEGA download slot' : 'Wartet auf freien MEGA-Download-Slot');
+      : (job.megaWaitReason === 'stage-slot'
+        ? (isEn ? 'Waiting for a free temp stage slot' : 'Wartet auf freien Temp-Slot')
+        : (isEn ? 'Waiting for a free MEGA download slot' : 'Wartet auf freien MEGA-Download-Slot'));
     return `${base} - ${reason}`;
   }
   if (phase === 'starting' || phase === 'downloading') {
@@ -10916,13 +10920,13 @@ function renderSettings() {
           </div>
           <div class="settings-row" data-settings-keywords="zwischenspeicher max gleichzeitige temp dateien parallel cache mega">
             <label for="megaMaxConcurrentFilesInput">Max. gleichzeitige Temp-Dateien</label>
-            <input type="number" class="hs-input settings-autosave" id="megaMaxConcurrentFilesInput" value="${megaCfg.maxConcurrentFiles ?? 12}" min="1" max="25">
-            <span class="hint">1 bis 25 Dateien gleichzeitig im Temp-Cache (Standard: 12)</span>
+            <input type="number" class="hs-input settings-autosave" id="megaMaxConcurrentFilesInput" value="${megaCfg.maxConcurrentFiles ?? 12}" min="1" max="100">
+            <span class="hint">1 bis 100 Dateien gleichzeitig im Temp-Cache (Standard: 12)</span>
           </div>
           <div class="settings-row" data-settings-keywords="zwischenspeicher parallele mega downloads gleichzeitig temp cache">
             <label for="megaMaxActiveDownloadsInput">Parallele MEGA-Downloads</label>
-            <input type="number" class="hs-input settings-autosave" id="megaMaxActiveDownloadsInput" value="${megaCfg.maxActiveMegaDownloads ?? 2}" min="1" max="4">
-            <span class="hint">1 bis 4 gleichzeitige Downloads aus MEGA in den Temp-Cache (Standard: 2)</span>
+            <input type="number" class="hs-input settings-autosave" id="megaMaxActiveDownloadsInput" value="${megaCfg.maxActiveMegaDownloads ?? 2}" min="1" max="12">
+            <span class="hint">1 bis 12 gleichzeitige Downloads aus MEGA in den Temp-Cache (Standard: 2)</span>
           </div>
           <div class="settings-row" data-settings-keywords="direkt worker verbindungen mega parallel speed geschwindigkeit">
             <label for="megaDirectConcurrencyInput">Direkt-Verbindungen pro Datei</label>
@@ -12326,8 +12330,8 @@ async function performSaveSettings(options = {}) {
       delete bridgeBase.hostersUpdatedAt;
       return {
         ...curMega,
-        maxConcurrentFiles: elInt('megaMaxConcurrentFilesInput', curMega.maxConcurrentFiles ?? 12, 12, 1, 25),
-        maxActiveMegaDownloads: elInt('megaMaxActiveDownloadsInput', curMega.maxActiveMegaDownloads ?? 2, 2, 1, 4),
+        maxConcurrentFiles: elInt('megaMaxConcurrentFilesInput', curMega.maxConcurrentFiles ?? 12, 12, 1, 100),
+        maxActiveMegaDownloads: elInt('megaMaxActiveDownloadsInput', curMega.maxActiveMegaDownloads ?? 2, 2, 1, 12),
         maxDiskGb: elInt('megaMaxDiskGbInput', curMega.maxDiskGb ?? 80, 80, 5, 250),
         directConcurrency: elInt('megaDirectConcurrencyInput', curMega.directConcurrency ?? 8, 8, 1, 16),
         directChunkSizeMb: elInt('megaDirectChunkSizeMbInput', curMega.directChunkSizeMb ?? 16, 16, 2, 32),
