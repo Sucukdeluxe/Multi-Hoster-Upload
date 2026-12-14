@@ -109,6 +109,7 @@ function refreshLocalizedRuntimeUi() {
   renderManagedOnlineBackupRefreshIssue();
   if (_currentAppVersion) setApplicationVersion(_currentAppVersion);
   window.UploadStatisticsView?.localize();
+  _syncAllActiveSidebarIndicators(true);
 }
 
 // Dropdown options for "Add Account" modal: value -> label
@@ -2112,20 +2113,34 @@ function _isHistoryTabActive() {
   if (tabBar) {
     if (tabIndicator) {
       let tabIndicatorResizeRaf = 0;
+      let tabIndicatorTransitionRaf = 0;
       const syncTabIndicatorImmediate = (tab) => {
+        if (tabIndicatorTransitionRaf) {
+          window.cancelAnimationFrame(tabIndicatorTransitionRaf);
+          tabIndicatorTransitionRaf = 0;
+        }
         tabIndicator.style.transition = 'none';
         syncTabIndicator(tab);
         void tabIndicator.offsetWidth;
-        requestAnimationFrame(() => { tabIndicator.style.transition = ''; });
+        tabIndicatorTransitionRaf = requestAnimationFrame(() => {
+          tabIndicatorTransitionRaf = 0;
+          tabIndicator.style.transition = '';
+        });
       };
-      syncTabIndicatorImmediate(activeTab);
-      window.addEventListener('resize', () => {
+      const scheduleTabIndicatorSync = () => {
         if (tabIndicatorResizeRaf) window.cancelAnimationFrame(tabIndicatorResizeRaf);
         tabIndicatorResizeRaf = window.requestAnimationFrame(() => {
           tabIndicatorResizeRaf = 0;
           syncTabIndicatorImmediate(activeTab);
         });
-      });
+      };
+      syncTabIndicatorImmediate(activeTab);
+      window.addEventListener('resize', scheduleTabIndicatorSync);
+      if (typeof window.ResizeObserver === 'function') {
+        const tabBarResizeObserver = new window.ResizeObserver(scheduleTabIndicatorSync);
+        tabBarResizeObserver.observe(tabBar);
+        tabs.forEach(tabButton => tabBarResizeObserver.observe(tabButton));
+      }
     }
     tabBar.addEventListener('click', (e) => handle(e.target));
     tabBar.addEventListener('keydown', (e) => {
@@ -8707,24 +8722,84 @@ function _setSidebarCount(id, value) {
   if (element.textContent !== text) element.textContent = text;
 }
 
+const _sidebarIndicatorTransitionRafs = new WeakMap();
+const _observedSidebarNavs = new WeakSet();
+let _sidebarNavResizeObserver = null;
+
+function _ensureSidebarNavObserver() {
+  if (_sidebarNavResizeObserver || typeof window.ResizeObserver !== 'function') return _sidebarNavResizeObserver;
+  _sidebarNavResizeObserver = new window.ResizeObserver((entries) => {
+    const navigations = new Set();
+    for (const entry of entries) {
+      const navigation = entry.target?.closest?.('.view-sidebar-navigation, .settings-navigation');
+      if (navigation && navigation.isConnected) navigations.add(navigation);
+    }
+    for (const navigation of navigations) {
+      const activeButton = navigation.querySelector(':scope > .view-sidebar-item.active, .settings-nav-button.active');
+      if (activeButton) _syncSidebarIndicator(activeButton, true);
+    }
+  });
+  return _sidebarNavResizeObserver;
+}
+
+function _observeSidebarNavigation(navigation) {
+  if (!navigation || _observedSidebarNavs.has(navigation)) return;
+  const observer = _ensureSidebarNavObserver();
+  if (!observer) return;
+  _observedSidebarNavs.add(navigation);
+  observer.observe(navigation);
+  navigation.querySelectorAll(':scope > .view-sidebar-item, .settings-nav-button').forEach((button) => {
+    observer.observe(button);
+  });
+}
+
+function _syncAllActiveSidebarIndicators(immediate = true) {
+  document.querySelectorAll('.view.active .view-sidebar-navigation > .view-sidebar-item.active, .view.active .settings-navigation .settings-nav-button.active').forEach((button) => {
+    _syncSidebarIndicator(button, immediate);
+  });
+}
+
 function _syncSidebarIndicator(button, immediate = false) {
   const navigation = button?.closest('.view-sidebar-navigation, .settings-navigation');
   const indicator = navigation?.querySelector(':scope > .view-sidebar-indicator, :scope > .settings-nav-indicator');
   if (!indicator || !button) return;
-  const navigationRect = navigation.getBoundingClientRect();
-  const buttonRect = button.getBoundingClientRect();
-  if (buttonRect.width === 0 || buttonRect.height === 0) return;
+  _observeSidebarNavigation(navigation);
+  let width = 0;
+  let height = 0;
+  let left = 0;
+  let top = 0;
+  if (button.offsetParent === navigation) {
+    width = button.offsetWidth;
+    height = button.offsetHeight;
+    left = button.offsetLeft;
+    top = button.offsetTop;
+  } else {
+    const navigationRect = navigation.getBoundingClientRect();
+    const buttonRect = button.getBoundingClientRect();
+    width = buttonRect.width;
+    height = buttonRect.height;
+    left = buttonRect.left - navigationRect.left - (navigation.clientLeft || 0);
+    top = buttonRect.top - navigationRect.top - (navigation.clientTop || 0);
+  }
+  if (width <= 0 || height <= 0) return;
   const firstPosition = indicator.dataset.ready !== 'true';
+  const prevRaf = _sidebarIndicatorTransitionRafs.get(indicator);
+  if (prevRaf) {
+    window.cancelAnimationFrame(prevRaf);
+    _sidebarIndicatorTransitionRafs.delete(indicator);
+  }
   if (immediate || firstPosition) indicator.style.transition = 'none';
-  indicator.style.width = `${buttonRect.width}px`;
-  indicator.style.height = `${buttonRect.height}px`;
-  indicator.style.transform = `translate(${buttonRect.left - navigationRect.left}px, ${buttonRect.top - navigationRect.top}px)`;
+  indicator.style.width = `${width}px`;
+  indicator.style.height = `${height}px`;
+  indicator.style.transform = `translate(${left}px, ${top}px)`;
   if (immediate || firstPosition) {
-    indicator.getBoundingClientRect();
-    requestAnimationFrame(() => {
+    void indicator.offsetWidth;
+    const rafId = window.requestAnimationFrame(() => {
+      _sidebarIndicatorTransitionRafs.delete(indicator);
       indicator.style.transition = '';
       indicator.dataset.ready = 'true';
     });
+    _sidebarIndicatorTransitionRafs.set(indicator, rafId);
   }
 }
 
@@ -14383,18 +14458,29 @@ function setupListeners() {
   document.querySelectorAll('[data-history-filter]').forEach(button => {
     button.addEventListener('click', () => setHistorySidebarFilter(button.dataset.historyFilter));
   });
+  document.querySelectorAll('.view-sidebar-navigation, .settings-navigation').forEach(_observeSidebarNavigation);
   _syncSidebarFilterButtons('[data-upload-sidebar-target]', 'uploadSidebarTarget', uploadSidebarFilter);
   _syncSidebarFilterButtons('[data-accounts-sidebar-filter]', 'accountsSidebarFilter', accountSidebarFilter);
   _syncSidebarFilterButtons('[data-history-filter]', 'historyFilter', historySidebarFilter);
   let sidebarResizeFrame = 0;
-  window.addEventListener('resize', () => {
+  const scheduleActiveSidebarIndicatorSync = () => {
     window.cancelAnimationFrame(sidebarResizeFrame);
     sidebarResizeFrame = window.requestAnimationFrame(() => {
-      document.querySelectorAll('.view.active .view-sidebar-navigation > .view-sidebar-item.active, .view.active .settings-navigation .settings-nav-button.active').forEach(button => {
-        _syncSidebarIndicator(button, true);
-      });
+      sidebarResizeFrame = 0;
+      _syncAllActiveSidebarIndicators(true);
     });
+  };
+  window.addEventListener('resize', scheduleActiveSidebarIndicatorSync);
+  if (typeof window.matchMedia === 'function') {
+    for (const query of ['(max-width: 999px)', '(max-width: 1199px)']) {
+      const mql = window.matchMedia(query);
+      if (typeof mql.addEventListener === 'function') mql.addEventListener('change', scheduleActiveSidebarIndicatorSync);
+    }
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) scheduleActiveSidebarIndicatorSync();
   });
+  document.fonts?.ready?.then(scheduleActiveSidebarIndicatorSync).catch(() => {});
   document.getElementById('addFilesBtn').addEventListener('click', pickFiles);
   document.getElementById('addFolderBtn').addEventListener('click', pickFolder);
   document.getElementById('addMegaLinksBtn')?.addEventListener('click', openMegaImportModal);

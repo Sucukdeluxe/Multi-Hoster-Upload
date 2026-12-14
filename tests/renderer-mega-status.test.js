@@ -609,5 +609,9 @@ describe('Renderer app.js Wave-2 bugfix contracts', () => {
     assert.match(appSrc, /if \(_historyRetentionMenuOpen\) \{[\s\S]*?closeHistoryRetentionMenu\(true\)/);
     assert.match(appSrc, /LOCAL_STATE_RECOVERED:/);
     assert.match(appSrc, /REQUEST_ABORTED:/);
+    assert.match(appSrc, /function _observeSidebarNavigation\(/);
+    assert.match(appSrc, /function _syncAllActiveSidebarIndicators\(/);
+    assert.match(appSrc, /button\.offsetParent === navigation/);
+    assert.match(appSrc, /_sidebarIndicatorTransitionRafs/);
   });
 });
