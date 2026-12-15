@@ -3857,6 +3857,7 @@ function _createVirtualSpacerRow() {
   const tr = document.createElement('tr');
   tr.className = 'virtual-spacer';
   tr.style.height = '0px';
+  tr.style.display = 'none';
   const td = document.createElement('td');
   td.colSpan = 8;
   tr.appendChild(td);
@@ -4977,6 +4978,7 @@ function _createMegaTwinVirtualSpacerRow() {
   const tr = document.createElement('tr');
   tr.className = 'virtual-spacer';
   tr.style.height = '0px';
+  tr.style.display = 'none';
   const td = document.createElement('td');
   td.colSpan = 5;
   tr.appendChild(td);
@@ -5027,14 +5029,20 @@ function _renderMegaTwinVirtualRows(megaBody, groups, fromScroll = false) {
   const startIdx = Math.max(0, visStart - MEGA_TWIN_VIRTUAL_OVERSCAN);
   const endIdx = Math.min(totalGroups, visEnd + MEGA_TWIN_VIRTUAL_OVERSCAN);
   const needed = Math.max(0, endIdx - startIdx);
-  const topPad = `${startIdx * VIRTUAL_ROW_HEIGHT}px`;
-  const botPad = `${Math.max(0, (totalGroups - endIdx) * VIRTUAL_ROW_HEIGHT)}px`;
+  const topPadPx = startIdx * VIRTUAL_ROW_HEIGHT;
+  const botPadPx = Math.max(0, (totalGroups - endIdx) * VIRTUAL_ROW_HEIGHT);
+  const topPad = `${topPadPx}px`;
+  const botPad = `${botPadPx}px`;
+  const topDisplay = topPadPx > 0 ? '' : 'none';
+  const botDisplay = botPadPx > 0 ? '' : 'none';
 
   if (!poolMounted) {
     const topSpacer = _createMegaTwinVirtualSpacerRow();
     const botSpacer = _createMegaTwinVirtualSpacerRow();
     topSpacer.style.height = topPad;
+    topSpacer.style.display = topDisplay;
     botSpacer.style.height = botPad;
+    botSpacer.style.display = botDisplay;
     const frag = document.createDocumentFragment();
     frag.appendChild(topSpacer);
     const rows = new Array(needed);
@@ -5097,7 +5105,9 @@ function _renderMegaTwinVirtualRows(megaBody, groups, fromScroll = false) {
   }
 
   if (_megaVPoolTop.style.height !== topPad) _megaVPoolTop.style.height = topPad;
+  if (_megaVPoolTop.style.display !== topDisplay) _megaVPoolTop.style.display = topDisplay;
   if (_megaVPoolBot.style.height !== botPad) _megaVPoolBot.style.height = botPad;
+  if (_megaVPoolBot.style.display !== botDisplay) _megaVPoolBot.style.display = botDisplay;
   _megaVPoolRows = nextRows;
   _megaVPoolStart = startIdx;
   _megaVPoolEnd = endIdx;
@@ -5616,14 +5626,20 @@ function _renderVirtualRows(tbody, fromScroll = false) {
   const startIdx = Math.max(0, visStart - VIRTUAL_OVERSCAN);
   const endIdx = Math.min(totalRows, visEnd + VIRTUAL_OVERSCAN);
   const needed = Math.max(0, endIdx - startIdx);
-  const topPad = `${startIdx * VIRTUAL_ROW_HEIGHT}px`;
-  const botPad = `${Math.max(0, (totalRows - endIdx) * VIRTUAL_ROW_HEIGHT)}px`;
+  const topPadPx = startIdx * VIRTUAL_ROW_HEIGHT;
+  const botPadPx = Math.max(0, (totalRows - endIdx) * VIRTUAL_ROW_HEIGHT);
+  const topPad = `${topPadPx}px`;
+  const botPad = `${botPadPx}px`;
+  const topDisplay = topPadPx > 0 ? '' : 'none';
+  const botDisplay = botPadPx > 0 ? '' : 'none';
 
   if (!poolMounted) {
     const topSpacer = _createVirtualSpacerRow();
     const botSpacer = _createVirtualSpacerRow();
     topSpacer.style.height = topPad;
+    topSpacer.style.display = topDisplay;
     botSpacer.style.height = botPad;
+    botSpacer.style.display = botDisplay;
     const frag = document.createDocumentFragment();
     frag.appendChild(topSpacer);
     const rows = new Array(needed);
@@ -5712,7 +5728,9 @@ function _renderVirtualRows(tbody, fromScroll = false) {
   }
 
   if (_vPoolTop.style.height !== topPad) _vPoolTop.style.height = topPad;
+  if (_vPoolTop.style.display !== topDisplay) _vPoolTop.style.display = topDisplay;
   if (_vPoolBot.style.height !== botPad) _vPoolBot.style.height = botPad;
+  if (_vPoolBot.style.display !== botDisplay) _vPoolBot.style.display = botDisplay;
   _vPoolStart = startIdx;
   _vPoolEnd = endIdx;
   _vPoolTotal = totalRows;
