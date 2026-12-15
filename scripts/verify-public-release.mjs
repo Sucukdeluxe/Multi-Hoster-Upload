@@ -153,6 +153,7 @@ const sourceFiles = [
   'tests/mass-upload-resilience.test.js',
   'tests/mega-account-failover.test.js',
   'tests/mega-downloader-resilience.test.js',
+  'tests/mega-high-speed-opt.test.js',
   'tests/mega-interval-deadlock-and-spacer.test.js',
   'tests/mega-metadata-resilience.test.js',
   'tests/mega-proxy-secrets.test.js',
