@@ -166,6 +166,7 @@ const sourceFiles = [
   'tests/mega6-pipeline-regression.test.js',
   'tests/orphan-cleanup-regression.test.js',
   'tests/qa-storage-infra.test.js',
+  'tests/queue-scrollbar-oscillation.test.js',
   'tests/renderer-mega-status.test.js',
   'tests/security-boundaries.test.js',
   'tests/updater-progress-smooth.test.js',

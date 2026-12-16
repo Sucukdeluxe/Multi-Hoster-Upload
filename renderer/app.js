@@ -16348,8 +16348,18 @@ function _applyFittedColumnWidths() {
     }
   }
 
+  let pctAllocated = 0;
+  const lastIndex = rawEntries.length - 1;
   rawEntries.forEach(({ th }, index) => {
-    th.style.width = widths[index] + 'px';
+    let pct;
+    if (index === lastIndex) {
+      pct = Math.max(0, 100 - pctAllocated);
+    } else {
+      pct = Math.max(0, Math.round((widths[index] / available) * 1000000) / 10000);
+      pctAllocated += pct;
+    }
+    const nextWidth = `${Number(pct.toFixed(4))}%`;
+    if (th.style.width !== nextWidth) th.style.width = nextWidth;
   });
 }
 
