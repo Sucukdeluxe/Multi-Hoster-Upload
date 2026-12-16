@@ -167,6 +167,7 @@ function createSpacerSandbox() {
     'let _megaVPoolEnd = -1;',
     'let _megaVPoolTotal = -1;',
     'let _hoveredMegaTwinRow = null;',
+    extractFunctionFromSource(appSrc, '_virtualQueueWindow'),
     extractFunctionFromSource(appSrc, '_createVirtualSpacerRow'),
     extractFunctionFromSource(appSrc, '_createMegaTwinVirtualSpacerRow'),
     extractFunctionFromSource(appSrc, '_renderMegaTwinVirtualRows'),
@@ -360,6 +361,68 @@ test('MEGA staged uploads with globalSemaphore and timeIntervalSec > 0 never dea
   assert.equal(batchSummary.total, 24);
   assert.equal(batchSummary.succeeded, 24);
   assert.equal(batchSummary.failed, 0);
+});
+
+test('both virtual tables keep a full runway at each edge and preserve the visible MEGA anchor on handoff', () => {
+  const { sandbox, megaContainer, megaBody, queueContainer, queueBody } = createSpacerSandbox();
+  const groups = Array.from({ length: 250 }, (_, i) => ({ key: 'group-' + i }));
+  sandbox.setSortedJobs(groups.map(g => ({ id: g.key })));
+  const lengths = [];
+  for (const pos of [0, 100, 250]) {
+    megaContainer.scrollTop = queueContainer.scrollTop = pos * 28;
+    sandbox._renderMegaTwinVirtualRows(megaBody, groups, true);
+    sandbox._renderVirtualRows(queueBody, true);
+    lengths.push([megaBody.children.length, queueBody.children.length]);
+  }
+  assert.deepEqual(lengths[0], lengths[1]);
+  assert.deepEqual(lengths[1], lengths[2]);
+  megaContainer.scrollTop = 100 * 28 + 9;
+  sandbox._renderMegaTwinVirtualRows(megaBody, groups, true);
+  const anchor = megaBody.children.find(tr => tr.dataset.megaKey === 'group-100');
+  sandbox._renderMegaTwinVirtualRows(megaBody, groups.slice(6));
+  assert.equal(megaContainer.scrollTop, 94 * 28 + 9);
+  assert.equal(anchor.dataset.megaKey, 'group-100');
+  assert.equal(anchor.style.transform, 'translateY(' + 94 * 28 + 'px)');
+});
+
+test('a focused row releases focus before recycling can collapse a virtual spacer', () => {
+  const { sandbox, queueContainer, queueBody } = createSpacerSandbox();
+  const jobs = Array.from({ length: 400 }, (_, i) => ({ id: 'job-' + i }));
+  sandbox.setSortedJobs(jobs);
+  queueContainer.scrollTop = 100 * 28;
+  sandbox._renderVirtualRows(queueBody);
+  const anchor = queueBody.children.find(tr => tr.dataset.jobId === 'job-104');
+  const top = sandbox.getSpacers().queueTop;
+  let released = 0;
+  sandbox.document.activeElement = anchor;
+  anchor.blur = () => {
+    assert.equal(top.parentNode, queueBody);
+    assert.equal(anchor.parentNode, queueBody);
+    assert.equal(anchor.dataset.jobId, 'job-104');
+    released++;
+  };
+  queueContainer.scrollTop += 28;
+  sandbox._renderVirtualRows(queueBody, true);
+  assert.equal(released, 0);
+  queueContainer.scrollTop = 350 * 28;
+  sandbox._renderVirtualRows(queueBody, true);
+  assert.equal(released, 1);
+});
+
+test('arrivals during a partial scroll retain overlapping queue nodes at their original offsets', () => {
+  const { sandbox, queueContainer, queueBody } = createSpacerSandbox();
+  const jobs = Array.from({ length: 400 }, (_, i) => ({ id: 'job-' + i }));
+  sandbox.setSortedJobs(jobs);
+  queueContainer.scrollTop = 100 * 28;
+  sandbox._renderVirtualRows(queueBody);
+  const anchor = queueBody.children.find(tr => tr.dataset.jobId === 'job-104');
+  assert.ok(anchor);
+  queueContainer.scrollTop += 3 * 28;
+  sandbox._renderVirtualRows(queueBody, true);
+  sandbox.setSortedJobs(jobs.concat({ id: 'new-job' }));
+  sandbox._renderVirtualRows(queueBody);
+  assert.equal(anchor.dataset.jobId, 'job-104');
+  assert.equal(anchor.parentNode, queueBody);
 });
 
 test('Virtual scroll top/bottom spacers hide at 0px and CSS overrides queue-table td 28px height', () => {

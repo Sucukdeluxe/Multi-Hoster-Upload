@@ -509,3 +509,231 @@ test('MegaStageCoordinator proactive prewarm, bounded tail-overlap, non-starvati
 
   await coordinator.cleanupBatch({ clearRetryCache: true });
 });
+
+test('parallel direct reads preserve AES-CTR offsets, packet boundaries and cancellation under backpressure', async t => {
+  const { MegaRangeReader, isDecodedRange } = require('../lib/mega-range-reader');
+  const { encrypted, plain, fileKey16, nonce8 } = createEncryptedFixture(5 * 1024 * 1024 + 97, 81);
+  const sockets = new Set();
+  const server = http.createServer((req, res) => {
+    res.on('error', () => {});
+    if (req.url === '/pending') return;
+    if (req.url === '/quota') {
+      res.writeHead(200, { 'x-mega-error': '509' });
+      res.end('quota');
+      return;
+    }
+    const start = Number(req.url.slice(1));
+    res.writeHead(206, { 'Content-Length': encrypted.length - start });
+    res.write(encrypted.subarray(start, start + 113));
+    res.end(encrypted.subarray(start + 113));
+  });
+  server.on('connection', socket => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+  const reader = new MegaRangeReader(512 * 1024);
+  t.after(async () => {
+    await reader.close();
+    await closeServer(server, sockets);
+  });
+  const port = await listenServer(server);
+  const read = (part, signal, start = 0) => reader.read('http://127.0.0.1:' + port + '/' + part, {
+    signal, key: fileKey16, iv: ivForOffset(nonce8, start), skip: start % 16
+  });
+  const controller = new AbortController();
+  const waiting = new AbortController();
+  const pending = read('pending', waiting.signal);
+  waiting.abort(new Error('stop-before-headers'));
+  await assert.rejects(pending, /stop-before-headers/);
+  const held = await read(0, controller.signal);
+  assert.equal(held.statusCode, 206);
+  assert.equal(isDecodedRange(held.body), true);
+  assert.equal(isDecodedRange({}), false);
+  await waitForCondition(() => held.body.readableLength > 0);
+  await Promise.all([0, 7, 524287, 786443, 2097152, 4000001].map(async start => {
+    const { statusCode, body } = await read(start, new AbortController().signal, start);
+    assert.equal(statusCode, 206);
+    const received = [];
+    for await (const chunk of body) received.push(chunk);
+    assert.ok(plain.subarray(start).equals(Buffer.concat(received)), 'AES-CTR offset ' + start);
+  }));
+  assert.ok(held.body.readableLength <= 2 * 512 * 1024);
+  const stopped = new Promise(resolve => held.body.once('error', resolve));
+  controller.abort(new Error('stop-after-headers'));
+  assert.match((await stopped).message, /stop-after-headers/);
+  const quota = await read('quota', new AbortController().signal);
+  assert.equal(quota.headers['x-mega-error'], '509');
+  quota.body.destroy();
+  await reader.close();
+  assert.equal(reader.size, 0);
+});
+
+test('direct worker commits checked bytes at their file offsets after a partial range retry', async t => {
+  const { encrypted, plain, meta } = createEncryptedFixture(13 * 1024 * 1024 + 37, 82);
+  const temp = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-parallel-read-'));
+  const dest = path.join(temp, 'output.bin');
+  const ranges = [];
+  let short = true;
+  const server = http.createServer((req, res) => {
+    const [, startRaw, endRaw] = req.url.match(/(\d+)-(\d+)$/);
+    const start = Number(startRaw);
+    const end = Number(endRaw) + 1;
+    ranges.push([start, end]);
+    res.on('error', () => {});
+    res.writeHead(200, { 'Content-Length': end - start });
+    if (short && end - start > 1024 * 1024) {
+      short = false;
+      res.write(encrypted.subarray(start, start + 720013), () => res.destroy());
+    } else res.end(encrypted.subarray(start, end));
+  });
+  t.after(async () => {
+    await closeDirectAgent();
+    await teardownCryptoWorkerPool();
+    server.closeAllConnections();
+    await closeServer(server);
+    await fsp.rm(temp, { recursive: true, force: true });
+  });
+  const port = await listenServer(server);
+  const file = await downloadMegaFileToPath(meta, dest, {
+    downloadMode: 'direct-only', directChunkSizeBytes: 4 * 1024 * 1024, directConcurrency: 3,
+    directRetryBaseDelayMs: 1, directRetryMaxDelayMs: 5,
+    requestDownloadUrlImpl: async () => ({ downloadUrl: 'http://127.0.0.1:' + port + '/file', size: plain.length })
+  });
+  assert.equal(short, false);
+  assert.ok(ranges.length > 3);
+  assert.equal(file.verifiedOnDisk, true);
+  assert.ok(plain.equals(await fsp.readFile(dest)));
+  assert.deepEqual(await fsp.readdir(temp), ['output.bin']);
+});
+
+test('direct reader handles startup failure, shutdown before headers and connection failures without replay', { timeout: 10000 }, async t => {
+  const { MegaRangeReader } = require('../lib/mega-range-reader');
+  const reader = new MegaRangeReader(512 * 1024);
+  const controller = new AbortController();
+  const options = { signal: controller.signal, key: Buffer.alloc(16), iv: Buffer.alloc(16), skip: 0 };
+  const accepted = createDeferred();
+  let requests = 0;
+  const server = http.createServer((req, res) => {
+    requests++;
+    accepted.resolve();
+    if (req.url === '/broken') res.destroy();
+  });
+  const port = await listenServer(server);
+  t.after(async () => {
+    await reader.close();
+    server.closeAllConnections();
+    await closeServer(server);
+  });
+  const url = 'http://127.0.0.1:' + port;
+  const pending = reader.read(url + '/pending', options);
+  const rejected = assert.rejects(pending, /interrupted/);
+  await Promise.all([reader.close(), rejected]);
+  const loadFailure = new MegaRangeReader(512 * 1024);
+  loadFailure._acquire = () => { throw Error('Worker initialization failed'); };
+  assert.equal(await loadFailure.read(url + '/missing', options), null);
+  assert.equal(requests, 0);
+  const started = reader.read(url + '/pending', options);
+  await accepted.promise;
+  controller.abort(new Error('user cancelled'));
+  await assert.rejects(started, /user cancelled/);
+  await assert.rejects(reader.read(url + '/broken', { ...options, signal: new AbortController().signal }), error => {
+    assert.ok(['UND_ERR_SOCKET', 'ECONNRESET'].includes(error.code));
+    return true;
+  });
+  assert.equal(requests, 2);
+});
+
+test('stream pools retain backpressure, live socket accounting, pacing and exact bytes until release', { timeout: 15000 }, async t => {
+  const { MegaRangeReader, isDecodedRange } = require('../lib/mega-range-reader');
+  const { openProxyChunkStream, parseProxyLine } = require('../lib/mega-smart-proxy');
+  const { encrypted, plain, fileKey16, nonce8 } = createEncryptedFixture(2 * 1024 * 1024 + 33, 54);
+  const sockets = new Set();
+  const server = http.createServer((req, res) => {
+    res.on('error', () => {});
+    res.writeHead(200, { 'Content-Length': encrypted.length, 'x-test': 'local' });
+    res.end(encrypted);
+  });
+  server.on('connection', socket => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+  const reader = new MegaRangeReader(512 * 1024);
+  t.after(async () => {
+    await reader.close();
+    await closeServer(server, sockets);
+  });
+  const port = await listenServer(server);
+  const entry = parseProxyLine('http://127.0.0.1:' + port);
+  const agentCache = new Map();
+  let starts = 0;
+  let success = 0;
+  let releases = 0;
+  const options = {
+    agentCache,
+    poolIndex: new Map(),
+    connectPacer: {
+      async acquire() { starts++; },
+      recordSuccess() { success++; },
+      recordCongestion() {}
+    },
+    reader,
+    range: { key: fileKey16, iv: ivForOffset(nonce8, 0), skip: 0 },
+    onRelease() { releases++; }
+  };
+  for (let i = 0; i < 2; i++) {
+    const response = await openProxyChunkStream('http://127.0.0.1:1/files', entry, options);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers['x-test'], 'local');
+    assert.ok(isDecodedRange(response.body));
+    const pool = agentCache.get(entry.key);
+    await waitForCondition(() => response.body.readableLength > 0);
+    assert.ok(pool.stats.running > 0);
+    assert.ok(response.body.readableLength <= 1024 * 1024);
+    const received = [];
+    for await (const chunk of response.body) received.push(chunk);
+    response.release(true);
+    response.release(true);
+    assert.ok(plain.equals(Buffer.concat(received)));
+    await waitForCondition(() => pool.stats.running === 0);
+    assert.equal(pool.stats.connected, 1);
+  }
+  assert.equal(starts, 1);
+  assert.equal(success, 2);
+  assert.equal(releases, 2);
+  assert.equal(sockets.size, 1);
+  const unread = await openProxyChunkStream('http://127.0.0.1:1/files', entry, options);
+  await waitForCondition(() => unread.body.readableLength > 0);
+  const pool = agentCache.get(entry.key);
+  await pool.destroy();
+  assert.ok(unread.body.destroyed);
+  unread.release(false);
+  assert.equal(releases, 3);
+  await waitForCondition(() => sockets.size === 0 && pool.stats.running === 0);
+});
+
+test('a rejected local tunnel keeps the original response status and releases exactly one pool slot', { timeout: 10000 }, async t => {
+  const { MegaRangeReader } = require('../lib/mega-range-reader');
+  const { openProxyChunkStream, parseProxyLine } = require('../lib/mega-smart-proxy');
+  const server = http.createServer();
+  server.on('connect', (_, socket) => {
+    socket.end('HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+  });
+  const reader = new MegaRangeReader(512 * 1024);
+  t.after(async () => {
+    await reader.close();
+    await closeServer(server);
+  });
+  const port = await listenServer(server);
+  let releases = 0;
+  const agentCache = new Map();
+  const response = await openProxyChunkStream(
+    'https://127.0.0.1:1/file', parseProxyLine('http://127.0.0.1:' + port),
+    { reader, agentCache, poolIndex: new Map(), onRelease: () => { releases++; } }
+  );
+  assert.equal(response.status, 407);
+  assert.equal(response.isProxyAuthError, true);
+  response.release();
+  response.release();
+  assert.equal(releases, 1);
+  assert.equal(agentCache.size, 0);
+});
