@@ -143,6 +143,7 @@ function createTwinRetrySandbox(initialJobs, opts = {}) {
     extractFunction('applyAddJobsOutcome'),
     extractFunction('_markInFlightRetryJobs'),
     extractFunction('_releaseInFlightRetryJobs'),
+    extractFunction('_recordProgressAccount'),
     extractFunction('_handleProgressImpl'),
     extractFunction('retrySelectedJobs'),
     extractFunction('applySummaryResults')

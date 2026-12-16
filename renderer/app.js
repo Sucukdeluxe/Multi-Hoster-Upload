@@ -2171,13 +2171,7 @@ async function init() {
   window.api.onUploadProgress((data) => {
     handleProgress(data);
   });
-  if (window.api.onUploadProgressBatch) {
-    window.api.onUploadProgressBatch((batch) => {
-      if (!Array.isArray(batch)) return;
-      for (let i = 0; i < batch.length; i++) handleProgress(batch[i]);
-      if (_uiThrottleTimer) _scheduleUiFlush({});
-    });
-  }
+  if (window.api.onUploadProgressBatch) window.api.onUploadProgressBatch(handleProgressBatch);
   window.api.onUploadBatchDone(async (data) => {
     const summary = data && data.summary ? data.summary : data;
     handleBatchDone(summary);
@@ -2302,16 +2296,16 @@ function _isHistoryTabActive() {
     const tab = target.closest('.tab');
     if (!tab || tab === activeTab) return;
     syncTabIndicator(tab);
+    tab.tabIndex = 0;
     if (activeTab) {
+      activeTab.tabIndex = -1;
       activeTab.classList.remove('active');
       activeTab.setAttribute('aria-selected', 'false');
-      activeTab.tabIndex = -1;
       const prevView = viewsById[`${activeTab.dataset.view}-view`];
       if (prevView) prevView.classList.remove('active');
     }
     tab.classList.add('active');
     tab.setAttribute('aria-selected', 'true');
-    tab.tabIndex = 0;
     const nextView = viewsById[`${tab.dataset.view}-view`];
     if (nextView) nextView.classList.add('active');
     if (tab.dataset.view === 'upload') {
@@ -2368,11 +2362,12 @@ function _isHistoryTabActive() {
         });
       };
       syncTabIndicatorImmediate(activeTab);
-      window.addEventListener('resize', scheduleTabIndicatorSync);
       if (typeof window.ResizeObserver === 'function') {
         const tabBarResizeObserver = new window.ResizeObserver(scheduleTabIndicatorSync);
         tabBarResizeObserver.observe(tabBar);
         tabs.forEach(tabButton => tabBarResizeObserver.observe(tabButton));
+      } else {
+        window.addEventListener('resize', scheduleTabIndicatorSync);
       }
     }
     tabBar.addEventListener('click', (e) => handle(e.target));
@@ -5149,7 +5144,7 @@ function _renderMegaTwinVirtualRows(megaBody, groups, fromScroll = false) {
     && _megaVPoolTop.parentNode === megaBody
     && _megaVPoolBot.parentNode === megaBody;
 
-  if (poolMounted && _megaVPoolTotal === totalGroups && _megaVPoolRows.length <= visEnd - visStart + 2 * MEGA_TWIN_VIRTUAL_OVERSCAN + 1) {
+  if (poolMounted && _megaVPoolTotal === totalGroups && _megaVPoolRows.length <= visEnd - visStart + 3 * MEGA_TWIN_VIRTUAL_OVERSCAN + 1) {
     const coversStart = _megaVPoolStart === 0 || _megaVPoolStart <= visStart - MEGA_TWIN_VIRTUAL_REWINDOW_MARGIN;
     const coversEnd = _megaVPoolEnd === totalGroups || _megaVPoolEnd >= visEnd + MEGA_TWIN_VIRTUAL_REWINDOW_MARGIN;
     if (coversStart && coversEnd) {
@@ -5843,7 +5838,7 @@ function _renderVirtualRows(tbody, fromScroll = false) {
   const visEnd = Math.min(totalRows, Math.ceil((scrollTop + viewportHeight) / VIRTUAL_ROW_HEIGHT));
 
   const poolMounted = _vPoolTbody === tbody && _vPoolTop && _vPoolBot && _vPoolTop.parentNode === tbody && _vPoolBot.parentNode === tbody;
-  if (poolMounted && _vPoolTotal === totalRows && _vPoolRows.length <= visEnd - visStart + 2 * VIRTUAL_OVERSCAN + 1) {
+  if (poolMounted && _vPoolTotal === totalRows && _vPoolRows.length <= visEnd - visStart + 3 * VIRTUAL_OVERSCAN + 1) {
     const coversStart = _vPoolStart === 0 || _vPoolStart <= visStart - VIRTUAL_REWINDOW_MARGIN;
     const coversEnd = _vPoolEnd === totalRows || _vPoolEnd >= visEnd + VIRTUAL_REWINDOW_MARGIN;
     if (coversStart && coversEnd) {
@@ -8540,15 +8535,49 @@ async function cancelUpload() {
   }
 }
 
-function handleProgress(data) {
+function _reportProgressError(err) {
+  if (window.api && window.api.debugLog) window.api.debugLog(`handleProgress error: ${err && err.stack ? err.stack : err}`);
+}
+
+function handleProgressBatch(batch) {
+  if (!Array.isArray(batch)) return;
+  const pending = {};
+  for (const data of batch) handleProgress(data, pending);
+  if (pending.accounts) {
+    for (const id of pending.accounts) {
+      try {
+        updateAccountCard(id);
+      } catch (err) {
+        _reportProgressError(err);
+      }
+    }
+  }
+  if (_uiThrottleTimer) _scheduleUiFlush({});
+}
+
+function _recordProgressAccount(data, pending) {
+  if (!data.accountId || !data.hoster || (data.status !== 'done' && data.status !== 'error')) return;
+  const status = accountStatuses[data.accountId] || { status: 'unchecked', message: '' };
+  if (data.status === 'done') {
+    accountStatuses[data.accountId] = { ...status, status: 'ok', message: 'Letzter Upload erfolgreich', lastSuccessAt: new Date().toISOString() };
+  } else if (data.status === 'error' && data.isMegaStageError !== true) {
+    accountStatuses[data.accountId] = { ...status, status: 'error', message: data.error || 'Letzter Upload fehlgeschlagen', lastFailureAt: new Date().toISOString() };
+  } else return;
+  if (!pending) return updateAccountCard(data.accountId);
+  if (!pending.accounts) pending.accounts = new Set();
+  pending.accounts.add(data.accountId);
+}
+
+function handleProgress(data, pending) {
   try {
     if (!data || typeof data !== 'object') return;
-    _handleProgressImpl(data);
+    _handleProgressImpl(data, pending);
   } catch (err) {
-    if (window.api && window.api.debugLog) window.api.debugLog(`handleProgress error: ${err && err.stack ? err.stack : err}`);
+    _reportProgressError(err);
   }
 }
-function _handleProgressImpl(data) {
+
+function _handleProgressImpl(data, pending) {
   if ((data.uploadId && _deletedJobIds.has(data.uploadId)) || (data.jobId && _deletedJobIds.has(data.jobId))) {
     return;
   }
@@ -8706,16 +8735,7 @@ function _handleProgressImpl(data) {
     job.remoteResume = nextRemoteResume;
   }
   if (data.accountId) job.accountId = data.accountId;
-  if (data.accountId && data.hoster) {
-    const status = accountStatuses[data.accountId] || { status: 'unchecked', message: '' };
-    if (data.status === 'done') {
-      accountStatuses[data.accountId] = { ...status, status: 'ok', message: 'Letzter Upload erfolgreich', lastSuccessAt: new Date().toISOString() };
-      updateAccountCard(data.accountId);
-    } else if (data.status === 'error' && data.isMegaStageError !== true) {
-      accountStatuses[data.accountId] = { ...status, status: 'error', message: data.error || 'Letzter Upload fehlgeschlagen', lastFailureAt: new Date().toISOString() };
-      updateAccountCard(data.accountId);
-    }
-  }
+  _recordProgressAccount(data, pending);
   if (data.uploadId) {
     job.uploadId = data.uploadId;
     _jobIndexByUploadId.set(data.uploadId, job);
@@ -8732,7 +8752,12 @@ function _handleProgressImpl(data) {
   if (job.status === 'done') {
     delete job.autoRetryRoundsUsed;
     delete job.autoRetryExhausted;
-    if (window.SourceCleanupPolicy) window.SourceCleanupPolicy.markCompleted(queueJobs, job, 'win32');
+    if (pending && window.SourceCleanupPolicy?.createCompletionBatch) {
+      if (!pending.markCompleted) pending.markCompleted = window.SourceCleanupPolicy.createCompletionBatch('win32');
+      pending.markCompleted(queueJobs, job);
+    } else if (window.SourceCleanupPolicy) {
+      window.SourceCleanupPolicy.markCompleted(queueJobs, job, 'win32');
+    }
     _completedUploadKeys.add(`${job.file}|${job.hoster}`);
     recordSessionAutomationCompletion(job);
   }
@@ -10073,10 +10098,12 @@ function initUploadSpeedSparkline() {
   }
   updateUploadSpeedSparkline();
   _syncUploadSpeedSparklineTimer();
-  window.addEventListener('resize', () => {
-    _measureSparklineCanvas(document.getElementById('uploadSpeedCanvas'));
-    drawUploadSpeedSparkline();
-  });
+  if (typeof window.ResizeObserver !== 'function') {
+    window.addEventListener('resize', () => {
+      _measureSparklineCanvas(document.getElementById('uploadSpeedCanvas'));
+      drawUploadSpeedSparkline();
+    });
+  }
   window.addEventListener('beforeunload', () => {
     if (uploadSpeedTimer !== null) {
       window.clearInterval(uploadSpeedTimer);
@@ -15310,7 +15337,7 @@ function setupListeners() {
       _syncAllActiveSidebarIndicators(true);
     });
   };
-  window.addEventListener('resize', scheduleActiveSidebarIndicatorSync);
+  if (typeof window.ResizeObserver !== 'function') window.addEventListener('resize', scheduleActiveSidebarIndicatorSync);
   if (typeof window.matchMedia === 'function') {
     for (const query of ['(max-width: 999px)', '(max-width: 1199px)']) {
       const mql = window.matchMedia(query);
@@ -16554,16 +16581,17 @@ function _applyFittedColumnWidths() {
   if (available <= 0) return;
   const ths = allThs.filter(th => window.getComputedStyle(th).display !== 'none');
   if (!ths.length) return;
-  if (ths.length !== allThs.length) {
-    for (const th of allThs) if (th.style.width && !ths.includes(th)) th.style.width = '';
-  }
-  _lastFittedQueueWidth = available;
-
   const hasLegacyPx = ths.some(th => {
     const saved = _idealColumnWidths[th.dataset.col];
     return typeof saved === 'number' && Number.isFinite(saved) && saved > 1;
   });
   const legacyRefPx = Math.max(available, 1280);
+  const table = document.getElementById('queueTable');
+  const fixedLayout = !hasLegacyPx && table && window.getComputedStyle(table).tableLayout === 'fixed';
+  if (ths.length !== allThs.length) {
+    for (const th of allThs) if (th.style.width && !ths.includes(th)) th.style.width = '';
+  }
+  _lastFittedQueueWidth = available;
 
   const rawEntries = ths.map(th => {
     const col = th.dataset.col;
@@ -16579,116 +16607,43 @@ function _applyFittedColumnWidths() {
     } else {
       weight = fallbackRatio;
     }
-    return { th, col, weight, minWidth: _getQueueColMinWidth(col) };
+    return { th, weight, minWidth: _getQueueColMinWidth(col) };
   });
 
-  const totalBaseMin = rawEntries.reduce((acc, entry) => acc + entry.minWidth, 0);
-  if (totalBaseMin > available && totalBaseMin > 0) {
-    const minScale = available / totalBaseMin;
-    let scaledMinSum = 0;
-    for (const entry of rawEntries) {
-      entry.minWidth = Math.max(1, Math.floor(entry.minWidth * minScale));
-      scaledMinSum += entry.minWidth;
-    }
-    while (scaledMinSum > available) {
-      let reduced = false;
-      for (const entry of rawEntries) {
-        if (scaledMinSum <= available) break;
-        if (entry.minWidth > 1) {
-          entry.minWidth--;
-          scaledMinSum--;
-          reduced = true;
-        }
-      }
-      if (!reduced) break;
+  const minTotal = rawEntries.reduce((sum, entry) => sum + entry.minWidth, 0);
+  let freeWeight = rawEntries.reduce((sum, entry) => sum + entry.weight, 0);
+  if (!Number.isFinite(freeWeight) || freeWeight <= 0) return;
+
+  let freeSpace = available;
+  let shares = rawEntries.length;
+  if (available <= minTotal) {
+    for (const entry of rawEntries) entry.weight = entry.minWidth;
+    freeWeight = minTotal;
+  } else {
+    const byMinimum = [...rawEntries].sort((a, b) => b.minWidth / b.weight - a.minWidth / a.weight);
+    for (const entry of byMinimum) {
+      if (freeSpace * entry.weight >= entry.minWidth * freeWeight || entry.weight >= freeWeight) break;
+      entry.locked = true;
+      freeSpace -= entry.minWidth;
+      freeWeight -= entry.weight;
+      if (fixedLayout) shares--;
     }
   }
 
-  const totalWeight = rawEntries.reduce((acc, entry) => acc + entry.weight, 0);
-  if (totalWeight <= 0) return;
-
-  const widths = new Array(rawEntries.length).fill(0);
-  const locked = new Array(rawEntries.length).fill(false);
-  let lockedSum = 0;
-  let unlockedWeight = totalWeight;
-
-  for (let pass = 0; pass <= rawEntries.length; pass++) {
-    const remainingBudget = available - lockedSum;
-    if (remainingBudget <= 0 || unlockedWeight <= 0) break;
-    let newlyLocked = false;
-    for (let i = 0; i < rawEntries.length; i++) {
-      if (locked[i]) continue;
-      const scaled = (rawEntries[i].weight / unlockedWeight) * remainingBudget;
-      if (scaled <= rawEntries[i].minWidth) {
-        locked[i] = true;
-        widths[i] = rawEntries[i].minWidth;
-        lockedSum += rawEntries[i].minWidth;
-        unlockedWeight -= rawEntries[i].weight;
-        newlyLocked = true;
-      }
-    }
-    if (!newlyLocked) {
-      let distributed = 0;
-      let targetIndex = -1;
-      let maxUnlockedWidth = -1;
-      for (let i = 0; i < rawEntries.length; i++) {
-        if (locked[i]) continue;
-        const width = Math.max(rawEntries[i].minWidth, Math.floor((rawEntries[i].weight / unlockedWeight) * remainingBudget));
-        widths[i] = width;
-        distributed += width;
-        if (rawEntries[i].col === 'filename') {
-          targetIndex = i;
-        } else if (targetIndex === -1 || (rawEntries[targetIndex].col !== 'filename' && width > maxUnlockedWidth)) {
-          maxUnlockedWidth = width;
-          targetIndex = i;
-        }
-      }
-      const remainder = remainingBudget - distributed;
-      if (remainder > 0 && targetIndex >= 0) widths[targetIndex] += remainder;
-      break;
-    }
-  }
-
-  let finalSum = widths.reduce((acc, value) => acc + value, 0);
-  if (finalSum < available && rawEntries.length > 0) {
-    const filenameIdx = rawEntries.findIndex(entry => entry.col === 'filename');
-    widths[filenameIdx >= 0 ? filenameIdx : 0] += available - finalSum;
-    finalSum = available;
-  } else if (finalSum > available && rawEntries.length > 0) {
-    let excess = finalSum - available;
-    for (let i = 0; i < widths.length && excess > 0; i++) {
-      const slack = widths[i] - rawEntries[i].minWidth;
-      if (slack > 0) {
-        const take = Math.min(slack, excess);
-        widths[i] -= take;
-        excess -= take;
-      }
-    }
-    if (excess > 0) {
-      const scaleDown = available / (available + excess);
-      let adjustedSum = 0;
-      for (let i = 0; i < widths.length; i++) {
-        widths[i] = Math.max(1, Math.floor(widths[i] * scaleDown));
-        adjustedSum += widths[i];
-      }
-      const extra = available - adjustedSum;
-      if (extra > 0) widths[0] += extra;
-    }
-  }
-
-  let pctAllocated = 0;
-  const lastIndex = rawEntries.length - 1;
-  rawEntries.forEach(({ th }, index) => {
-    let pct;
-    if (index === lastIndex) {
-      pct = Math.max(0, 100 - pctAllocated);
+  let allocated = 0;
+  for (const entry of rawEntries) {
+    let nextWidth;
+    if (fixedLayout && entry.locked) {
+      nextWidth = entry.minWidth + 'px';
     } else {
-      pct = Math.max(0, Math.round((widths[index] / available) * 1000000) / 10000);
-      pctAllocated += pct;
+      const ratio = entry.locked ? entry.minWidth / available
+        : entry.weight / freeWeight * (fixedLayout ? 1 : freeSpace / available);
+      const units = --shares === 0 ? 1000000 - allocated : Math.round(ratio * 1000000);
+      allocated += units;
+      nextWidth = (units / 10000) + '%';
     }
-    const nextWidth = `${Number(pct.toFixed(4))}%`;
-    if (th.style.width !== nextWidth) th.style.width = nextWidth;
-  });
+    if (entry.th.style.width !== nextWidth) entry.th.style.width = nextWidth;
+  }
 }
 
 if (typeof window.ResizeObserver !== 'function') {

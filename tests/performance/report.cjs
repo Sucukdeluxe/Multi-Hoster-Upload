@@ -96,6 +96,7 @@ function report(runs) {
   );
   return {
     spec,
+    ...(spec.mask && { capacity: require('./capacity.cjs').summarize(runs) }),
     runs: runs.length,
     seconds,
     frames,

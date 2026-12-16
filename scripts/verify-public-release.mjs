@@ -176,6 +176,7 @@ const sourceFiles = [
   'tests/performance-load.test.js',
   'tests/performance/README.md',
   'tests/performance/abort-start.cjs',
+  'tests/performance/capacity.cjs',
   'tests/performance/fixture.cjs',
   'tests/performance/renderer.cjs',
   'tests/performance/report.cjs',
