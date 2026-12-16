@@ -406,4 +406,40 @@ describe('MEGA Twin-Table retry and partition flow', () => {
     assert.equal(sandbox.queueJobs[1].status, 'error');
     assert.equal(sandbox.queueJobs[2].status, 'queued');
   });
+
+  it('keeps skipped hoster-failed MEGA jobs in right pane on retry while new skipped jobs stay left', async () => {
+    const initialJobs = [
+      {
+        id: 'skip-cached',
+        file: 'mega://file/SK1',
+        fileName: 'Anger.S02E74.mkv',
+        hoster: 'vidmoly.me',
+        sourceType: 'mega',
+        status: 'skipped',
+        isMegaStageError: false,
+        error: 'Kein gültiger Account',
+        bytesTotal: 850_000_000,
+        bytesUploaded: 0
+      },
+      {
+        id: 'skip-fresh',
+        file: 'mega://file/SK2',
+        fileName: 'Fresh.S01E01.mkv',
+        hoster: 'vidmoly.me',
+        sourceType: 'mega',
+        status: 'skipped',
+        error: 'Kein gültiger Account',
+        bytesTotal: 850_000_000,
+        bytesUploaded: 0
+      }
+    ];
+    const { sandbox } = createTwinRetrySandbox(initialJobs, { selectedIds: ['skip-cached', 'skip-fresh'], uploading: false });
+    assert.equal(sandbox._shouldPreferRightOnRetry(sandbox.queueJobs[0]), true);
+    assert.equal(sandbox._shouldPreferRightOnRetry(sandbox.queueJobs[1]), false);
+
+    await sandbox.retrySelectedJobs();
+    const after = sandbox._partitionQueueJobsForMegaSplit(sandbox.queueJobs, sandbox.queueJobs);
+    assert.deepEqual([...after.allRightJobIds], ['skip-cached']);
+    assert.deepEqual([...after.allLeftJobIds], ['skip-fresh']);
+  });
 });
