@@ -2664,3 +2664,90 @@ test('UploadManager preserves Vidmoly baseline across retries for delayed indexi
   assert.equal(outageCalls, 1);
   assert.equal(outageSummary.failed, 1);
 });
+
+test('VidmolyUploader uses /api/files for VM list and classifies quota-exhausted filename-echo uploads as storageFull', async (t) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mhu-vm-quota-'));
+  t.after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
+  const sampleFile = path.join(tempDir, 'Example.Show.S02E85.720p.BluRay.x264-GRP.mkv');
+  fs.writeFileSync(sampleFile, Buffer.alloc(1024 * 64, 5));
+
+  const seenUrls = [];
+  const vmList = new VidmolyUploader({ cookies: [['vidmoly_session', 's1']], csrfToken: 'c1', userId: '1' });
+  vmList._fetch = async (url) => {
+    seenUrls.push(String(url));
+    return makeFetchResponse({
+      status: 1,
+      page: 1,
+      files: [
+        { file_code: 'code00000001', title_txt: 'Example Show S02E85 720p BluRay x264-GRP', file_size_txt: '64 KB' },
+        { file_code: 'code00000002', title_txt: 'Example Show S02E85 720p BluRay x264-GRP', file_size_txt: '900 MB' }
+      ]
+    }, 200, { 'content-type': 'application/json' });
+  };
+  const listed = await vmList._fetchVmList();
+  assert.equal(listed.length, 2);
+  assert.match(seenUrls[0], /\/api\/files\?page=1&per=100/);
+  const matched = await vmList._resolveUploadedFileFromVmApi(path.basename(sampleFile), new Set(), undefined, { maxAttempts: 1, fileSize: 64 * 1024 });
+  assert.equal(matched.file_code, 'code00000001');
+
+  let postCount = 0;
+  const server = createTrackedHttpServer((req, res) => {
+    postCount += 1;
+    req.resume();
+    req.once('end', () => {
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ status: 'OK', file_code: path.basename(sampleFile), msg: 'Upload Completed' }));
+    });
+  });
+  const port = await server.listen();
+  t.after(() => server.close());
+
+  const vmFullAfter = new VidmolyUploader({ cookies: [['vidmoly_session', 's1']], csrfToken: 'c1', userId: '1' });
+  vmFullAfter.getUploadParams = async () => ({ uploadUrl: `http://127.0.0.1:${port}/upload`, params: { sess_id: 's1' }, fileFieldName: 'file' });
+  vmFullAfter._captureVmFileCodes = async () => new Set();
+  vmFullAfter._resolveUploadedFileFromVmApi = async () => null;
+  vmFullAfter._fetch = async () => makeFetchResponse({
+    user: { usr_disk_used: 5242879990, usr_disk_space: 5000 }
+  }, 200, { 'content-type': 'application/json' });
+
+  await assert.rejects(() => vmFullAfter.upload(sampleFile), (err) => {
+    assert.equal(err.storageFull, true);
+    assert.equal(err.accountError, true);
+    assert.match(err.message, /Speicherplatz des Accounts voll/i);
+    return true;
+  });
+  assert.equal(postCount, 1);
+
+  const vmFullBefore = new VidmolyUploader({
+    cookies: [['vidmoly_session', 's1']],
+    csrfToken: 'c1',
+    userId: '1',
+    _lastStorageQuota: { usedBytes: 5000 * 1024 * 1024 * 1024 - 1024, totalBytes: 5000 * 1024 * 1024 * 1024, freeBytes: 1024, spaceGb: 5000, usedKb: 5242879999 }
+  });
+  vmFullBefore.getUploadParams = async () => ({ uploadUrl: `http://127.0.0.1:${port}/upload`, params: { sess_id: 's1' }, fileFieldName: 'file' });
+  vmFullBefore._fetch = async () => makeFetchResponse({
+    user: { usr_disk_used: 5242879999, usr_disk_space: 5000 }
+  }, 200, { 'content-type': 'application/json' });
+
+  await assert.rejects(() => vmFullBefore.upload(sampleFile), (err) => {
+    assert.equal(err.storageFull, true);
+    assert.equal(err.accountError, true);
+    return true;
+  });
+  assert.equal(postCount, 1);
+
+  const vmUnlimited = new VidmolyUploader({ cookies: [['vidmoly_session', 's1']], csrfToken: 'c1', userId: '1' });
+  vmUnlimited.getUploadParams = async () => ({ uploadUrl: `http://127.0.0.1:${port}/upload`, params: { sess_id: 's1' }, fileFieldName: 'file' });
+  vmUnlimited._captureVmFileCodes = async () => new Set();
+  vmUnlimited._resolveUploadedFileFromVmApi = async () => null;
+  vmUnlimited._fetch = async () => makeFetchResponse({
+    user: { usr_disk_used: 999999999, usr_disk_space: 0 }
+  }, 200, { 'content-type': 'application/json' });
+
+  await assert.rejects(() => vmUnlimited.upload(sampleFile), (err) => {
+    assert.equal(err.vidmolyUnconfirmedCode, true);
+    assert.notEqual(err.storageFull, true);
+    return true;
+  });
+  assert.equal(postCount, 2);
+});
