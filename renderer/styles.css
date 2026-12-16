@@ -492,6 +492,8 @@ body {
   background: var(--border);
 }
 .queue-container {
+  overflow-anchor: none;
+  overscroll-behavior: contain;
   flex: 1 1 0;
   min-height: 140px;
   overflow-x: hidden;
@@ -1627,9 +1629,17 @@ select.hs-input { flex: 0 0 auto; max-width: none; width: auto; min-width: 140px
 .account-card-storage > span { min-width: 0; }
 .account-storage-icon { width: 17px; height: 17px; flex: 0 0 17px; margin-top: 1px; }
 .account-card-title { font-size: 14px; font-weight: 600; }
-.account-card-subtitle { font-size: 13px; line-height: 1.5; color: var(--text-muted); margin-top: 3px; overflow-wrap: anywhere; }
-.account-otp-action { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
-.account-otp-input { width: 150px; min-height: 28px; padding: 5px 8px; font-size: 12px; }
+.account-card-details {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 1px 12px;
+  margin: 6px 0 0;
+  font-size: 13px;
+  line-height: 19px;
+}
+.account-card-details dt { color: var(--text-muted); }
+.account-card-details dd { margin: 0; overflow-wrap: anywhere; }
+
 .account-card-actions { display: flex; gap: 6px; flex-shrink: 0; }
 .account-card .account-status { font-size: 12px; }
 
@@ -1682,22 +1692,31 @@ select.hs-input { flex: 0 0 auto; max-width: none; width: auto; min-width: 140px
   height: 34px;
   padding: 0;
 }
-#accountHosterRow, .account-methods { display: none; }
-#accountModal.account-add .modal-card {
+#accountModal .modal-card {
   width: min(732px, 100%);
   max-height: calc(100vh - 48px);
   border-radius: 12px;
 }
-#accountModal.account-add .modal-body {
+#accountModal .modal-body {
   display: grid;
   grid-template-columns: 280px minmax(0, 1fr);
   padding: 0;
   min-height: 0;
 }
-.account-add #accountHosterRow {
+#accountHosterRow {
   display: block;
   padding: 20px 16px;
   border-right: 1px solid var(--border);
+}
+#accountHosterList button:disabled { cursor: default; opacity: 1; }
+#accountModal.account-edit #accountHosterRow { padding-top: 22px; }
+.account-fixed-label { display: none; }
+.account-edit .account-fixed-label {
+  display: block;
+  font-size: 13px;
+  line-height: 20px;
+  margin-bottom: 12px;
+  color: var(--text-muted);
 }
 .account-search { position: relative; margin-bottom: 14px; }
 .account-search svg { position: absolute; top: 9px; left: 10px; color: var(--text-muted); }
@@ -1745,8 +1764,7 @@ select.hs-input { flex: 0 0 auto; max-width: none; width: auto; min-width: 140px
 }
 #accountHosterList img { display: block; flex: 0 0 auto; object-fit: contain; }
 #accountHosterEmpty { color: var(--text-muted); font-size: 13px; }
-.account-add .account-form { padding: 18px 20px 0; min-width: 0; }
-.account-add .account-methods { display: block; }
+#accountModal .account-form { padding: 18px 20px 0; min-width: 0; }
 .account-methods h4 { font-size: 17px; line-height: 24px; }
 .account-method-row {
   display: flex;
@@ -1778,34 +1796,45 @@ select.hs-input { flex: 0 0 auto; max-width: none; width: auto; min-width: 140px
 #accountMethods button[aria-pressed="true"] { color: var(--text); }
 @media (prefers-reduced-motion: no-preference) {
   #accountMethods.switching::before { transition: transform 200ms cubic-bezier(.22, 1, .36, 1); }
-  #accountCredsFields[data-enter] > .settings-row:not(#otpFieldRow) {
+  #accountCredsFields[data-enter] .settings-row:not(#otpFieldRow) {
     animation: account-field-enter 180ms cubic-bezier(.22, 1, .36, 1);
   }
   #accountCredsFields[data-enter="api"] { --field-offset: 10px; }
   #accountCredsFields[data-enter="login"] { --field-offset: -10px; }
-  #otpFieldRow { animation: account-field-enter 180ms ease-out; }
+  #otpFieldRow { animation: account-code-enter 210ms cubic-bezier(.22, 1, .36, 1); }
+  #accountModal .modal-card { animation: account-dialog-enter 160ms ease-out; }
+  #accountModal .account-modal-status:not(:empty) { animation: account-dialog-enter 150ms ease-out; }
+  #accountModal #accountHosterList button { transition: background-color 150ms ease-out, border-color 150ms ease-out; }
 }
 @media (prefers-reduced-motion: reduce) {
   #accountMethods::before, #accountMethods button { transition: none !important; }
+}
+@keyframes account-dialog-enter {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes account-code-enter {
+  from { opacity: .3; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
 }
 @keyframes account-field-enter {
   from { opacity: .35; transform: translateX(var(--field-offset, 0)); }
   to { opacity: 1; transform: translateX(0); }
 }
 #accountMethods button:disabled { cursor: default; }
-#accountModal.account-add .settings-row {
+#accountModal .settings-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 5px 8px;
   margin: 12px 0 0;
 }
-#accountModal.account-add .settings-row label {
+#accountModal .settings-row label {
   grid-column: 1 / -1;
   color: var(--text);
   font-size: 13px;
   line-height: 18px;
 }
-#accountModal.account-add .key-input {
+#accountModal .key-input {
   width: 100%;
   max-width: none;
   min-height: 34px;
@@ -1813,18 +1842,19 @@ select.hs-input { flex: 0 0 auto; max-width: none; width: auto; min-width: 140px
   min-width: 0;
   font-size: 13px;
 }
-.account-add .settings-row input:last-child { grid-column: 1 / -1; }
-#accountModal.account-add #otpFieldRow {
+#accountModal .settings-row input:last-child { grid-column: 1 / -1; }
+#accountModal #otpFieldRow {
   grid-template-columns: auto minmax(0, 180px);
   align-items: center;
 }
-#accountModal.account-add #otpFieldRow label { grid-column: 1; }
-#accountModal.account-add #otpFieldRow input { grid-column: 2; }
-#accountModal.account-add .account-form { min-height: 390px; }
-.account-add .account-modal-status { margin: 8px 0; overflow-wrap: anywhere; font-size: 13px; }
+#accountModal #otpFieldRow label { grid-column: 1; }
+#accountModal #otpFieldRow input { grid-column: 2; font-variant-numeric: tabular-nums; }
+#accountModal #otpFieldRow input:focus { border-color: var(--accent); }
+#accountModal .account-form { min-height: 390px; }
+#accountModal .account-modal-status { margin: 8px 0; overflow-wrap: anywhere; font-size: 13px; }
 @media (max-width: 740px) {
-  #accountModal.account-add .modal-body { grid-template-columns: 1fr; }
-  .account-add #accountHosterRow { padding-bottom: 0; border-right: 0; }
+  #accountModal .modal-body { grid-template-columns: 1fr; }
+  #accountHosterRow { padding-bottom: 0; border-right: 0; }
   #accountHosterList { display: flex; flex-wrap: wrap; }
   #accountHosterList button:not([hidden]) { width: auto; }
   #accountHosterList small { display: none; }
@@ -5059,63 +5089,16 @@ input[type="checkbox"] {
   grid-template-columns: auto minmax(0, 1fr) auto auto;
 }
 
-.account-card-controls {
-  display: contents;
-}
-
-.account-card:has(.account-otp-action) {
-  row-gap: 8px;
-}
-
-.account-otp-action {
-  margin-top: 0;
-}
-
-.account-otp-input {
-  flex: 0 1 180px;
-  min-width: 112px;
-  min-height: 32px;
-}
-
-@container account-group (width > 1020px) {
-  .account-card:has(.account-otp-action) :is(.account-card-drag-handle, .account-status, .account-card-actions) {
-    grid-row: 1 / 3;
-  }
-
-  .account-otp-action {
-    grid-column: 2;
-    grid-row: 2;
-  }
-}
-
 @container account-group (max-width: 1020px) {
   .account-card {
     grid-template-columns: auto minmax(0, 1fr) auto;
     align-items: start;
   }
 
-  .account-card-controls {
-    display: flex;
-    grid-column: 1 / -1;
-    align-items: center;
-    justify-content: flex-end;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-
-  .account-otp-action {
-    flex: 1 1 254px;
-    min-width: 0;
-  }
-
   .account-card-actions {
+    grid-column: 1 / -1;
     justify-content: flex-end;
     flex-wrap: wrap;
-  }
-
-  .account-card-controls:has(.account-otp-action) .btn {
-    padding-inline: clamp(5px, 10cqi - 65px, 7px);
-    white-space: nowrap;
   }
 }
 
@@ -5129,13 +5112,8 @@ input[type="checkbox"] {
     justify-self: start;
   }
 
-  .account-card-controls,
   .account-card-actions {
     justify-content: flex-start;
-  }
-
-  .account-otp-action {
-    flex-wrap: wrap;
   }
 }
 

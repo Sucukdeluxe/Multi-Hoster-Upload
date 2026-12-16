@@ -1175,6 +1175,8 @@
     ['Server…', 'Server…'],
     ['Bitte Zugangsdaten eingeben.', 'Please enter credentials.'],
     ['OTP wurde an deine E-Mail gesendet.', 'OTP was sent to your email.'],
+    ['Ändere die Anmeldemethode oder deine Zugangsdaten.', 'Change your login method or credentials.'],
+    ['Code unter „Bearbeiten“ eingeben', 'Enter the code under “Edit”'],
     ['Hoster suchen…', 'Search hosts…'],
     ['Hoster suchen', 'Search hosts'],
     ['Kein Hoster gefunden.', 'No host found.'],
