@@ -2188,7 +2188,7 @@ function requestClosePreparation() {
   closeCloudDropBridgeWasRunning = closeCloudDropBridgeWasRunning || cloudDropBridgeStarted || cloudDropBridge.getStatus()?.enabled === true;
   try { stopFolderMonitor(); } catch {}
   stopCloudDropBridge();
-  try { if (uploadManager) uploadManager.cancel(); } catch {}
+  try { if (uploadManager) uploadManager.cancel({ forShutdown: true }); } catch {}
   (async () => {
     try {
       await waitForCloseOperation(Promise.all(Array.from(activeUploadProducerTrackers, tracker => tracker.promise)), CLOSE_STORAGE_TIMEOUT_MS);
@@ -4856,9 +4856,26 @@ app.whenReady().then(async () => {
   });
   _sweepOrphanConfigTmps();
   try {
-    const stageTempRoot = configStore.load()?.globalSettings?.mega?.tempDir || os.tmpdir();
-    const cleaned = await MegaStageCoordinator.cleanupOrphanedStages(stageTempRoot);
-    if (cleaned.removedCount > 0) debugLog(`mega-stage: removed ${cleaned.removedCount} orphaned stage directories`);
+    const bootCfg = configStore.load();
+    const megaCfg = bootCfg?.globalSettings?.mega || {};
+    const stageTempRoot = megaCfg.tempDir || os.tmpdir();
+    const resumeEnabled = bootCfg?.globalSettings?.resumeQueueOnLaunch !== false;
+    const { keys, sizesByKey } = resumeEnabled
+      ? MegaStageCoordinator.extractOpenMegaQueueKeys(bootCfg?.globalSettings?.pendingQueue)
+      : { keys: new Set(), sizesByKey: new Map() };
+    const maxFiles = Number(megaCfg.maxConcurrentFiles) > 0 ? Math.floor(Number(megaCfg.maxConcurrentFiles)) : undefined;
+    const maxDiskBytes = Number(megaCfg.maxDiskGb) > 0 ? Math.floor(Number(megaCfg.maxDiskGb) * 1024 ** 3) : undefined;
+    const cleaned = await MegaStageCoordinator.cleanupOrphanedStages(stageTempRoot, {
+      allowedRetryKeys: keys,
+      expectedSizesByKey: sizesByKey,
+      maxFiles,
+      maxDiskBytes
+    });
+    if (cleaned.removedCount > 0 || cleaned.prunedRetryCount > 0 || cleaned.preservedRetryCount > 0) {
+      debugLog(
+        `mega-stage startup: removedOrphans=${cleaned.removedCount} prunedRetry=${cleaned.prunedRetryCount} preservedRetry=${cleaned.preservedRetryCount} preservedMB=${(cleaned.preservedRetryBytes / 1048576).toFixed(1)}`
+      );
+    }
   } catch (error) {
     debugLog(`mega-stage orphan cleanup failed: ${error.message}`);
   }
@@ -5020,7 +5037,7 @@ app.on('will-quit', () => {
     }
   }
   if (uploadManager) {
-    try { uploadManager.cancel(); } catch {}
+    try { uploadManager.cancel({ forShutdown: true }); } catch {}
     try { uploadManager.dispose?.(); } catch {}
   }
   try { void destroySharedMegaProxyManager({ forceClose: true }); } catch {}
@@ -7467,6 +7484,7 @@ ipcMain.handle('app:finish-close', async (event, payload = true) => {
     if (!isClosePreparationActive(attempt)) return false;
     if (payload && typeof payload === 'object' && Object.prototype.hasOwnProperty.call(payload, 'pendingQueue')) {
       await waitForCloseOperation(configStore.savePendingQueue(payload.pendingQueue, { allowDuringQuiesce: true }), CLOSE_STORAGE_TIMEOUT_MS);
+      await waitForCloseOperation(reconcileMegaRetryCacheWithPendingQueue(payload.pendingQueue), CLOSE_STORAGE_TIMEOUT_MS);
     }
     if (!isClosePreparationActive(attempt)) return false;
     await waitForCloseOperation(cloudLogSync.close(), CLOSE_STORAGE_TIMEOUT_MS);
@@ -7964,8 +7982,31 @@ ipcMain.handle('mega-cancel-resolve-links', () => {
   return { ok: true, canceled: true };
 });
 
+let _megaRetryReconcileChain = Promise.resolve();
+
+function reconcileMegaRetryCacheWithPendingQueue(pendingQueue) {
+  const step = _megaRetryReconcileChain.catch(() => {}).then(async () => {
+    try {
+      const megaCfg = configStore.getGlobalSetting('mega');
+      const stageTempRoot = megaCfg?.tempDir || os.tmpdir();
+      const { keys } = MegaStageCoordinator.extractOpenMegaQueueKeys(pendingQueue);
+      const res = await MegaStageCoordinator.reconcileRetryCache(stageTempRoot, keys);
+      if (res && res.removedCount > 0) {
+        debugLog(
+          `mega-stage retry-cache reconcile: removed=${res.removedCount} remaining=${res.remainingCount} freedMB=${(res.freedBytes / 1048576).toFixed(1)}`
+        );
+      }
+    } catch (error) {
+      debugLog(`mega-stage retry-cache reconcile failed: ${error.message}`);
+    }
+  });
+  _megaRetryReconcileChain = step;
+  return step;
+}
+
 ipcMain.handle('save-pending-queue', async (_event, pendingQueue) => {
   await configStore.savePendingQueue(pendingQueue);
+  void reconcileMegaRetryCacheWithPendingQueue(pendingQueue);
   return true;
 });
 
@@ -7982,6 +8023,7 @@ ipcMain.handle('complete-upload-finalization', async (_event, payload) => {
   if (!pending) return false;
   try {
     await configStore.savePendingQueue(payload.pendingQueue ?? null);
+    void reconcileMegaRetryCacheWithPendingQueue(payload.pendingQueue ?? null);
     pending.resolve(true);
     return true;
   } catch (error) {

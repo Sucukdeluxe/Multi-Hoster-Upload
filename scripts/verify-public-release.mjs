@@ -156,6 +156,7 @@ const sourceFiles = [
   'tests/mega-high-speed-opt.test.js',
   'tests/mega-interval-deadlock-and-spacer.test.js',
   'tests/mega-metadata-resilience.test.js',
+  'tests/mega-retry-cache-persistence.test.js',
   'tests/mega-proxy-secrets.test.js',
   'tests/mega-proxy-swarm-bundling.test.js',
   'tests/mega-smart-proxy-turbo.test.js',
