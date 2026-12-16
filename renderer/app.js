@@ -13166,17 +13166,19 @@ function _buildAccountCardHtml(name, account, idx) {
         <div class="account-card-title">${escapeHtml(getAccountDisplayName(name, account))} <span class="account-priority-badge">${priorityLabel}</span> ${sessionPausedBadge}</div>
         <div class="account-card-subtitle" title="${escapeAttr(subtitleText)}">${escapeHtml(subtitleText)}${st.message && !isDisabled ? ` • ${escapeHtml(st.message)}` : ''}${checkedText}</div>
         ${storageHtml}
-        ${otpAction}
       </div>
       <span class="account-status status-${statusClass}">
         <span class="account-status-dot"></span>
         ${statusLabel}
       </span>
-      <div class="account-card-actions">
-        <button class="btn btn-xs btn-secondary" data-account-toggle="${safeAccountId}">${toggleLabel}</button>
-        <button class="btn btn-xs btn-secondary" data-account-check="${safeAccountId}" ${isDisabled ? 'disabled' : ''}>${checkLabel}</button>
-        <button class="btn btn-xs btn-secondary" data-account-edit="${safeAccountId}">Bearbeiten</button>
-        <button class="btn btn-xs btn-danger" data-account-delete="${safeAccountId}">Löschen</button>
+      <div class="account-card-controls">
+        ${otpAction}
+        <div class="account-card-actions">
+          <button class="btn btn-xs btn-secondary" data-account-toggle="${safeAccountId}">${toggleLabel}</button>
+          <button class="btn btn-xs btn-secondary" data-account-check="${safeAccountId}" ${isDisabled ? 'disabled' : ''}>${checkLabel}</button>
+          <button class="btn btn-xs btn-secondary" data-account-edit="${safeAccountId}">Bearbeiten</button>
+          <button class="btn btn-xs btn-danger" data-account-delete="${safeAccountId}">Löschen</button>
+        </div>
       </div>
     </div>`;
 }
