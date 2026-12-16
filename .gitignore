@@ -63,6 +63,17 @@ mcp-disabled.marker
 !/tests/mega-upload-parity.test.js
 !/tests/mega6-pipeline-regression.test.js
 !/tests/orphan-cleanup-regression.test.js
+!/tests/performance-load.test.js
+!/tests/performance/
+/tests/performance/*
+!/tests/performance/README.md
+!/tests/performance/abort-start.cjs
+!/tests/performance/fixture.cjs
+!/tests/performance/renderer.cjs
+!/tests/performance/report.cjs
+!/tests/performance/run.cjs
+!/tests/performance/scenario.cjs
+!/tests/performance/target.cjs
 !/tests/qa-storage-infra.test.js
 !/tests/queue-scrollbar-oscillation.test.js
 !/tests/renderer-mega-status.test.js

@@ -476,6 +476,7 @@ let configWriteQueue = Promise.resolve();
 const failedConfigWriteOperations = [];
 let configFlushPromise = null;
 let pendingQueueWriteQueue = Promise.resolve();
+let queuedSnapshot = null;
 const failedPendingQueueWriteOperations = [];
 let pendingQueueFlushPromise = null;
 let configWriteEpoch = 0;
@@ -616,7 +617,8 @@ function saveHosterSettingsTracked(settings) {
 }
 
 function saveGlobalSettingsTracked(settings, options = {}) {
-  const payload = snapshotConfigWritePayload(settings);
+  const { pendingQueue: _queue, ...settingsOnly } = settings || {};
+  const payload = snapshotConfigWritePayload(settingsOnly);
   const kind = typeof options.kind === 'string' && options.kind ? options.kind : 'save-global-settings';
   return runConfigWrite(() => window.api.saveGlobalSettings(payload), { kind });
 }
@@ -653,20 +655,32 @@ function runPendingQueueWrite(operation, options = {}) {
   const epoch = configWriteEpoch;
   const allowedDuringClose = options.allowDuringClose === true || closeWriteAccessDepth > 0;
   const blockedByClose = closePreparationState !== 'open' && !allowedDuringClose;
-  return enqueuePendingQueueWriteOperation(async () => {
+  const merge = options.coalesce === true && !allowedDuringClose && !configImportInProgress && !blockedByClose;
+  if (merge && queuedSnapshot?.tail === pendingQueueWriteQueue && queuedSnapshot.epoch === epoch) {
+    queuedSnapshot.operation = operation;
+    return queuedSnapshot.promise;
+  }
+  const entry = { operation, epoch };
+  const { promise, tail } = enqueuePendingQueueWriteOperation(async () => {
+    if (queuedSnapshot === entry) queuedSnapshot = null;
     if (blockedByClose || (closePreparationState === 'sealed' && !allowedDuringClose)) throw createClosedConfigWriteError();
     failedPendingQueueWriteOperations.length = 0;
     try {
-      return await operation();
+      return await entry.operation();
     } catch (error) {
-      if (!isRejectedConfigWrite(error)) retainFailedPendingQueueWrite(operation, epoch);
+      if (!isRejectedConfigWrite(error)) retainFailedPendingQueueWrite(entry.operation, epoch);
       throw error;
     }
-  }).promise;
+  });
+  queuedSnapshot = merge ? Object.assign(entry, { promise, tail }) : null;
+  return promise;
 }
 
-function savePendingQueueTracked(pendingQueue) {
-  return runPendingQueueWrite(() => window.api.savePendingQueue(pendingQueue));
+function savePendingQueueTracked(pendingQueue, signature, force = false) {
+  const payload = pendingQueue && signature && Number.isSafeInteger(pendingQueue.savedAt)
+    ? '{"savedAt":' + pendingQueue.savedAt + ',' + signature.slice(1)
+    : pendingQueue;
+  return runPendingQueueWrite(() => window.api.savePendingQueue(payload), { coalesce: !force && typeof payload === 'string' });
 }
 
 function setAlwaysOnTopTracked(value) {
@@ -801,7 +815,35 @@ function isAutomaticallyStartableQueueJob(job) {
 let queueJobs = []; // { id, file, fileName, hoster, status, bytesUploaded, bytesTotal, speedKbs, elapsed, remaining, error, result, attempt, maxAttempts, link }
 const _jobIndexById = new Map(); // id -> job (O(1) lookup)
 const _jobIndexByUploadId = new Map(); // uploadId -> job
-const selectedJobIds = new Set();
+class QueueSelection extends Set {
+  #panes = new Map();
+
+  add(id, pane) {
+    if (pane) this.#panes.set(id, pane);
+    else this.#panes.delete(id);
+    return super.add(id);
+  }
+
+  delete(id) {
+    this.#panes.delete(id);
+    return super.delete(id);
+  }
+
+  clear() {
+    this.#panes.clear();
+    super.clear();
+  }
+
+  dropMoved(leftIds) {
+    const count = this.size;
+    for (const [id, pane] of this.#panes) {
+      if (leftIds.has(id) !== (pane === 'megaTwinPane')) this.delete(id);
+    }
+    return this.size !== count;
+  }
+}
+
+const selectedJobIds = new QueueSelection();
 let selectionAnchorJobId = null;
 let _sessionTotalBytes = 0; // Total bytes ever added to queue this session
 let _sessionUploadedBytes = 0; // Bytes fully uploaded this session (done jobs)
@@ -1009,6 +1051,18 @@ function automationErrorDetail(error) {
   return _sanitizeFailureClipboardValue(message, 700);
 }
 
+let _rendererHistory = null;
+
+async function readRendererHistory() {
+  if (!window.api.getHistorySnapshot) return window.api.getHistory();
+  const cached = _rendererHistory;
+  const snapshot = await window.api.getHistorySnapshot(cached?.revision || '');
+  if (cached && snapshot.unchanged && snapshot.revision === cached.revision) return cached.history;
+  if (!Array.isArray(snapshot.history)) throw new Error('Ungültiger Verlauf');
+  if (cached === _rendererHistory) _rendererHistory = snapshot.revision ? snapshot : null;
+  return snapshot.history;
+}
+
 async function loadAutomationEvidenceSnapshot() {
   const readEvidence = async (label, read) => {
     try {
@@ -1018,7 +1072,7 @@ async function loadAutomationEvidenceSnapshot() {
     }
   };
   const [history, uploadLog, automationCompletions, automationDismissals] = await Promise.all([
-    readEvidence('Verlauf konnte nicht gelesen werden', () => window.api.getHistory()),
+    readEvidence('Verlauf konnte nicht gelesen werden', readRendererHistory),
     readEvidence('Upload-Log konnte nicht gelesen werden', () => window.api.readOwnUploadLog()),
     readEvidence('Abschlussnachweis konnte nicht gelesen werden', () => typeof window.api.getAutomationCompletions === 'function' ? window.api.getAutomationCompletions() : Promise.resolve([])),
     readEvidence('Entfernte Automatik-Dateien konnten nicht gelesen werden', () => typeof window.api.getAutomationDismissals === 'function' ? window.api.getAutomationDismissals() : Promise.resolve([]))
@@ -1160,11 +1214,12 @@ async function evaluateAutomationCandidates(files, options = {}) {
     const key = normalizeAutomationPath(candidate.path);
     return currentPaths.has(key) || !durableCompletionPaths.has(key);
   });
+  const matchByName = legacyCandidates.some(file => !file.fileIdentity);
   const processed = window.AutomationControl.classifyProcessedCandidates({
     candidates: legacyCandidates,
     queuePaths: blockingPaths,
-    historyRows: flattenAutomationHistoryRows(history),
-    uploadLogRows: uploadLog
+    historyRows: matchByName ? flattenAutomationHistoryRows(history) : [],
+    uploadLogRows: matchByName ? uploadLog : []
   });
   const processedPaths = new Set(processed.processedPaths.map(normalizeAutomationPath));
   for (const path of processedPaths) reasons.set(path, processed.reasons[path] || 'processed');
@@ -2120,6 +2175,7 @@ async function init() {
     window.api.onUploadProgressBatch((batch) => {
       if (!Array.isArray(batch)) return;
       for (let i = 0; i < batch.length; i++) handleProgress(batch[i]);
+      if (_uiThrottleTimer) _scheduleUiFlush({});
     });
   }
   window.api.onUploadBatchDone(async (data) => {
@@ -2245,6 +2301,7 @@ function _isHistoryTabActive() {
   const handle = (target) => {
     const tab = target.closest('.tab');
     if (!tab || tab === activeTab) return;
+    syncTabIndicator(tab);
     if (activeTab) {
       activeTab.classList.remove('active');
       activeTab.setAttribute('aria-selected', 'false');
@@ -2258,7 +2315,7 @@ function _isHistoryTabActive() {
     const nextView = viewsById[`${tab.dataset.view}-view`];
     if (nextView) nextView.classList.add('active');
     if (tab.dataset.view === 'upload') {
-      _applyFittedColumnWidths();
+      if (typeof window.ResizeObserver !== 'function') _applyFittedColumnWidths();
       requestAnimationFrame(clampRecentPanelHeight);
     }
     if (tab.dataset.view === 'settings' && _automationSnapshotDirty) {
@@ -2266,9 +2323,12 @@ function _isHistoryTabActive() {
     }
     if (tab.dataset.view !== 'history') closeHistoryRetentionMenu();
     activeTab = tab;
-    syncTabIndicator(tab);
     const activeSidebarButton = nextView?.querySelector('.view-sidebar-navigation > .view-sidebar-item.active, .settings-navigation .settings-nav-button.active');
-    _syncSidebarIndicator(activeSidebarButton, true);
+    if (activeSidebarButton && _ensureSidebarNavObserver()) {
+      _observeSidebarNavigation(activeSidebarButton.closest('.view-sidebar-navigation, .settings-navigation'));
+    } else {
+      _syncSidebarIndicator(activeSidebarButton, true);
+    }
     if (tab.dataset.view === 'history') window.UploadStatisticsView?.refresh(true);
     if (tab.dataset.view === 'history' && (_historyDirty || !_historyEverLoaded)) {
       loadHistory();
@@ -2279,8 +2339,10 @@ function _isHistoryTabActive() {
   const tabIndicator = tabBar?.querySelector('.tab-indicator');
   function syncTabIndicator(tab) {
     if (!tabIndicator || !tab) return;
-    tabIndicator.style.width = `${tab.offsetWidth}px`;
-    tabIndicator.style.transform = `translateX(${tab.offsetLeft}px)`;
+    const width = tab.offsetWidth + 'px';
+    const transform = 'translateX(' + tab.offsetLeft + 'px)';
+    if (tabIndicator.style.width !== width) tabIndicator.style.width = width;
+    if (tabIndicator.style.transform !== transform) tabIndicator.style.transform = transform;
   }
   if (tabBar) {
     if (tabIndicator) {
@@ -2293,7 +2355,6 @@ function _isHistoryTabActive() {
         }
         tabIndicator.style.transition = 'none';
         syncTabIndicator(tab);
-        void tabIndicator.offsetWidth;
         tabIndicatorTransitionRaf = requestAnimationFrame(() => {
           tabIndicatorTransitionRaf = 0;
           tabIndicator.style.transition = '';
@@ -3177,19 +3238,19 @@ function buildPersistedQueueState() {
         ...(job.sourceType === 'mega' ? {
           sourceType: 'mega',
           megaMeta: job.megaMeta || null,
-          remoteResume: isTerminal ? null : (job.remoteResume || null)
+          remoteResume: isTerminal ? undefined : (job.remoteResume || undefined)
         } : {}),
         status: automationPaused ? 'queued' : (isTerminal ? job.status : 'preview'),
         bytesTotal: job.bytesTotal || 0,
-        error: isTerminal ? (job.error || null) : null,
-        failureDetails: isTerminal ? (job.failureDetails || null) : null,
-        result: isTerminal ? (job.result || null) : null,
-        sourceCleanupToken: job.sourceCleanupToken || null,
-        sourceCleanupRequiredHosters: Array.isArray(job.sourceCleanupRequiredHosters) ? [...job.sourceCleanupRequiredHosters] : [],
-        sourceCleanupCompletedHosters: Array.isArray(job.sourceCleanupCompletedHosters) ? [...job.sourceCleanupCompletedHosters] : [],
-        sourceCleanupFingerprint: job.sourceCleanupFingerprint || null,
-        automationAdmission: job.automationAdmission === true,
-        mcpAdmission: job.mcpAdmission === true,
+        error: isTerminal && job.error || undefined,
+        failureDetails: isTerminal && job.failureDetails || undefined,
+        result: isTerminal && job.result || undefined,
+        sourceCleanupToken: job.sourceCleanupToken || undefined,
+        sourceCleanupRequiredHosters: Array.isArray(job.sourceCleanupRequiredHosters) && job.sourceCleanupRequiredHosters.length ? [...job.sourceCleanupRequiredHosters] : undefined,
+        sourceCleanupCompletedHosters: Array.isArray(job.sourceCleanupCompletedHosters) && job.sourceCleanupCompletedHosters.length ? [...job.sourceCleanupCompletedHosters] : undefined,
+        sourceCleanupFingerprint: job.sourceCleanupFingerprint || undefined,
+        automationAdmission: job.automationAdmission === true || undefined,
+        mcpAdmission: job.mcpAdmission === true || undefined,
         sourceFileIdentity: job.sourceFileIdentity,
         automationMtimeMs: Number.isFinite(Number(job.automationMtimeMs)) ? Number(job.automationMtimeMs) : null,
         automationSize: Number.isFinite(Number(job.automationSize)) ? Number(job.automationSize) : null,
@@ -3202,13 +3263,14 @@ function buildPersistedQueueState() {
         ...(job.status === 'error' && job.autoRetryExhausted === true
           ? { autoRetryExhausted: true }
           : {}),
-        maxAttempts: isTerminal ? (job.maxAttempts || 0) : 0
+        maxAttempts: isTerminal && job.maxAttempts || undefined
       };
     })
   };
 }
 
 let _lastPersistedQueueSignature = undefined;
+let _pendingSnapshotCommit = null;
 
 function _serializePersistedQueueSignature(pendingQueue) {
   if (!pendingQueue || typeof pendingQueue !== 'object') return 'null';
@@ -3216,28 +3278,30 @@ function _serializePersistedQueueSignature(pendingQueue) {
   return JSON.stringify(comparable);
 }
 
-async function persistQueueStateNow(options = {}) {
-  const pendingQueue = buildPersistedQueueState();
+async function commitQueueSnapshot(pendingQueue, force = false) {
   const signature = _serializePersistedQueueSignature(pendingQueue);
-  if (options.force !== true && _lastPersistedQueueSignature === signature) {
+  if (!force && _lastPersistedQueueSignature === signature) {
+    if (_pendingSnapshotCommit) await _pendingSnapshotCommit.promise;
     return pendingQueue;
   }
-  const prevSignature = _lastPersistedQueueSignature;
   _lastPersistedQueueSignature = signature;
-  const globalSettings = {
-    ...(config.globalSettings || {}),
-    pendingQueue
-  };
-  config.globalSettings = globalSettings;
+  config.globalSettings = { ...(config.globalSettings || {}), pendingQueue };
+  const commit = {};
+  _pendingSnapshotCommit = commit;
   try {
-    await savePendingQueueTracked(pendingQueue);
+    commit.promise = savePendingQueueTracked(pendingQueue, signature, force);
+    await commit.promise;
     return pendingQueue;
   } catch (error) {
-    if (_lastPersistedQueueSignature === signature) {
-      _lastPersistedQueueSignature = prevSignature;
-    }
+    if (_pendingSnapshotCommit === commit) _lastPersistedQueueSignature = undefined;
     throw error;
+  } finally {
+    if (_pendingSnapshotCommit === commit) _pendingSnapshotCommit = null;
   }
+}
+
+async function persistQueueStateNow(options = {}) {
+  return commitQueueSnapshot(buildPersistedQueueState(), options.force === true);
 }
 
 function persistQueueStateSoon(immediate) {
@@ -3256,13 +3320,7 @@ function persistQueueStateSoon(immediate) {
 function clearPersistedQueueStateSoon() {
   if (closePreparationState !== 'open') return;
   queuePersistThrottle.request(() => {
-    if (_lastPersistedQueueSignature === 'null') return;
-    const prevSignature = _lastPersistedQueueSignature;
-    _lastPersistedQueueSignature = 'null';
-    config.globalSettings = { ...(config.globalSettings || {}), pendingQueue: null };
-    savePendingQueueTracked(null).catch(() => {
-      if (_lastPersistedQueueSignature === 'null') _lastPersistedQueueSignature = prevSignature;
-    });
+    commitQueueSnapshot(null).catch(() => {});
   }, 0);
 }
 
@@ -3821,10 +3879,13 @@ function _touchJobRev(job) {
 }
 
 let _sortedJobsCache = [];
+let _queueSortSource = [];
 const VIRTUAL_ROW_HEIGHT = 28;
-const VIRTUAL_SCROLL_THRESHOLD = 150;
-const VIRTUAL_OVERSCAN = 24;
-const VIRTUAL_REWINDOW_MARGIN = 6;
+const VIRTUAL_SCROLL_THRESHOLD = 48;
+const VIRTUAL_OVERSCAN = 6;
+const VIRTUAL_REWINDOW_MARGIN = 2;
+const HISTORY_OVERSCAN = 24;
+const HISTORY_REWINDOW_MARGIN = 6;
 let _lastVisibleRange = { start: -1, end: -1, total: -1 };
 let _vPoolTbody = null;
 let _vPoolTop = null;
@@ -3855,6 +3916,33 @@ function _invalidateVirtualWindow() {
   _vPoolTotal = -1;
   _megaVPoolTotal = -1;
   _lastVisibleRange = { start: -1, end: -1, total: -1 };
+}
+
+function _bindVirtualWheel(viewport, isVirtual, refresh) {
+  if (!viewport) return;
+  let delta = 0;
+  let frame = 0;
+  viewport.addEventListener('wheel', event => {
+    if (!event.cancelable || event.defaultPrevented || event.ctrlKey || event.shiftKey || event.altKey || event.metaKey
+      || event.deltaMode !== 0 || !event.deltaY || Math.abs(event.deltaX) > Math.abs(event.deltaY) || !isVirtual()) return;
+    event.preventDefault();
+    delta += event.deltaY;
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      const amount = Math.round(delta);
+      delta -= amount;
+      if (!amount || !isVirtual()) return;
+      viewport.scrollTop += amount;
+      refresh();
+    });
+  }, { passive: false });
+}
+
+function _virtualQueueWindow(total, height, first, buffer) {
+  const needed = Math.min(total, Math.ceil(height / VIRTUAL_ROW_HEIGHT) + 1 + 2 * buffer);
+  const startIdx = Math.max(0, Math.min(first - buffer, total - needed));
+  return { startIdx, endIdx: startIdx + needed, needed };
 }
 
 function _createVirtualSpacerRow() {
@@ -3938,6 +4026,8 @@ function _syncRowStatusTooltip(tr, explicitJob = null) {
 
 const UI_UPDATE_INTERVAL = 200;
 const _uiDirty = { table: false, stats: false, actions: false };
+let _queueProgressFrame = null;
+const _pendingProgressJobs = new Set();
 let _uiRafId = 0;
 let _uiThrottleTimer = null;
 
@@ -3949,7 +4039,11 @@ function _flushUiUpdates() {
   _uiDirty.table = false;
   _uiDirty.stats = false;
   _uiDirty.actions = false;
-  if (doTable) renderQueueTable();
+  if (doTable || _pendingProgressJobs.size) {
+    const refreshTable = doTable || !_refreshTransferRows(_queueProgressFrame, _pendingProgressJobs);
+    _pendingProgressJobs.clear();
+    if (refreshTable) renderQueueTable();
+  }
   if (doActions) updateQueueActionButtons();
   if (doStats) {
     updateStatusBar();
@@ -4034,8 +4128,9 @@ function applyRecentSelectionClasses() {
   }
 }
 
-function scheduleThrottledUIUpdate() {
-  _scheduleUiFlush({ table: true, stats: true, actions: true }, true);
+function scheduleThrottledUIUpdate(job) {
+  if (job) _pendingProgressJobs.add(job);
+  _scheduleUiFlush({ table: !job, stats: true, actions: !job }, true);
 }
 
 function scheduleStatusChangeUpdate() {
@@ -4323,8 +4418,17 @@ function _matchesUploadSidebarFilter(job, filter = uploadSidebarFilter) {
   return true;
 }
 
+const _queueSearchNames = new WeakMap();
 function _matchesQueueDetailFilter(job) {
-  if (queueSearchQuery && !String(job.fileName || '').toLocaleLowerCase(getUiLocale()).includes(queueSearchQuery)) return false;
+  if (queueSearchQuery) {
+    const locale = getUiLocale();
+    let entry = _queueSearchNames.get(job);
+    if (!entry || entry.name !== job.fileName || entry.locale !== locale) {
+      entry = { name: job.fileName, locale, text: String(job.fileName || '').toLocaleLowerCase(locale) };
+      _queueSearchNames.set(job, entry);
+    }
+    if (!entry.text.includes(queueSearchQuery)) return false;
+  }
   if (queueHosterFilter && job.hoster !== queueHosterFilter) return false;
   if (queueStatusFilter === 'active') return _isJobActiveForStats(job);
   if (queueStatusFilter === 'waiting') return _isJobWaitingForStats(job);
@@ -4393,8 +4497,8 @@ let _megaTwinSplitPct = (() => {
   return MEGA_SPLIT_DEFAULT_PCT;
 })();
 const MEGA_TWIN_VIRTUAL_THRESHOLD = 60;
-const MEGA_TWIN_VIRTUAL_OVERSCAN = 20;
-const MEGA_TWIN_VIRTUAL_REWINDOW_MARGIN = 8;
+const MEGA_TWIN_VIRTUAL_OVERSCAN = 6;
+const MEGA_TWIN_VIRTUAL_REWINDOW_MARGIN = 2;
 let _megaVPoolTbody = null;
 let _megaVPoolTop = null;
 let _megaVPoolBot = null;
@@ -4411,8 +4515,9 @@ let _megaTwinSelectionAnchorKey = null;
 let _activeQueuePane = 'queueMainPane';
 
 function _setQueuePaneSelection(select) {
-  const change = id => select ? selectedJobIds.add(id) : selectedJobIds.delete(id);
-  if (_megaTwinSplitActive && _activeQueuePane === 'megaTwinPane') {
+  const pane = _megaTwinSplitActive ? _activeQueuePane : 'queueMainPane';
+  const change = id => select ? selectedJobIds.add(id, pane) : selectedJobIds.delete(id);
+  if (pane === 'megaTwinPane') {
     for (const group of _megaTwinGroupsCache) group.jobIds.forEach(change);
     _megaTwinSelectionAnchorKey = select ? _megaTwinGroupsCache[0]?.key ?? null : null;
   } else {
@@ -4606,7 +4711,9 @@ function _partitionQueueJobsForMegaSplit(allJobs, visibleJobs) {
 
   let totalLeftSpeedBps = 0;
   let hasMegaDownloads = false;
-  const leftHostersByKey = new Map();
+  const unfiltered = visibleJobs === allJobs;
+  const visibleLeftGroups = [];
+  const leftHostersByKey = unfiltered ? null : new Map();
   for (const [key, bucket] of allLeftGroupBuckets.entries()) {
     const meta = megaGroupsMeta.get(key);
     const hosters = [];
@@ -4619,8 +4726,9 @@ function _partitionQueueJobsForMegaSplit(allJobs, visibleJobs) {
       }
     }
     const effectiveHosters = hosters.length > 0 ? hosters : meta.hosters;
-    leftHostersByKey.set(key, effectiveHosters);
     const resolved = _resolveMegaGroupMetrics(key, bucket, effectiveHosters, meta.order);
+    if (unfiltered) visibleLeftGroups.push(resolved);
+    else leftHostersByKey.set(key, effectiveHosters);
     totalLeftSpeedBps += resolved.speedBps;
     if (resolved.phase === 'starting' || resolved.phase === 'downloading' || resolved.phase === 'queued') hasMegaDownloads = true;
   }
@@ -4630,6 +4738,7 @@ function _partitionQueueJobsForMegaSplit(allJobs, visibleJobs) {
   for (let i = 0; i < visibleJobs.length; i++) {
     const j = visibleJobs[i];
     if (allLeftJobIds.has(j.id)) {
+      if (unfiltered) continue;
       const key = _getMegaFileGroupKey(j);
       let bucket = visibleLeftBuckets.get(key);
       if (!bucket) {
@@ -4642,7 +4751,6 @@ function _partitionQueueJobsForMegaSplit(allJobs, visibleJobs) {
     }
   }
 
-  const visibleLeftGroups = [];
   for (const [key, bucket] of visibleLeftBuckets.entries()) {
     const meta = megaGroupsMeta.get(key);
     visibleLeftGroups.push(_resolveMegaGroupMetrics(key, bucket, leftHostersByKey.get(key) || meta.hosters, meta.order));
@@ -4713,12 +4821,13 @@ function _applyMegaSplitWidth(pct) {
   const clamped = Math.min(MEGA_SPLIT_MAX_PCT, Math.max(MEGA_SPLIT_MIN_PCT, Math.round(pct * 10) / 10));
   _megaTwinSplitPct = clamped;
   const pane = document.getElementById('megaTwinPane');
-  if (pane) {
-    pane.style.flexBasis = `${clamped}%`;
-    pane.style.width = `${clamped}%`;
+  const width = clamped + '%';
+  if (pane && (pane.style.flexBasis !== width || pane.style.width !== width)) {
+    pane.style.flexBasis = width;
+    pane.style.width = width;
+    const divider = document.getElementById('megaTwinDivider');
+    if (divider) divider.setAttribute('aria-valuenow', String(Math.round(clamped)));
   }
-  const divider = document.getElementById('megaTwinDivider');
-  if (divider) divider.setAttribute('aria-valuenow', String(Math.round(clamped)));
 }
 
 function _saveMegaSplitPct(pct) {
@@ -4986,6 +5095,10 @@ function _resetMegaTwinVirtualPool() {
   if (_hoveredMegaTwinRow && _megaVPoolRows.includes(_hoveredMegaTwinRow)) {
     _hoveredMegaTwinRow = null;
   }
+  if (_megaVPoolTbody) {
+    delete _megaVPoolTbody.dataset.virtual;
+    _megaVPoolTbody.style.height = '';
+  }
   _megaVPoolTbody = null;
   _megaVPoolTop = null;
   _megaVPoolBot = null;
@@ -5013,7 +5126,20 @@ function _renderMegaTwinVirtualRows(megaBody, groups, fromScroll = false) {
   const totalGroups = groups.length;
   const viewportHeight = Math.max(scrollContainer.clientHeight, 200);
   const maxScrollTop = Math.max(0, totalGroups * VIRTUAL_ROW_HEIGHT - viewportHeight);
-  const scrollTop = Math.min(Math.max(0, scrollContainer.scrollTop || 0), maxScrollTop);
+  let scrollTop = Math.min(Math.max(0, scrollContainer.scrollTop || 0), maxScrollTop);
+  if (!fromScroll && _megaVPoolTotal > totalGroups && _megaVPoolTbody === megaBody && scrollTop > 0) {
+    const index = Math.floor(scrollTop / VIRTUAL_ROW_HEIGHT);
+    const anchor = _megaVPoolRows[index - _megaVPoolStart]?.dataset.megaKey;
+    if (anchor && anchor !== groups[index]?.key) {
+      const first = Math.max(0, index - (_megaVPoolTotal - totalGroups));
+      for (let i = first; i < index; i++) {
+        if (groups[i].key !== anchor) continue;
+        scrollTop = Math.max(0, scrollTop + (i - index) * VIRTUAL_ROW_HEIGHT);
+        scrollContainer.scrollTop = scrollTop;
+        break;
+      }
+    }
+  }
   const visStart = Math.max(0, Math.floor(scrollTop / VIRTUAL_ROW_HEIGHT));
   const visEnd = Math.min(totalGroups, Math.ceil((scrollTop + viewportHeight) / VIRTUAL_ROW_HEIGHT));
 
@@ -5023,7 +5149,7 @@ function _renderMegaTwinVirtualRows(megaBody, groups, fromScroll = false) {
     && _megaVPoolTop.parentNode === megaBody
     && _megaVPoolBot.parentNode === megaBody;
 
-  if (poolMounted && _megaVPoolTotal === totalGroups) {
+  if (poolMounted && _megaVPoolTotal === totalGroups && _megaVPoolRows.length <= visEnd - visStart + 2 * MEGA_TWIN_VIRTUAL_OVERSCAN + 1) {
     const coversStart = _megaVPoolStart === 0 || _megaVPoolStart <= visStart - MEGA_TWIN_VIRTUAL_REWINDOW_MARGIN;
     const coversEnd = _megaVPoolEnd === totalGroups || _megaVPoolEnd >= visEnd + MEGA_TWIN_VIRTUAL_REWINDOW_MARGIN;
     if (coversStart && coversEnd) {
@@ -5047,9 +5173,7 @@ function _renderMegaTwinVirtualRows(megaBody, groups, fromScroll = false) {
     }
   }
 
-  const startIdx = Math.max(0, visStart - MEGA_TWIN_VIRTUAL_OVERSCAN);
-  const endIdx = Math.min(totalGroups, visEnd + MEGA_TWIN_VIRTUAL_OVERSCAN);
-  const needed = Math.max(0, endIdx - startIdx);
+  const { startIdx, endIdx, needed } = _virtualQueueWindow(totalGroups, viewportHeight, visStart, MEGA_TWIN_VIRTUAL_OVERSCAN);
   const topPadPx = startIdx * VIRTUAL_ROW_HEIGHT;
   const botPadPx = Math.max(0, (totalGroups - endIdx) * VIRTUAL_ROW_HEIGHT);
   const topPad = `${topPadPx}px`;
@@ -5057,7 +5181,9 @@ function _renderMegaTwinVirtualRows(megaBody, groups, fromScroll = false) {
   const topDisplay = topPadPx > 0 ? '' : 'none';
   const botDisplay = botPadPx > 0 ? '' : 'none';
 
+  if (_megaVPoolTotal !== totalGroups || !poolMounted) megaBody.style.height = totalGroups * VIRTUAL_ROW_HEIGHT + 'px';
   if (!poolMounted) {
+    megaBody.dataset.virtual = 'true';
     const topSpacer = _createMegaTwinVirtualSpacerRow();
     const botSpacer = _createMegaTwinVirtualSpacerRow();
     topSpacer.style.height = topPad;
@@ -5069,6 +5195,7 @@ function _renderMegaTwinVirtualRows(megaBody, groups, fromScroll = false) {
     const rows = new Array(needed);
     for (let i = 0; i < needed; i++) {
       const tr = _createMegaTwinRowElement();
+      tr.style.transform = 'translateY(' + (startIdx + i) * VIRTUAL_ROW_HEIGHT + 'px)';
       _updateMegaTwinRowInPlace(tr, groups[startIdx + i]);
       rows[i] = tr;
       frag.appendChild(tr);
@@ -5111,6 +5238,8 @@ function _renderMegaTwinVirtualRows(megaBody, groups, fromScroll = false) {
     } else {
       tr = recycled.length > 0 ? recycled.pop() : _createMegaTwinRowElement();
     }
+    const offset = 'translateY(' + (startIdx + i) * VIRTUAL_ROW_HEIGHT + 'px)';
+    if (tr.style.transform !== offset) tr.style.transform = offset;
     _updateMegaTwinRowInPlace(tr, group);
     nextRows[i] = tr;
   }
@@ -5254,8 +5383,8 @@ function _bindMegaTwinListeners() {
   if (megaContainer) {
     megaContainer.addEventListener('scroll', _onMegaTwinScroll, { passive: true });
     if (typeof window.ResizeObserver !== 'undefined') {
-      new window.ResizeObserver(() => {
-        _onMegaTwinScroll();
+      new window.ResizeObserver(entries => {
+        if (entries[0].contentRect.height > 0) _onMegaTwinScroll();
       }).observe(megaContainer);
     }
   }
@@ -5284,20 +5413,30 @@ function _bindMegaTwinListeners() {
     divider.addEventListener('pointerdown', (ev) => {
       if (window.innerWidth <= 999) return;
       ev.preventDefault();
+      const rect = splitEl.getBoundingClientRect();
+      if (rect.width <= 0) return;
       divider.classList.add('is-dragging');
       document.body.classList.add('is-resizing-h');
       if (typeof divider.setPointerCapture === 'function') {
         try { divider.setPointerCapture(ev.pointerId); } catch {}
       }
 
-      const onMove = (moveEv) => {
-        const rect = splitEl.getBoundingClientRect();
-        if (rect.width <= 0) return;
-        const rawPct = ((moveEv.clientX - rect.left) / rect.width) * 100;
-        _applyMegaSplitWidth(rawPct);
+      let pendingWidth = _megaTwinSplitPct;
+      let dragFrame = 0;
+      const applyWidth = () => {
+        dragFrame = 0;
+        _applyMegaSplitWidth(pendingWidth);
+      };
+      const onMove = moveEv => {
+        pendingWidth = ((moveEv.clientX - rect.left) / rect.width) * 100;
+        if (!dragFrame) dragFrame = requestAnimationFrame(applyWidth);
       };
 
       const onUp = () => {
+        if (dragFrame) {
+          window.cancelAnimationFrame(dragFrame);
+          applyWidth();
+        }
         divider.classList.remove('is-dragging');
         document.body.classList.remove('is-resizing-h');
         window.removeEventListener('pointermove', onMove);
@@ -5365,7 +5504,7 @@ function _renderMegaTwinPane(partition) {
     _applyMegaSplitWidth(_megaTwinSplitPct);
     const isEn = uiLocalizer.getLanguage() === 'en';
     const megaTitle = `${isEn ? 'MEGA Downloads' : 'MEGA-Downloads'} (${_formatUiInteger(partition.visibleLeftGroups.length)})`;
-    const speedLabel = partition.totalLeftSpeedBps > 0 ? `· ${_formatMegaSpeedLabel(partition.totalLeftSpeedBps)}` : '';
+    const speedLabel = '· ' + (_formatMegaSpeedLabel(partition.totalLeftSpeedBps) || '0 B/s');
     const collapseLabel = isEn ? 'Collapse MEGA downloads' : 'MEGA-Downloads einklappen';
     const activeRightCount = partition.visibleRightJobs.reduce((acc, j) => acc + (_isJobActiveForStats(j) ? 1 : 0), 0);
     const queueTitle = `${isEn ? 'Upload Queue' : 'Upload-Queue'} (${_formatUiInteger(partition.visibleRightJobs.length)})`;
@@ -5457,6 +5596,48 @@ function _renderMegaTwinPane(partition) {
   }
 }
 
+function _refreshTransferRows(frame, changes) {
+  if (!frame || frame.source !== queueJobs || frame.revision !== _queueStructureRev || frame.epoch !== _queueRenderEpoch
+    || _hasActiveQueueFilters() || (queueSortState.key && !_STATIC_SORT_KEYS.has(queueSortState.key))
+    || frame.groups !== _megaTwinGroupsCache) return false;
+
+  let speed = 0;
+  let megaChanged = false;
+  for (const group of frame.groups) {
+    if (group.jobs.some(job => changes.has(job))) {
+      const current = _resolveMegaGroupMetrics(group.key, group.jobs, group.hosters, group.order);
+      if (current.phase !== group.phase) return false;
+      Object.assign(group, current);
+      megaChanged = true;
+    }
+    speed += group.speedBps;
+  }
+
+  if (megaChanged) {
+    syncMegaSpeedSparkline(true, speed);
+    if (_megaTwinSplitActive && frame.megaBody) {
+      const caption = document.getElementById('megaTwinCaptionMeta');
+      const text = caption ? '· ' + (_formatMegaSpeedLabel(speed) || '0 B/s') : '';
+      if (caption && _megaTwinCaptionCache.megaMeta !== text) {
+        caption.textContent = text;
+        _megaTwinCaptionCache.megaMeta = text;
+      }
+      const rows = _megaVPoolTbody === frame.megaBody ? _megaVPoolRows : frame.megaBody.children;
+      for (const row of rows) {
+        const group = row._renderedGroup;
+        if (group && group.jobs.some(job => changes.has(job))) _updateMegaTwinRowInPlace(row, group);
+      }
+    }
+  }
+
+  const rows = _vPoolTbody === frame.body ? _vPoolRows : frame.body.children;
+  for (const row of rows) {
+    const job = row._renderedJob;
+    if (job && changes.has(job)) _updateRowInPlace(row, job);
+  }
+  return true;
+}
+
 function renderQueueTable() {
   const tbody = document.getElementById('queueBody');
   if (!tbody) return;
@@ -5464,8 +5645,15 @@ function renderQueueTable() {
   _bindMegaTwinListeners();
   syncQueueHosterFilterOptions();
   const visibleJobs = _getVisibleQueueJobs();
-  const selectionChanged = _normalizeQueueSelectionToVisible(visibleJobs);
+  let selectionChanged = _normalizeQueueSelectionToVisible(visibleJobs);
   const partition = _partitionQueueJobsForMegaSplit(queueJobs, visibleJobs);
+  if (selectedJobIds.dropMoved(partition.allLeftJobIds)) {
+    selectionChanged = true;
+    if (!selectedJobIds.has(selectionAnchorJobId)) selectionAnchorJobId = null;
+    if (_megaTwinSelectionAnchorKey && !partition.visibleLeftGroups.some(group => group.key === _megaTwinSelectionAnchorKey)) {
+      _megaTwinSelectionAnchorKey = partition.visibleLeftGroups.find(group => group.jobIds.some(id => selectedJobIds.has(id)))?.key ?? null;
+    }
+  }
 
   if (_prevLeftMegaJobIds.size > 0) {
     const now = Date.now();
@@ -5482,8 +5670,23 @@ function renderQueueTable() {
 
   _renderMegaTwinPane(partition);
   syncMegaSpeedSparkline(partition.hasMegaDownloads, partition.totalLeftSpeedBps);
+  _queueProgressFrame = visibleJobs === queueJobs ? {
+    source: queueJobs,
+    revision: _queueStructureRev,
+    epoch: _queueRenderEpoch,
+    groups: partition.visibleLeftGroups,
+    body: tbody,
+    megaBody: document.getElementById('megaTwinBody')
+  } : null;
 
-  _sortedJobsCache = sortQueueJobs(partition.visibleRightJobs);
+  const right = partition.visibleRightJobs;
+  if (!queueSortState.key) {
+    _sortedJobsCache = right;
+  } else {
+    const previous = _queueSortSource;
+    if (right.length !== previous.length || right.some((job, i) => previous[i] !== job)) _queueSortSource = right;
+    _sortedJobsCache = sortQueueJobs(_queueSortSource);
+  }
   if (selectionChanged) updateQueueActionButtons();
   const totalRows = _sortedJobsCache.length;
   const queueContainer = document.getElementById('queueContainer');
@@ -5640,7 +5843,7 @@ function _renderVirtualRows(tbody, fromScroll = false) {
   const visEnd = Math.min(totalRows, Math.ceil((scrollTop + viewportHeight) / VIRTUAL_ROW_HEIGHT));
 
   const poolMounted = _vPoolTbody === tbody && _vPoolTop && _vPoolBot && _vPoolTop.parentNode === tbody && _vPoolBot.parentNode === tbody;
-  if (poolMounted && _vPoolTotal === totalRows) {
+  if (poolMounted && _vPoolTotal === totalRows && _vPoolRows.length <= visEnd - visStart + 2 * VIRTUAL_OVERSCAN + 1) {
     const coversStart = _vPoolStart === 0 || _vPoolStart <= visStart - VIRTUAL_REWINDOW_MARGIN;
     const coversEnd = _vPoolEnd === totalRows || _vPoolEnd >= visEnd + VIRTUAL_REWINDOW_MARGIN;
     if (coversStart && coversEnd) {
@@ -5653,9 +5856,7 @@ function _renderVirtualRows(tbody, fromScroll = false) {
     }
   }
 
-  const startIdx = Math.max(0, visStart - VIRTUAL_OVERSCAN);
-  const endIdx = Math.min(totalRows, visEnd + VIRTUAL_OVERSCAN);
-  const needed = Math.max(0, endIdx - startIdx);
+  const { startIdx, endIdx, needed } = _virtualQueueWindow(totalRows, viewportHeight, visStart, VIRTUAL_OVERSCAN);
   const topPadPx = startIdx * VIRTUAL_ROW_HEIGHT;
   const botPadPx = Math.max(0, (totalRows - endIdx) * VIRTUAL_ROW_HEIGHT);
   const topPad = `${topPadPx}px`;
@@ -5692,10 +5893,16 @@ function _renderVirtualRows(tbody, fromScroll = false) {
     return;
   }
 
-  const sameTotal = _vPoolTotal === totalRows;
   const overlapStart = Math.max(_vPoolStart, startIdx);
   const overlapEnd = Math.min(_vPoolEnd, endIdx);
-  if (sameTotal && overlapEnd > overlapStart && _vPoolStart >= 0) {
+  const focusedRow = document.activeElement;
+  if (focusedRow?.parentNode === tbody) {
+    const index = _vPoolStart + _vPoolRows.indexOf(focusedRow);
+    if (index < overlapStart || index >= overlapEnd || focusedRow.dataset.jobId !== _sortedJobsCache[index]?.id) {
+      focusedRow.blur();
+    }
+  }
+  if (overlapEnd > overlapStart && _vPoolStart >= 0) {
     const dropTop = overlapStart - _vPoolStart;
     const dropBot = _vPoolEnd - overlapEnd;
     const kept = _vPoolRows.slice(dropTop, _vPoolRows.length - dropBot);
@@ -5731,30 +5938,23 @@ function _renderVirtualRows(tbody, fromScroll = false) {
     for (let i = 0; i < recycled.length; i++) {
       recycled[i].remove();
     }
-    if (!fromScroll) {
+    if (!fromScroll || _vPoolTotal !== totalRows) {
       for (let i = 0; i < kept.length; i++) {
         _updateRowInPlace(kept[i], _sortedJobsCache[overlapStart + i]);
       }
     }
     _vPoolRows = headRows.concat(kept, tailRows);
   } else {
-    if (_vPoolRows.length < needed) {
-      const frag = document.createDocumentFragment();
-      for (let i = _vPoolRows.length; i < needed; i++) {
-        const tr = _createPoolRowElement();
-        _vPoolRows.push(tr);
-        frag.appendChild(tr);
-      }
-      tbody.insertBefore(frag, _vPoolBot);
-    } else if (_vPoolRows.length > needed) {
-      for (let i = needed; i < _vPoolRows.length; i++) {
-        _vPoolRows[i].remove();
-      }
-      _vPoolRows.length = needed;
-    }
+    const frag = document.createDocumentFragment();
+    frag.appendChild(_vPoolTop);
     for (let i = 0; i < needed; i++) {
-      _updateRowInPlace(_vPoolRows[i], _sortedJobsCache[startIdx + i]);
+      const row = _vPoolRows[i] || (_vPoolRows[i] = _createPoolRowElement());
+      _updateRowInPlace(row, _sortedJobsCache[startIdx + i]);
+      frag.appendChild(row);
     }
+    _vPoolRows.length = needed;
+    frag.appendChild(_vPoolBot);
+    tbody.replaceChildren(frag);
   }
 
   if (_vPoolTop.style.height !== topPad) _vPoolTop.style.height = topPad;
@@ -5768,7 +5968,7 @@ function _renderVirtualRows(tbody, fromScroll = false) {
 }
 
 function _onQueueScroll() {
-  if (_sortedJobsCache.length < VIRTUAL_SCROLL_THRESHOLD) return;
+  if (_sortedJobsCache.length < VIRTUAL_SCROLL_THRESHOLD || !document.getElementById('upload-view').classList.contains('active')) return;
   const tbody = document.getElementById('queueBody');
   if (tbody) _renderVirtualRows(tbody, true);
 }
@@ -6430,9 +6630,9 @@ function showContextMenu(x, y) {
   const deleteHosterSubmenu = menu.querySelector('.ctx-hoster-delete-submenu');
   const deleteHosterContainer = menu.querySelector('.ctx-hoster-delete-items');
   const hosterCounts = _getHosterCounts();
-  deleteHosterContainer.innerHTML = '';
-  if (hosterCounts.size > 0) {
-    deleteHosterSubmenu.style.display = '';
+  const locale = getUiLocale();
+  if (deleteHosterContainer._counts !== hosterCounts || deleteHosterContainer._locale !== locale) {
+    const fragment = document.createDocumentFragment();
     hosterCounts.forEach((count, hoster) => {
       const item = document.createElement('div');
       item.className = 'ctx-item ctx-item-danger';
@@ -6440,10 +6640,12 @@ function showContextMenu(x, y) {
       item.setAttribute('role', 'menuitem');
       item.tabIndex = -1;
       item.textContent = `${getHosterLabel(hoster)} (${_formatUiInteger(count)})`;
-      deleteHosterContainer.appendChild(item);
+      fragment.appendChild(item);
     });
-  } else {
-    deleteHosterSubmenu.style.display = 'none';
+    deleteHosterContainer.replaceChildren(fragment);
+    deleteHosterContainer._counts = hosterCounts;
+    deleteHosterContainer._locale = locale;
+    deleteHosterSubmenu.style.display = hosterCounts.size ? '' : 'none';
   }
 
   const maxHeight = Math.max(120, window.innerHeight - 16);
@@ -6460,9 +6662,7 @@ function showContextMenu(x, y) {
   contextMenuReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   getVisibleContextMenuItems(menu)[0]?.focus();
 
-  menu.querySelectorAll('.ctx-submenu-items').forEach(sub => {
-    positionContextSubmenu(sub);
-  });
+
 }
 
 function positionContextSubmenu(sub) {
@@ -8553,7 +8753,9 @@ function _handleProgressImpl(data) {
     || (data.status === 'getting-server' && prevStatus === 'getting-server' && prevMegaPhase === nextMegaPhase)
     || (data.status === 'queued' && prevStatus === 'queued' && prevMegaPhase === nextMegaPhase)
   ) {
-    scheduleThrottledUIUpdate();
+    const progressOnly = !persistableChanged && prevStatus === 'uploading' && data.status === 'uploading'
+      && (job.megaPhase === 'downloading' || (!isActiveMegaProgress && job.sourceType !== 'mega'));
+    scheduleThrottledUIUpdate(progressOnly ? job : null);
   } else {
     scheduleStatusChangeUpdate();
   }
@@ -9342,6 +9544,8 @@ function _syncSidebarIndicator(button, immediate = false) {
   }
   if (width <= 0 || height <= 0) return;
   const firstPosition = indicator.dataset.ready !== 'true';
+  const transform = `translate(${left}px, ${top}px)`;
+  if (!firstPosition && indicator.style.width === width + 'px' && indicator.style.height === height + 'px' && indicator.style.transform === transform) return;
   const prevRaf = _sidebarIndicatorTransitionRafs.get(indicator);
   if (prevRaf) {
     window.cancelAnimationFrame(prevRaf);
@@ -9350,9 +9554,8 @@ function _syncSidebarIndicator(button, immediate = false) {
   if (immediate || firstPosition) indicator.style.transition = 'none';
   indicator.style.width = `${width}px`;
   indicator.style.height = `${height}px`;
-  indicator.style.transform = `translate(${left}px, ${top}px)`;
+  indicator.style.transform = transform;
   if (immediate || firstPosition) {
-    void indicator.offsetWidth;
     const rafId = window.requestAnimationFrame(() => {
       _sidebarIndicatorTransitionRafs.delete(indicator);
       indicator.style.transition = '';
@@ -9453,12 +9656,7 @@ function _getEnabledAccountCount() {
 function syncQueueHosterFilterOptions() {
   const select = document.getElementById('queueHosterFilter');
   if (!select) return;
-  const hosterSet = new Set();
-  for (let i = 0; i < queueJobs.length; i++) {
-    const h = queueJobs[i].hoster;
-    if (h) hosterSet.add(h);
-  }
-  const names = Array.from(hosterSet).sort(_collatorSimple.compare);
+  const names = Array.from(_getHosterCounts().keys()).filter(Boolean).sort(_collatorSimple.compare);
   const sig = `${uiLocalizer.getLanguage()}|${names.join('|')}`;
   if (sig === _lastQueueHosterFilterSig) return;
   _lastQueueHosterFilterSig = sig;
@@ -9761,7 +9959,8 @@ function drawMegaSpeedSparkline() {
   if (!megaSpeedVisible) return;
   const canvas = document.getElementById('megaSpeedCanvas');
   const blue = document.documentElement.dataset.theme === 'light' ? '#186ac9' : '#56adff';
-  drawSpeedHistory(canvas, canvas.clientWidth, canvas.clientHeight, megaSpeedState.history, blue);
+  const size = canvas._chartSize;
+  drawSpeedHistory(canvas, size?.width ?? canvas.clientWidth, size?.height ?? canvas.clientHeight, megaSpeedState.history, blue);
 }
 
 function drawUploadSpeedSparkline() {
@@ -9836,7 +10035,11 @@ function initUploadSpeedSparkline() {
   _sparklineInitialized = true;
   document.querySelector('.upload-speed-baseline')?.remove();
   if (typeof window.ResizeObserver !== 'undefined') {
-    new window.ResizeObserver(drawMegaSpeedSparkline).observe(document.getElementById('megaSpeedCanvas'));
+    new window.ResizeObserver(entries => {
+      const { target, contentRect } = entries[0];
+      target._chartSize = contentRect;
+      drawMegaSpeedSparkline();
+    }).observe(document.getElementById('megaSpeedCanvas'));
   }
   _refreshSparklineStrokeColor();
   const canvas = document.getElementById('uploadSpeedCanvas');
@@ -14514,22 +14717,34 @@ function _renderHistoryErrorState(container, error) {
 }
 
 let _historyLoadGeneration = 0;
+let _historyLocale = '';
 async function loadHistory() {
   const generation = ++_historyLoadGeneration;
   _historyLoadError = false;
   const container = document.getElementById('historyContainer');
-  if (container) container.innerHTML = `<p class="empty-state history-loading-state">${localizeUiText('Wird geladen…')}</p>`;
+  const loader = container && !container.childElementCount ? setTimeout(() => {
+    if (generation !== _historyLoadGeneration || container.childElementCount) return;
+    const message = document.createElement('p');
+    message.className = 'empty-state history-loading-state';
+    message.textContent = localizeUiText('Wird geladen…');
+    container.appendChild(message);
+  }, 350) : null;
   let history;
   try {
-    history = await window.api.getHistory();
+    history = await readRendererHistory();
   } catch (error) {
     if (generation !== _historyLoadGeneration) return;
     _renderHistoryErrorState(container, error);
     return;
+  } finally {
+    if (loader) clearTimeout(loader);
   }
   if (generation !== _historyLoadGeneration) return;
   try {
     const historyList = Array.isArray(history) ? history : [];
+    const preserveRows = _historyEverLoaded && window._historyForStats === historyList && _historyLocale === getUiLocale()
+      && container?.querySelector('#historyBody');
+    _historyLocale = getUiLocale();
     window._historyForStats = historyList;
     _historyEverLoaded = true;
     _historyDirty = false;
@@ -14540,6 +14755,7 @@ async function loadHistory() {
       retSel.value = (config.globalSettings && config.globalSettings.historyRetention) || 'all';
       syncHistoryRetentionPicker();
     }
+    if (preserveRows) return;
     if (historyList.length === 0) {
       historyRowsData = [];
       _historyWorking = [];
@@ -14552,7 +14768,6 @@ async function loadHistory() {
       return;
     }
 
-    historySortState = { key: 'date', direction: 'desc' };
     historyRowsData = [];
     historySidebarCounts = { total: 0, success: 0, error: 0, skipped: 0 };
     let order = 0;
@@ -14593,7 +14808,7 @@ async function loadHistory() {
 async function exportHistory() {
   let history = null;
   try {
-    history = await window.api.getHistory();
+    history = await readRendererHistory();
   } catch (err) {
     await showAppAlert(`Export fehlgeschlagen: ${err?.message || err}`, 'Export fehlgeschlagen');
     return;
@@ -14694,8 +14909,8 @@ function _renderRecentVirtualRows() {
   if (!total) return;
   const scrollTop = wrap.scrollTop;
   const viewportHeight = Math.max(wrap.clientHeight, 400);
-  const startIdx = Math.max(0, Math.floor(scrollTop / VIRTUAL_ROW_HEIGHT) - VIRTUAL_OVERSCAN);
-  const endIdx = Math.min(total, Math.ceil((scrollTop + viewportHeight) / VIRTUAL_ROW_HEIGHT) + VIRTUAL_OVERSCAN);
+  const startIdx = Math.max(0, Math.floor(scrollTop / VIRTUAL_ROW_HEIGHT) - HISTORY_OVERSCAN);
+  const endIdx = Math.min(total, Math.ceil((scrollTop + viewportHeight) / VIRTUAL_ROW_HEIGHT) + HISTORY_OVERSCAN);
   if (startIdx === _recentLastRange.start && endIdx === _recentLastRange.end) return;
   _recentLastRange = { start: startIdx, end: endIdx };
   const topPad = startIdx * VIRTUAL_ROW_HEIGHT;
@@ -14816,12 +15031,8 @@ const HISTORY_RENDER_CAP = 2000;
 let _historyWorking = [];
 let _historyLastRange = { start: -1, end: -1 };
 let _historyListenersBound = false;
-let _historyScrollQueued = false;
-
 function _onHistoryScroll() {
-  if (_historyScrollQueued) return;
-  _historyScrollQueued = true;
-  requestAnimationFrame(() => { _historyScrollQueued = false; _renderHistoryVirtualRows(); });
+  _renderHistoryVirtualRows();
 }
 
 function _renderHistoryVirtualRows() {
@@ -14829,11 +15040,15 @@ function _renderHistoryVirtualRows() {
   const tbody = document.getElementById('historyBody');
   if (!container || !tbody) return;
   const total = _historyWorking.length;
-  const scrollTop = container.scrollTop;
   const viewportHeight = Math.max(container.clientHeight, 600);
-  const startIdx = Math.max(0, Math.floor(scrollTop / VIRTUAL_ROW_HEIGHT) - VIRTUAL_OVERSCAN);
-  const endIdx = Math.min(total, Math.ceil((scrollTop + viewportHeight) / VIRTUAL_ROW_HEIGHT) + VIRTUAL_OVERSCAN);
-  if (startIdx === _historyLastRange.start && endIdx === _historyLastRange.end) return;
+  const scrollTop = Math.max(0, Math.min(container.scrollTop, total * VIRTUAL_ROW_HEIGHT - viewportHeight));
+  const first = Math.floor(scrollTop / VIRTUAL_ROW_HEIGHT);
+  const last = Math.min(total, Math.ceil((scrollTop + viewportHeight) / VIRTUAL_ROW_HEIGHT));
+  if (_historyLastRange.start >= 0
+    && (_historyLastRange.start === 0 || first >= _historyLastRange.start + HISTORY_REWINDOW_MARGIN)
+    && (_historyLastRange.end === total || last <= _historyLastRange.end - HISTORY_REWINDOW_MARGIN)) return;
+  const startIdx = Math.max(0, first - HISTORY_OVERSCAN);
+  const endIdx = Math.min(total, last + HISTORY_OVERSCAN);
   _historyLastRange = { start: startIdx, end: endIdx };
   const topPad = startIdx * VIRTUAL_ROW_HEIGHT;
   const bottomPad = Math.max(0, (total - endIdx) * VIRTUAL_ROW_HEIGHT);
@@ -14901,9 +15116,18 @@ function renderHistoryTable(container) {
     return `<th class="sortable${active ? ' active' : ''}" data-history-sort="${key}" tabindex="0" aria-sort="${ariaSort}">${label}<span class="sort-indicator">${dir}</span></th>`;
   };
 
-  container.innerHTML = `<table class="results-table history-table"><thead><tr>
-    ${headerCell('date', 'Datum')}${headerCell('filename', 'Dateiname')}${headerCell('host', 'Hoster')}${headerCell('link', 'Ergebnis')}
-  </tr></thead><tbody id="historyBody" data-i18n-ignore="1"></tbody></table>`;
+  if (!container.querySelector('#historyBody')) {
+    container.innerHTML = `<table class="results-table history-table"><thead><tr>
+      ${headerCell('date', 'Datum')}${headerCell('filename', 'Dateiname')}${headerCell('host', 'Hoster')}${headerCell('link', 'Ergebnis')}
+    </tr></thead><tbody id="historyBody" data-i18n-ignore="1"></tbody></table>`;
+  } else {
+    for (const header of container.querySelectorAll('th[data-history-sort]')) {
+      const active = historySortState.key === header.dataset.historySort;
+      header.classList.toggle('active', active);
+      header.setAttribute('aria-sort', active ? (historySortState.direction === 'asc' ? 'ascending' : 'descending') : 'none');
+      header.querySelector('.sort-indicator').textContent = active ? (historySortState.direction === 'asc' ? '▲' : '▼') : '↕';
+    }
+  }
 
   if (!_historyListenersBound) {
     _historyListenersBound = true;
@@ -15382,11 +15606,14 @@ function setupListeners() {
   // Virtual scroll for large queues
   const queueContainer = document.getElementById('queueContainer');
   if (queueContainer) queueContainer.addEventListener('scroll', _onQueueScroll, { passive: true });
+  _bindVirtualWheel(queueContainer, () => _vPoolTbody !== null, _onQueueScroll);
+  _bindVirtualWheel(document.getElementById('megaTwinContainer'), () => _megaVPoolTbody !== null, _onMegaTwinScroll);
   if (queueContainer && typeof window.ResizeObserver !== 'undefined') {
     let lastObservedWidth = queueContainer.clientWidth;
-    new window.ResizeObserver(() => {
-      const width = queueContainer.clientWidth;
-      if (width > 0 && width !== lastObservedWidth) {
+    new window.ResizeObserver(entries => {
+      const width = Math.round(entries[0].contentRect.width);
+      if (width <= 0) return;
+      if (width !== lastObservedWidth) {
         lastObservedWidth = width;
         _applyFittedColumnWidths();
       }
@@ -16323,15 +16550,13 @@ function _applyFittedColumnWidths() {
     return;
   }
 
-  const ths = allThs.filter(th => {
-    const visible = window.getComputedStyle(th).display !== 'none';
-    if (!visible && th.style.width) th.style.width = '';
-    return visible;
-  });
-  if (!ths.length) return;
-
   const available = Math.floor(container.clientWidth);
   if (available <= 0) return;
+  const ths = allThs.filter(th => window.getComputedStyle(th).display !== 'none');
+  if (!ths.length) return;
+  if (ths.length !== allThs.length) {
+    for (const th of allThs) if (th.style.width && !ths.includes(th)) th.style.width = '';
+  }
   _lastFittedQueueWidth = available;
 
   const hasLegacyPx = ths.some(th => {
@@ -16466,11 +16691,16 @@ function _applyFittedColumnWidths() {
   });
 }
 
-let _columnRefitTimer = null;
-window.addEventListener('resize', () => {
-  clearTimeout(_columnRefitTimer);
-  _columnRefitTimer = setTimeout(_applyFittedColumnWidths, 60);
-});
+if (typeof window.ResizeObserver !== 'function') {
+  let columnRefitFrame = 0;
+  window.addEventListener('resize', () => {
+    if (columnRefitFrame) return;
+    columnRefitFrame = requestAnimationFrame(() => {
+      columnRefitFrame = 0;
+      _applyFittedColumnWidths();
+    });
+  });
+}
 
 function setupColumnResizing() {
   const headers = document.querySelectorAll('#queueTable th[data-col]');
@@ -16494,13 +16724,17 @@ function setupColumnResizing() {
       resizer.classList.add('dragging');
       document.body.classList.add('col-resizing');
 
-      const onMove = (ev) => {
-        const delta = ev.clientX - startX;
-        draggedWidth = Math.max(minDragWidth, startWidth + delta);
-        th.style.width = draggedWidth + 'px';
+      let dragFrame = 0;
+      const onMove = ev => {
+        draggedWidth = Math.max(minDragWidth, startWidth + ev.clientX - startX);
+        if (!dragFrame) dragFrame = requestAnimationFrame(() => {
+          dragFrame = 0;
+          th.style.width = draggedWidth + 'px';
+        });
       };
 
       const onUp = () => {
+        if (dragFrame) window.cancelAnimationFrame(dragFrame);
         document.removeEventListener('mousemove', onMove);
         document.removeEventListener('mouseup', onUp);
         window.removeEventListener('blur', onUp);

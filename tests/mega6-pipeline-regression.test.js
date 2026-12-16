@@ -399,9 +399,9 @@ test('MegaStageCoordinator hoster-fair admission prevents wave-1 hoster from sta
   await waitForCondition(() => startOrder.length === 2);
 
   while (startOrder.length < 12) {
-    const nextGate = gates.shift();
-    nextGate.resolve();
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    const started = startOrder.length;
+    gates.shift().resolve();
+    await waitForCondition(() => startOrder.length > started);
   }
 
   const first12 = startOrder.slice(0, 12);
@@ -410,12 +410,11 @@ test('MegaStageCoordinator hoster-fair admission prevents wave-1 hoster from sta
   assert.ok(voeInFirst12 >= 5, `expected >= 5 VOE downloads in first 12, got ${voeInFirst12} (${first12.join(',')})`);
   assert.ok(doodInFirst12 >= 5, `expected >= 5 DOOD downloads in first 12, got ${doodInFirst12} (${first12.join(',')})`);
 
-  while (startOrder.length < 30 || gates.length > 0) {
-    while (gates.length > 0) {
-      gates.shift().resolve();
-    }
-    await new Promise((resolve) => setTimeout(resolve, 5));
+  while (startOrder.length < allKeys.length) {
+    while (gates.length > 0) gates.shift().resolve();
+    await waitForCondition(() => gates.length > 0);
   }
+  while (gates.length > 0) gates.shift().resolve();
   await Promise.all(promises);
   await coordinator.cleanupBatch();
 
