@@ -4870,6 +4870,7 @@ input[type="checkbox"] {
 }
 
 .account-hoster-group {
+  container: account-group / inline-size;
   width: 100%;
   max-width: 1200px;
   margin: 0 auto;
@@ -4890,6 +4891,49 @@ input[type="checkbox"] {
   width: 150px;
   min-width: min(150px, 100%);
   max-width: 100%;
+}
+
+@container account-group (max-width: 1020px) {
+  .account-card {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: start;
+  }
+
+  .account-card-actions {
+    grid-column: 2 / -1;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+}
+
+@container account-group (max-width: 550px) {
+  .account-card {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .account-status,
+  .account-card-actions {
+    grid-column: 2;
+    justify-self: start;
+  }
+
+  .account-card-actions {
+    justify-content: flex-start;
+  }
+
+  .account-otp-action {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .account-otp-input {
+    flex: none;
+    width: 100%;
+  }
+
+  .account-otp-action .btn {
+    width: 100%;
+  }
 }
 
 .account-hoster-group-header {
@@ -5383,17 +5427,6 @@ input[type="checkbox"] {
     padding: 0 10px;
   }
 
-  .account-card {
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    align-items: start;
-  }
-
-  .account-card-actions {
-    grid-column: 2 / -1;
-    justify-content: flex-end;
-    flex-wrap: wrap;
-  }
-
   .upload-speed-sparkline {
     width: 142px;
     grid-template-columns: minmax(0, 1fr) max-content;
@@ -5610,34 +5643,6 @@ input[type="checkbox"] {
   .accounts-header-actions {
     width: 100%;
     justify-content: flex-end;
-  }
-
-  .account-card {
-    grid-template-columns: auto minmax(0, 1fr);
-  }
-
-  .account-status,
-  .account-card-actions {
-    grid-column: 2;
-    justify-self: start;
-  }
-
-  .account-card-actions {
-    justify-content: flex-start;
-  }
-
-  .account-otp-action {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
-  .account-otp-input {
-    flex: none;
-    width: 100%;
-  }
-
-  .account-otp-action .btn {
-    width: 100%;
   }
 
   .history-retention-select {
