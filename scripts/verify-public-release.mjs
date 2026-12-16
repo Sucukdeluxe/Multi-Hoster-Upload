@@ -118,6 +118,11 @@ const sourceFiles = [
   'renderer/app.js',
   'renderer/auto-resume.js',
   'renderer/drop-target.html',
+  'renderer/hoster-icons/byse.svg',
+  'renderer/hoster-icons/clouddrop.svg',
+  'renderer/hoster-icons/doodstream.ico',
+  'renderer/hoster-icons/vidmoly.png',
+  'renderer/hoster-icons/voe.png',
   'renderer/i18n.js',
   'renderer/index.html',
   'renderer/mcp.js',
@@ -183,7 +188,7 @@ const screenshotFiles = [
   'docs/screenshots/history.png'
 ];
 const allowedFiles = new Set([...sourceFiles, ...screenshotFiles]);
-const textExtensions = new Set(['.cjs', '.css', '.html', '.js', '.json', '.md', '.mjs', '.txt', '.yaml', '.yml']);
+const textExtensions = new Set(['.cjs', '.css', '.html', '.js', '.json', '.md', '.mjs', '.svg', '.txt', '.yaml', '.yml']);
 const binaryExtensions = new Set(['.ico', '.png']);
 const expectedScripts = {
   start: 'electron .',

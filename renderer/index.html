@@ -67,6 +67,12 @@
           <span class="header-update-label">Update</span>
         </button>
       </div>
+      <div class="upload-speed-sparkline" id="megaSpeedSparkline" title="Aktuelle MEGA-Download-Geschwindigkeit" aria-label="Aktuelle MEGA-Download-Geschwindigkeit" hidden>
+        <strong id="megaSpeedValue" data-i18n-ignore="1">0 B/s</strong>
+        <span class="upload-speed-chart" aria-hidden="true">
+          <canvas id="megaSpeedCanvas" width="232" height="44"></canvas>
+        </span>
+      </div>
       <div class="upload-speed-sparkline" id="uploadSpeedSparkline" title="Aktuelle Upload-Geschwindigkeit" aria-label="Aktuelle Upload-Geschwindigkeit">
         <span class="upload-speed-chart" aria-hidden="true">
           <span class="upload-speed-baseline"></span>
@@ -536,21 +542,32 @@
           <h3 id="accountModalTitle">Account hinzufügen</h3>
           <p id="accountModalSubtitle">Wähle einen Hoster und gib deine Zugangsdaten ein.</p>
         </div>
-        <button class="icon-btn" id="closeAccountModalBtn" aria-label="Schließen">&times;</button>
+        <button class="icon-btn" id="closeAccountModalBtn" aria-label="Schließen"><svg aria-hidden="true"><use href="#icon-close"></use></svg></button>
       </div>
       <div class="modal-body">
-        <div class="settings-row" id="accountHosterRow">
-          <label for="accountHosterSelect">Hoster</label>
-          <span class="settings-select-control account-hoster-select">
-            <select class="key-input" id="accountHosterSelect" name="hoster" autocomplete="off"></select>
-          </span>
+        <aside id="accountHosterRow">
+          <div class="account-search">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+            <input id="accountHosterSearch" class="key-input" type="search" placeholder="Hoster suchen…" aria-label="Hoster suchen" autocomplete="off">
+          </div>
+          <div id="accountHosterList" role="group" aria-label="Hoster"></div>
+          <p id="accountHosterEmpty" hidden>Kein Hoster gefunden.</p>
+        </aside>
+        <div class="account-form">
+          <div class="account-methods">
+            <h4 id="accountHosterTitle"></h4>
+            <div class="account-method-row">
+              <span id="accountMethodLabel">Anmeldemethode</span>
+              <div id="accountMethods" role="group" aria-labelledby="accountMethodLabel"></div>
+            </div>
+          </div>
+          <div class="settings-row">
+            <label for="accField_label">Label (optional)</label>
+            <input type="text" class="key-input" id="accField_label" name="accountLabel" autocomplete="off" placeholder="z. B. Hauptaccount, Premium, Kunde XY" maxlength="60">
+          </div>
+          <div id="accountCredsFields"></div>
+          <div class="account-modal-status" id="accountModalStatus" role="status" aria-live="polite"></div>
         </div>
-        <div class="settings-row">
-          <label for="accField_label">Label (optional)</label>
-          <input type="text" class="key-input" id="accField_label" name="accountLabel" autocomplete="off" placeholder="z. B. Hauptaccount, Premium, Kunde XY" maxlength="60">
-        </div>
-        <div id="accountCredsFields"></div>
-        <div class="account-modal-status" id="accountModalStatus" role="status" aria-live="polite"></div>
       </div>
       <div class="modal-footer">
         <button class="btn btn-secondary" id="cancelAccountModalBtn">Abbrechen</button>

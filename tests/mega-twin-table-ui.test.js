@@ -43,6 +43,37 @@ function extractFunction(name) {
   throw new Error(`Unbalanced braces for ${name}`);
 }
 
+it('selects and clears only the active queue pane including grouped and virtual rows', () => {
+  const state = {
+    _megaTwinSplitActive: true,
+    _activeQueuePane: 'queueMainPane',
+    _megaTwinGroupsCache: [{ key: 'file', jobIds: ['m1', 'm2'] }],
+    _sortedJobsCache: Array.from({ length: 300 }, (_, i) => ({ id: 'u' + i })),
+    selectedJobIds: new Set(),
+    applyQueueSelectionClasses() {},
+    updateQueueActionButtons() {}
+  };
+  vm.runInNewContext(extractFunction('_setQueuePaneSelection'), state);
+  state._setQueuePaneSelection(true);
+  assert.equal(state.selectedJobIds.size, 300);
+  assert.ok(state.selectedJobIds.has('u299'));
+  state._activeQueuePane = 'megaTwinPane';
+  state._setQueuePaneSelection(true);
+  assert.equal(state.selectedJobIds.size, 302);
+  state._setQueuePaneSelection(false);
+  assert.equal(state.selectedJobIds.size, 300);
+  assert.ok(!state.selectedJobIds.has('m1'));
+  state._setQueuePaneSelection(true);
+  state._activeQueuePane = 'queueMainPane';
+  state._setQueuePaneSelection(false);
+  assert.deepEqual([...state.selectedJobIds], ['m1', 'm2']);
+  state._megaTwinSplitActive = false;
+  state._activeQueuePane = 'megaTwinPane';
+  state.selectedJobIds.clear();
+  state._setQueuePaneSelection(true);
+  assert.equal(state.selectedJobIds.size, 300);
+});
+
 function createTwinRetrySandbox(initialJobs, opts = {}) {
   const queueJobs = initialJobs.map(j => ({ ...j }));
   const jobIndexById = new Map(queueJobs.map(j => [j.id, j]));
@@ -153,6 +184,19 @@ function createTwinRetrySandbox(initialJobs, opts = {}) {
 }
 
 describe('MEGA Twin-Table retry and partition flow', () => {
+  it('counts download speed once per file even with filters and multiple hosters', () => {
+    const jobs = ['a', 'a', 'b'].map((file, i) => ({
+      id: String(i), file: 'mega://file/' + file, hoster: String(i),
+      status: 'uploading', megaPhase: 'downloading', megaSpeedBytesPerSec: 3000000
+    }));
+    const { sandbox } = createTwinRetrySandbox(jobs);
+    const partition = sandbox._partitionQueueJobsForMegaSplit(jobs, [jobs[0]]);
+    assert.equal(partition.hasMegaDownloads, true);
+    assert.equal(partition.totalLeftSpeedBps, 6000000);
+    for (const job of jobs) job.megaPhase = 'staged-ready';
+    assert.equal(sandbox._partitionQueueJobsForMegaSplit(jobs, jobs).hasMegaDownloads, false);
+  });
+
   it('keeps retried right-pane hoster errors in Upload Queue without false jump to left MEGA pane when retained', async () => {
     const initialJobs = [
       {
