@@ -529,7 +529,7 @@ function createMegaTwinDomSandbox() {
     'let _megaVPoolStart = -1;',
     'let _megaVPoolEnd = -1;',
     'let _megaVPoolTotal = -1;',
-    'let _megaTwinScrollQueued = false;',
+
     'let _megaTwinSplitPct = 40;',
     'let _megaTwinCollapsed = false;',
     'let _megaTwinSplitActive = false;',
@@ -1168,6 +1168,7 @@ describe('Log-Audit Renderer Regression: Bug U3 (Virtualized #megaTwinBody)', ()
 
     megaContainer.scrollTop = 300 * 28;
     megaContainer.dispatchEvent('scroll', {});
+    assert.ok(megaBody.getElementsByClassName('queue-row').some(row => row.dataset.megaKey === groups600[300].key));
     flushRaf();
 
     const midRows = megaBody.getElementsByClassName('queue-row');

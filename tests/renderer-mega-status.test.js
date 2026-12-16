@@ -520,6 +520,53 @@ describe('Renderer app.js Wave-2 bugfix contracts', () => {
     throw new Error(`Unbalanced braces for ${name}`);
   }
 
+  it('locks the edited hoster and saves only the verified method on the same account', async () => {
+    const hoster = 'doodstream.com';
+    const original = { id: 'demo', enabled: false, authType: 'login', username: 'test@example.invalid', password: 'demo', label: 'Test' };
+    const hosters = { [hoster]: [{ id: 'first' }, original] };
+    const state = {
+      editingAccountId: original.id,
+      accountOption: { hoster, authType: 'api' },
+      config: { hosters },
+      findAccountById: () => ({ name: hoster, account: original }),
+      saveConfigTracked: async patch => { state.config = patch; }
+    };
+    vm.runInNewContext([
+      extractFunction('_determineHosterContext'),
+      extractFunction('_copyHosterTree'),
+      'async ' + extractFunction('_persistAccount')
+    ].join('\n'), state);
+    const ctx = state._determineHosterContext();
+    assert.equal(ctx.authType, 'api');
+    assert.equal(ctx.accountId, 'demo');
+    await state._persistAccount(ctx, { authType: 'api', enabled: true, apiKey: 'fixture', label: 'API' });
+    const accounts = state.config.hosters[hoster];
+    assert.equal(accounts.length, 2);
+    assert.deepEqual({ ...accounts[1] }, { id: 'demo', enabled: false, authType: 'api', apiKey: 'fixture', label: 'API' });
+    assert.equal(original.password, 'demo');
+    state.accountOption = { hoster, authType: 'login' };
+    await state._persistAccount(state._determineHosterContext(), original);
+    assert.deepEqual({ ...state.config.hosters[hoster][1] }, original);
+    state.accountOption = { hoster: 'voe.sx', authType: 'login' };
+    assert.equal(state._determineHosterContext(), null);
+  });
+
+  it('does not save while an email code is pending, invalid or superseded', async () => {
+    const { submitValidatedAccount } = require('../renderer/account-submit.js');
+    const saved = [];
+    const submit = (status, current = true) => submitValidatedAccount({
+      validate: async () => ({ status }),
+      isCurrent: () => current,
+      commit: () => saved.push(status)
+    });
+    assert.equal((await submit('otp_required')).status, 'otp_required');
+    assert.equal((await submit('error')).status, 'rejected');
+    assert.equal((await submit('ok', false)).status, 'stale');
+    assert.deepEqual(saved, []);
+    assert.equal((await submit('ok')).status, 'committed');
+    assert.deepEqual(saved, ['ok']);
+  });
+
   it('masks credentials <= 6 chars, guards formatDateTime(null), clamps hoster inputs, and rejects deterministic config write errors', () => {
     const helperCode = [
       extractFunction('pad'),

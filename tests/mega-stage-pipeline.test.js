@@ -170,6 +170,78 @@ test('MegaStageCoordinator suggestedDirectConcurrency scales 1->8, 2->6, 3+->4',
   await coordinator.cleanupBatch();
 });
 
+test('Five sleeping retries lend their download slots without losing stage reservations', async (t) => {
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-six-retries-'));
+  const coordinator = new MegaStageCoordinator({
+    tempRoot, maxConcurrentFiles: 11, maxActiveMegaDownloads: 6, maxDiskBytes: 1100, fileRetryDelayMs: 80
+  });
+  const failFirstWave = createDeferred();
+  const finish = createDeferred();
+  t.after(async () => {
+    failFirstWave.resolve();
+    finish.resolve();
+    await coordinator.cleanupBatch();
+    await fsp.rm(tempRoot, { recursive: true, force: true });
+  });
+  const started = new Set();
+  let active = 0;
+  let peak = 0;
+  for (let i = 0; i < 11; i++) {
+    coordinator.registerFilePlan('mega://file/R' + i, { nodeId: 'R' + i, fileSize: 100 }, ['voe.sx']);
+  }
+  coordinator.setDownloadFactory(async (meta, opts) => {
+    const first = !started.has(meta.nodeId);
+    started.add(meta.nodeId);
+    peak = Math.max(peak, ++active);
+    try {
+      if (first && Number(meta.nodeId.slice(1)) < 5) {
+        await failFirstWave.promise;
+        throw Object.assign(new Error('synthetic disconnect'), { code: 'ECONNRESET' });
+      }
+      await finish.promise;
+      await fsp.writeFile(opts.destPath, Buffer.alloc(100));
+      return { filePath: opts.destPath, fileSize: 100 };
+    } finally {
+      active--;
+    }
+  });
+  coordinator.kickPrefetch();
+  await waitForCondition(() => active === 6);
+  failFirstWave.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(coordinator.getStats().activeFiles, 11);
+  await waitForCondition(() => started.size === 11 && active === 6);
+  await waitForCondition(() => coordinator.getStats().downloadQueuedFiles === 5);
+  assert.equal(coordinator.getStats().reservedDiskBytes, 1100);
+  finish.resolve();
+  await waitForCondition(() => coordinator.getStats().readyFiles === 11);
+  assert.equal(peak, 6);
+  assert.equal(coordinator.getStats().activeDownloads, 0);
+});
+
+test('Prefetch fills six slots past a block of oversized plans within the disk limit', async (t) => {
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-six-budget-'));
+  const coordinator = new MegaStageCoordinator({ tempRoot, maxConcurrentFiles: 20, maxActiveMegaDownloads: 6, maxDiskBytes: 1400 });
+  const finish = createDeferred();
+  t.after(async () => {
+    finish.resolve();
+    await coordinator.cleanupBatch();
+    await fsp.rm(tempRoot, { recursive: true, force: true });
+  });
+  const sizes = [800, ...Array(18).fill(700), ...Array(5).fill(100)];
+  sizes.forEach((fileSize, i) => coordinator.registerFilePlan('mega://file/B' + i, { nodeId: 'B' + i, fileSize }, ['voe.sx']));
+  coordinator.setDownloadFactory(async (meta, opts) => {
+    await finish.promise;
+    await fsp.writeFile(opts.destPath, Buffer.alloc(meta.fileSize));
+    return { filePath: opts.destPath, fileSize: meta.fileSize };
+  });
+  coordinator.kickPrefetch();
+  assert.equal(coordinator.getStats().activeDownloads, 6);
+  assert.equal(coordinator.getStats().reservedDiskBytes, 1300);
+  finish.resolve();
+  await waitForCondition(() => coordinator.getStats().readyFiles === 6);
+});
+
 test('Proactive background prefetching fills stage buffer and getStagedIfReady returns instantly', async (t) => {
   const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-stage-prefetch-'));
   t.after(async () => {

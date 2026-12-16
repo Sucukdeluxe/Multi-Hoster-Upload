@@ -4393,8 +4393,8 @@ let _megaTwinSplitPct = (() => {
   return MEGA_SPLIT_DEFAULT_PCT;
 })();
 const MEGA_TWIN_VIRTUAL_THRESHOLD = 60;
-const MEGA_TWIN_VIRTUAL_OVERSCAN = 12;
-const MEGA_TWIN_VIRTUAL_REWINDOW_MARGIN = 4;
+const MEGA_TWIN_VIRTUAL_OVERSCAN = 20;
+const MEGA_TWIN_VIRTUAL_REWINDOW_MARGIN = 8;
 let _megaVPoolTbody = null;
 let _megaVPoolTop = null;
 let _megaVPoolBot = null;
@@ -4402,7 +4402,7 @@ let _megaVPoolRows = [];
 let _megaVPoolStart = -1;
 let _megaVPoolEnd = -1;
 let _megaVPoolTotal = -1;
-let _megaTwinScrollQueued = false;
+
 let _megaTwinCollapsed = false;
 let _megaTwinSplitActive = false;
 let _megaTwinHasLeftFiles = false;
@@ -5136,16 +5136,9 @@ function _renderMegaTwinVirtualRows(megaBody, groups, fromScroll = false) {
 }
 
 function _onMegaTwinScroll() {
-  if (_megaTwinScrollQueued) return;
   if (!_megaTwinSplitActive || _megaTwinGroupsCache.length < MEGA_TWIN_VIRTUAL_THRESHOLD) return;
-  _megaTwinScrollQueued = true;
-  requestAnimationFrame(() => {
-    _megaTwinScrollQueued = false;
-    const megaBody = document.getElementById('megaTwinBody');
-    if (megaBody && _megaTwinSplitActive && _megaTwinGroupsCache.length >= MEGA_TWIN_VIRTUAL_THRESHOLD) {
-      _renderMegaTwinVirtualRows(megaBody, _megaTwinGroupsCache, true);
-    }
-  });
+  const megaBody = document.getElementById('megaTwinBody');
+  if (megaBody) _renderMegaTwinVirtualRows(megaBody, _megaTwinGroupsCache, true);
 }
 
 function handleMegaTwinRowClick(e, row) {
@@ -5640,8 +5633,9 @@ function _renderVirtualRows(tbody, fromScroll = false) {
   if (!scrollContainer) return;
 
   const totalRows = _sortedJobsCache.length;
-  const scrollTop = scrollContainer.scrollTop;
   const viewportHeight = Math.max(scrollContainer.clientHeight, 200);
+  const maxScrollTop = Math.max(0, totalRows * VIRTUAL_ROW_HEIGHT - viewportHeight);
+  const scrollTop = Math.min(Math.max(0, scrollContainer.scrollTop || 0), maxScrollTop);
   const visStart = Math.max(0, Math.floor(scrollTop / VIRTUAL_ROW_HEIGHT));
   const visEnd = Math.min(totalRows, Math.ceil((scrollTop + viewportHeight) / VIRTUAL_ROW_HEIGHT));
 
@@ -5773,16 +5767,10 @@ function _renderVirtualRows(tbody, fromScroll = false) {
   _lastVisibleRange = { start: startIdx, end: endIdx, total: totalRows };
 }
 
-let _queueScrollQueued = false;
 function _onQueueScroll() {
-  if (_queueScrollQueued) return;
   if (_sortedJobsCache.length < VIRTUAL_SCROLL_THRESHOLD) return;
-  _queueScrollQueued = true;
-  requestAnimationFrame(() => {
-    _queueScrollQueued = false;
-    const tbody = document.getElementById('queueBody');
-    if (tbody) _renderVirtualRows(tbody, true);
-  });
+  const tbody = document.getElementById('queueBody');
+  if (tbody) _renderVirtualRows(tbody, true);
 }
 
 const _collatorDE = new Intl.Collator('de', { sensitivity: 'base', numeric: true });
@@ -6154,7 +6142,25 @@ function _deriveFallbackMegaStageStats() {
   };
 }
 
+function updateMegaDownloadCapacity(stage) {
+  const capacity = document.getElementById('megaTwinCapacity');
+  if (!capacity) return;
+  const show = Boolean(stage && stage.maxActiveDownloads > 0 && (stage.waitingFiles > 0 || stage.activeDownloads > 0));
+  if (capacity.hidden === show) capacity.hidden = !show;
+  if (!show) return;
+  const isEn = uiLocalizer.getLanguage() === 'en';
+  const active = `${stage.activeDownloads}/${stage.maxActiveDownloads} ${isEn ? 'active' : 'aktiv'}`;
+  const full = stage.activeFiles >= stage.maxConcurrentFiles && stage.waitingFiles > 0 && stage.activeDownloads < stage.maxActiveDownloads;
+  const text = `· ${active}${full ? (isEn ? ' · Temp files full' : ' · Temp-Limit') : ''}`;
+  if (capacity.textContent !== text) capacity.textContent = text;
+  const files = `${stage.activeFiles}/${stage.maxConcurrentFiles} ${isEn ? 'temporary files' : 'Temp-Dateien'}`;
+  const disk = `${_formatMegaGbValue(stage.reservedDiskBytes)}/${_formatMegaGbValue(stage.maxDiskBytes)} GB`;
+  const title = `${active} - ${files} - ${disk}`;
+  if (capacity.title !== title) capacity.title = title;
+}
+
 function updateMegaStageStrip() {
+  if (_megaTwinSplitActive) updateMegaDownloadCapacity(lastUploadStats.megaStage);
   const strip = document.getElementById('megaStageStrip');
   if (!strip) return;
   const expandBtn = document.getElementById('megaStageExpandBtn');
@@ -13184,15 +13190,7 @@ async function performSaveSettings(options = {}) {
 }
 
 // --- Accounts ---
-function getCredentialLabel(name, account) {
-  if (!account) return 'Keine Zugangsdaten';
-  if (account.authType === 'api') return `API: ${maskCredential(account.apiKey) || 'nicht gesetzt'}`;
-  if (account.authType === 'login') return `Login: ${account.username || 'nicht gesetzt'}`;
-  // Fallback
-  if (account.username && account.password) return `Login: ${account.username}`;
-  if (account.apiKey) return `API: ${maskCredential(account.apiKey)}`;
-  return 'Keine Zugangsdaten';
-}
+
 
 function _buildAccountCardHtml(name, account, idx) {
   const isDisabled = account.enabled === false;
@@ -13200,14 +13198,12 @@ function _buildAccountCardHtml(name, account, idx) {
   const statusPresentation = window.AccountStatus.getAccountStatusPresentation(isDisabled ? 'disabled' : st.status);
   const statusLabel = statusPresentation.label;
   const statusClass = statusPresentation.statusClass;
-  const credLabel = getCredentialLabel(name, account);
-  const userLabel = account.label && String(account.label).trim();
-  // disambiguator for accounts that otherwise look identical (e.g. two byse
-  // API-key accounts where you can't tell what's what from the masked key).
-  const subtitleText = (userLabel ? `Label: ${userLabel} • ` : '') + credLabel;
+  const isApi = account.authType === 'api' || (!account.authType && account.apiKey && !account.username);
+  const login = isApi ? maskCredential(account.apiKey) : account.username;
+  const userLabel = String(account.label || '').trim();
   const checkedDate = st.checkedAt ? new Date(st.checkedAt) : null;
   const checkedText = checkedDate && !Number.isNaN(checkedDate.getTime())
-    ? ` • ${localizeUiText('geprüft')} ${checkedDate.toLocaleTimeString(getUiLocale(), { hour: '2-digit', minute: '2-digit' })}`
+    ? ` - ${localizeUiText('geprüft')} ${checkedDate.toLocaleTimeString(getUiLocale(), { hour: '2-digit', minute: '2-digit' })}`
     : '';
   const toggleLabel = isDisabled ? 'Aktivieren' : 'Deaktivieren';
   const priorityLabel = idx === 0 ? 'Primär' : `Fallback #${idx}`;
@@ -13226,33 +13222,31 @@ function _buildAccountCardHtml(name, account, idx) {
   const sessionPausedBadge = isSessionPaused
     ? `<span class="account-session-paused" title="Account wurde diese Session als fehlerhaft markiert. Klick = Wieder als aktiv markieren."><span class="account-session-pause-text" data-account-pause-key="${escapeAttr(sessionPauseKey)}">${escapeHtml(_accountPauseText(sessionPause))}</span> <button class="account-session-reactivate" data-account-reactivate="${safeAccountId}" data-account-reactivate-hoster="${safeHosterName}" title="Wieder aktivieren">↻</button></span>`
     : '';
-  const otpAction = !isDisabled && statusPresentation.requiresOtp
-    ? `<div class="account-otp-action">
-        <input class="key-input account-otp-input" data-account-otp-input="${safeAccountId}" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="10" placeholder="Code aus E-Mail">
-        <button class="btn btn-xs btn-primary" data-account-otp-submit="${safeAccountId}">Prüfen und speichern</button>
-      </div>`
-    : '';
+  const message = statusPresentation.requiresOtp
+    ? 'Code unter „Bearbeiten“ eingeben'
+    : !isDisabled && st.message ? st.message : statusLabel;
 
   return `
     <div class="account-card${isDisabled ? ' account-disabled' : ''}${isSessionPaused ? ' account-session-paused-card' : ''}" data-account-id="${safeAccountId}" data-account-hoster="${safeHosterName}" draggable="true">
       <div class="account-card-drag-handle" role="button" tabindex="0" aria-label="Priorität ändern. Alt und Pfeil nach oben oder unten verwenden" title="Ziehen oder Alt und Pfeiltasten zum Sortieren">&#9776;</div>
       <div class="account-card-info">
         <div class="account-card-title">${escapeHtml(getAccountDisplayName(name, account))} <span class="account-priority-badge">${priorityLabel}</span> ${sessionPausedBadge}</div>
-        <div class="account-card-subtitle" title="${escapeAttr(subtitleText)}">${escapeHtml(subtitleText)}${st.message && !isDisabled ? ` • ${escapeHtml(st.message)}` : ''}${checkedText}</div>
+        <dl class="account-card-details">
+          <dt>Label:</dt><dd data-i18n-ignore="1">${escapeHtml(userLabel || '-')}</dd>
+          <dt>Login:</dt><dd data-i18n-ignore="1">${escapeHtml(login || '-')}</dd>
+          <dt>Status:</dt><dd>${escapeHtml(localizeUiText(message))}${escapeHtml(checkedText)}</dd>
+        </dl>
         ${storageHtml}
       </div>
       <span class="account-status status-${statusClass}">
         <span class="account-status-dot"></span>
         ${statusLabel}
       </span>
-      <div class="account-card-controls">
-        ${otpAction}
-        <div class="account-card-actions">
-          <button class="btn btn-xs btn-secondary" data-account-toggle="${safeAccountId}">${toggleLabel}</button>
-          <button class="btn btn-xs btn-secondary" data-account-check="${safeAccountId}" ${isDisabled ? 'disabled' : ''}>${checkLabel}</button>
-          <button class="btn btn-xs btn-secondary" data-account-edit="${safeAccountId}">Bearbeiten</button>
-          <button class="btn btn-xs btn-danger" data-account-delete="${safeAccountId}">Löschen</button>
-        </div>
+      <div class="account-card-actions">
+        <button class="btn btn-xs btn-secondary" data-account-toggle="${safeAccountId}">${toggleLabel}</button>
+        <button class="btn btn-xs btn-secondary" data-account-check="${safeAccountId}" ${isDisabled ? 'disabled' : ''}>${checkLabel}</button>
+        <button class="btn btn-xs ${statusPresentation.requiresOtp ? 'btn-primary' : 'btn-secondary'}" data-account-edit="${safeAccountId}">Bearbeiten</button>
+        <button class="btn btn-xs btn-danger" data-account-delete="${safeAccountId}">Löschen</button>
       </div>
     </div>`;
 }
@@ -13708,7 +13702,7 @@ function bindAccountListeners(container) {
     if (btn.dataset.accountEdit) return openAccountModal(btn.dataset.accountEdit);
     if (btn.dataset.accountDelete) return openDeleteAccountModal(btn.dataset.accountDelete);
     if (btn.dataset.accountCheck) return checkSingleAccount(btn.dataset.accountCheck);
-    if (btn.dataset.accountOtpSubmit) return submitAccountOtp(btn.dataset.accountOtpSubmit);
+
     if (btn.dataset.accountReactivate) {
       const accountId = btn.dataset.accountReactivate;
       const hoster = btn.dataset.accountReactivateHoster;
@@ -13835,51 +13829,7 @@ async function checkSingleAccount(accountId) {
   _finishAccountStatusGeneration(accountId, generation);
 }
 
-async function submitAccountOtp(accountId) {
-  if (!accountId || healthCheckRunning) return;
-  const found = findAccountById(accountId);
-  if (!found || found.account.enabled === false) return;
-  const card = Array.from(document.querySelectorAll('.account-card')).find(el => el.dataset.accountId === accountId);
-  const otpInput = card?.querySelector('[data-account-otp-input]');
-  const otp = otpInput?.value.trim() || '';
-  if (otpInput) otpInput.setCustomValidity('');
-  if (!otp) {
-    if (otpInput) {
-      otpInput.setCustomValidity('Bitte den OTP-Code eingeben.');
-      otpInput.reportValidity();
-    }
-    return;
-  }
-  const submitButton = card?.querySelector('[data-account-otp-submit]');
-  const generation = _nextAccountStatusGeneration(accountId);
-  healthCheckRunning = true;
-  accountStatuses[accountId] = { ...(accountStatuses[accountId] || {}), status: 'checking', message: 'OTP wird geprüft…' };
-  if (otpInput) otpInput.disabled = true;
-  if (submitButton) {
-    submitButton.disabled = true;
-    submitButton.textContent = 'Prüfe…';
-  }
-  let nextStatus;
-  try {
-    const result = await window.api.runHealthCheck({ hosters: [{ hoster: found.name, accountId, otp }] });
-    const row = result && Array.isArray(result.results)
-      ? result.results.find(item => item.accountId === accountId)
-      : null;
-    const checkedAt = result?.checkedAt || new Date().toISOString();
-    nextStatus = row
-      ? { status: row.status || 'error', message: row.message || '', storage: row.storage || null, checkedAt: row.checkedAt || checkedAt }
-      : { status: 'error', message: 'Keine Antwort vom Hoster erhalten', checkedAt };
-  } catch (err) {
-    nextStatus = { status: 'error', message: err.message || 'OTP-Prüfung fehlgeschlagen', checkedAt: new Date().toISOString() };
-  } finally {
-    healthCheckRunning = false;
-  }
-  if (!_isCurrentAccountStatusGeneration(accountId, generation) || !findAccountById(accountId)) return;
-  accountStatuses[accountId] = nextStatus;
-  updateAccountCard(accountId);
-  if (document.getElementById('hosterModal')?.style.display === 'none') renderHosterModal();
-  _finishAccountStatusGeneration(accountId, generation);
-}
+
 
 // generic "Username / E-Mail" label sent users down a confusing rabbit hole
 // (login fails → upload fetches login redirect → "CSRF token nicht gefunden").
@@ -13929,6 +13879,7 @@ function wireCredentialVisibilityButtons(container) {
 }
 
 let accountOption = HOSTER_ADD_OPTIONS[0];
+const accountMethodFields = new Map();
 
 function setupAccountPicker() {
   const logos = {
@@ -13948,13 +13899,16 @@ function setupAccountPicker() {
     const types = HOSTER_ADD_OPTIONS.filter(opt => opt.hoster === hoster).map(getAccountAuthLabel);
     button.innerHTML = `<img src="hoster-icons/${logos[hoster]}" width="18" height="18" alt=""><span>${escapeHtml(getHosterLabel(hoster))}</span><small>${types.join(' · ')}</small>`;
     button.addEventListener('click', () => {
-      if (accountOption.hoster !== hoster) chooseAccountOption(HOSTER_ADD_OPTIONS.find(opt => opt.hoster === hoster));
+      if (!editingAccountId && accountOption.hoster !== hoster) chooseAccountOption(HOSTER_ADD_OPTIONS.find(opt => opt.hoster === hoster));
     });
     list.append(button);
   }
   search.addEventListener('input', () => {
     const query = search.value.trim().toLowerCase();
-    for (const button of list.children) button.hidden = !button.dataset.hoster.includes(query);
+    for (const button of list.children) {
+      button.hidden = editingAccountId ? button.dataset.hoster !== accountOption.hoster : !button.dataset.hoster.includes(query);
+      button.disabled = Boolean(editingAccountId);
+    }
     document.getElementById('accountHosterEmpty').hidden = Boolean(list.querySelector('button:not([hidden])'));
   });
   methods.addEventListener('click', event => {
@@ -13964,7 +13918,7 @@ function setupAccountPicker() {
   });
 }
 
-function chooseAccountOption(opt) {
+function chooseAccountOption(opt, account = null) {
   const switching = accountOption.hoster === opt.hoster && accountOption.authType !== opt.authType
     && document.getElementById('accountModal').getAttribute('aria-hidden') === 'false';
   accountOption = opt;
@@ -13989,53 +13943,53 @@ function chooseAccountOption(opt) {
   }
   for (const button of methods.children) button.setAttribute('aria-pressed', String(button.value === opt.value));
   const fields = document.getElementById('accountCredsFields');
-  if (switching) fields.dataset.enter = opt.authType;
-  else delete fields.dataset.enter;
-  fields.innerHTML = getCredsFieldsHtml(opt.authType, {}, opt.hoster);
-  wireCredentialVisibilityButtons(fields);
+  if (switching) {
+    fields.dataset.enter = opt.authType;
+  } else {
+    delete fields.dataset.enter;
+    accountMethodFields.clear();
+  }
+  let form = accountMethodFields.get(opt.authType);
+  if (!form) {
+    form = document.createElement('div');
+    form.innerHTML = getCredsFieldsHtml(opt.authType, account, opt.hoster);
+    wireCredentialVisibilityButtons(form);
+    accountMethodFields.set(opt.authType, form);
+  }
+  fields.replaceChildren(form);
   _wireCredFieldInvalidation();
 }
 
 function openAccountModal(editAccountId) {
+  const found = editAccountId ? findAccountById(editAccountId) : null;
+  if (editAccountId && !found) return;
+  const opt = found
+    ? HOSTER_ADD_OPTIONS.find(item => item.hoster === found.name && item.authType === found.account.authType)
+      || HOSTER_ADD_OPTIONS.find(item => item.hoster === found.name)
+    : HOSTER_ADD_OPTIONS[0];
+  if (!opt) return;
   editingAccountId = editAccountId || null;
   _resetAccountModalState();
   const modal = document.getElementById('accountModal');
-  const title = document.getElementById('accountModalTitle');
-  const subtitle = document.getElementById('accountModalSubtitle');
-  modal.classList.toggle('account-add', !editingAccountId);
   const search = document.getElementById('accountHosterSearch');
-  const credsContainer = document.getElementById('accountCredsFields');
-  const statusEl = document.getElementById('accountModalStatus');
-  const saveBtn = document.getElementById('saveAccountBtn');
-  const labelInput = document.getElementById('accField_label');
-
-  statusEl.textContent = '';
-  statusEl.className = 'account-modal-status';
-
-  if (editingAccountId) {
-    const found = findAccountById(editingAccountId);
-    if (!found) return;
-    title.textContent = 'Account bearbeiten';
-    subtitle.textContent = `Zugangsdaten für ${getAccountDisplayName(found.name, found.account)} bearbeiten und prüfen.`;
-    saveBtn.textContent = window.AccountSubmit.getAccountSubmitLabel({ isEdit: true });
-    if (labelInput) labelInput.value = found.account.label || '';
-    delete credsContainer.dataset.enter;
-    credsContainer.innerHTML = getCredsFieldsHtml(found.account.authType || 'login', found.account, found.name);
-    wireCredentialVisibilityButtons(credsContainer);
-    _wireCredFieldInvalidation();
-  } else {
-    title.textContent = 'Account hinzufügen';
-    subtitle.textContent = 'Wähle einen Hoster und gib deine Zugangsdaten ein.';
-    search.value = '';
-    search.dispatchEvent(new window.Event('input'));
-    if (labelInput) labelInput.value = '';
-    chooseAccountOption(HOSTER_ADD_OPTIONS[0]);
-  }
-
+  const label = document.getElementById('accField_label');
+  modal.classList.toggle('account-edit', Boolean(found));
+  document.getElementById('accountModalTitle').textContent = found ? 'Account bearbeiten' : 'Account hinzufügen';
+  document.getElementById('accountModalSubtitle').textContent = found
+    ? 'Ändere die Anmeldemethode oder deine Zugangsdaten.'
+    : 'Wähle einen Hoster und gib deine Zugangsdaten ein.';
+  label.value = found?.account.label || '';
+  chooseAccountOption(opt, found?.account);
+  search.closest('.account-search').hidden = Boolean(found);
+  search.value = '';
+  search.dispatchEvent(new window.Event('input'));
+  const needsCode = found && opt.authType === 'login' && accountStatuses[editingAccountId]?.status === 'otp_required';
+  if (needsCode) _showOtpField();
   modal.style.display = 'flex';
   modal.setAttribute('aria-hidden', 'false');
+  modal.querySelector('.modal-body').scrollTop = 0;
   _pushModalFocus(modal, {
-    initialFocus: () => (editingAccountId ? document.getElementById('accField_label') : search),
+    initialFocus: () => document.getElementById('accField_otp') || (found ? label : search),
     fallbackFocusId: 'addAccountBtn',
     syncFocus: true
   });
@@ -14047,7 +14001,9 @@ function closeAccountModal() {
     modal.style.display = 'none';
     modal.setAttribute('aria-hidden', 'true');
   }
-  _hideOtpField();
+  accountMethodFields.clear();
+  document.getElementById('accountCredsFields').replaceChildren();
+  document.getElementById('accField_label').value = '';
   editingAccountId = null;
   _resetAccountModalState();
   _popModalFocus(modal);
@@ -14140,7 +14096,7 @@ function _syncAccountSubmitButton() {
 }
 
 function _invalidateAccountSubmit(event) {
-  if (event?.target?.id !== 'accField_label') _hideOtpField();
+  if (event && event.target.id !== 'accField_label') _hideOtpField();
   _accountModalSession++;
   const statusEl = document.getElementById('accountModalStatus');
   if (statusEl) {
@@ -14165,13 +14121,9 @@ function _wireCredFieldInvalidation() {
 }
 
 function _determineHosterContext() {
-  if (editingAccountId) {
-    const found = findAccountById(editingAccountId);
-    if (!found) return null;
-    return { hosterName: found.name, authType: found.account.authType || 'login', accountId: editingAccountId, isEdit: true };
-  }
-  const opt = accountOption;
-  return { hosterName: opt.hoster, authType: opt.authType, accountId: null, isEdit: false };
+  const { hoster, authType } = accountOption;
+  if (editingAccountId && findAccountById(editingAccountId)?.name !== hoster) return null;
+  return { hosterName: hoster, authType, accountId: editingAccountId, isEdit: Boolean(editingAccountId) };
 }
 
 function _isAccountSubmitCurrent(session, ctx, snapshotKey) {
@@ -14316,8 +14268,14 @@ async function _persistAccount(ctx, creds) {
   if (ctx.isEdit) {
     const idx = candidateHosters[ctx.hosterName].findIndex(account => account.id === accountId);
     if (idx < 0) throw new Error('Account nicht mehr in der Config - wurde extern gelöscht. Modal schließen und neu anlegen.');
-    const prevEnabled = candidateHosters[ctx.hosterName][idx].enabled;
-    candidateHosters[ctx.hosterName][idx] = { ...candidateHosters[ctx.hosterName][idx], ...creds, enabled: prevEnabled };
+    const account = candidateHosters[ctx.hosterName][idx];
+    Object.assign(account, creds, { enabled: account.enabled });
+    if (ctx.authType === 'api') {
+      delete account.username;
+      delete account.password;
+    } else {
+      delete account.apiKey;
+    }
   } else {
     accountId = `${ctx.hosterName}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     candidateHosters[ctx.hosterName].push({ id: accountId, ...creds });
@@ -14345,7 +14303,7 @@ function _applyCommittedAccount(persisted, validation) {
 function _showOtpField() {
   let input = document.getElementById('accField_otp');
   if (!input) {
-    document.getElementById('accountCredsFields').insertAdjacentHTML('beforeend', `
+    document.getElementById('accountCredsFields').firstElementChild.insertAdjacentHTML('beforeend', `
       <div class="settings-row" id="otpFieldRow">
         <label for="accField_otp">Code aus E-Mail</label>
         <input type="text" class="key-input" id="accField_otp" autocomplete="one-time-code" inputmode="numeric" maxlength="10" aria-describedby="accountModalStatus">
