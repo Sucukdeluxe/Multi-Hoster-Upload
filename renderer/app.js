@@ -720,6 +720,9 @@ let settingsSaving = false;
 let lastUploadStats = { state: 'idle', globalSpeedKbs: 0, totalBytes: 0, elapsed: 0, activeJobs: 0, megaStage: null };
 const uploadSpeedState = window.SpeedHistory.createInitialSpeedHistoryState();
 let uploadSpeedTimer = null;
+let megaSpeedState = window.SpeedHistory.createInitialSpeedHistoryState();
+let megaSpeedBps = 0;
+let megaSpeedVisible = false;
 const AUTO_CHECK_PREF_KEY = 'autoHealthCheckBeforeUpload';
 const QUEUE_COL_WIDTHS_KEY = 'queueColumnWidthsPx';
 const STARTABLE_QUEUE_STATUSES = new Set(['preview', 'queued', 'error', 'aborted', 'skipped']);
@@ -3585,6 +3588,7 @@ function updateUploadView(options = {}) {
     dropZone.style.display = 'flex';
     queueShell.style.display = 'none';
     queueActions.style.display = 'none';
+    syncMegaSpeedSparkline(false, 0);
   } else {
     dropZone.style.display = 'none';
     queueShell.style.display = 'flex';
@@ -4404,6 +4408,20 @@ let _megaTwinSplitActive = false;
 let _megaTwinHasLeftFiles = false;
 let _megaTwinGroupsCache = [];
 let _megaTwinSelectionAnchorKey = null;
+let _activeQueuePane = 'queueMainPane';
+
+function _setQueuePaneSelection(select) {
+  const change = id => select ? selectedJobIds.add(id) : selectedJobIds.delete(id);
+  if (_megaTwinSplitActive && _activeQueuePane === 'megaTwinPane') {
+    for (const group of _megaTwinGroupsCache) group.jobIds.forEach(change);
+    _megaTwinSelectionAnchorKey = select ? _megaTwinGroupsCache[0]?.key ?? null : null;
+  } else {
+    for (const job of _sortedJobsCache) change(job.id);
+    selectionAnchorJobId = select ? _sortedJobsCache[0]?.id ?? null : null;
+  }
+  applyQueueSelectionClasses();
+  updateQueueActionButtons();
+}
 let _megaTwinListenersBound = false;
 let _hoveredMegaTwinRow = null;
 let _prevLeftMegaJobIds = new Set();
@@ -4587,6 +4605,7 @@ function _partitionQueueJobsForMegaSplit(allJobs, visibleJobs) {
   }
 
   let totalLeftSpeedBps = 0;
+  let hasMegaDownloads = false;
   const leftHostersByKey = new Map();
   for (const [key, bucket] of allLeftGroupBuckets.entries()) {
     const meta = megaGroupsMeta.get(key);
@@ -4603,6 +4622,7 @@ function _partitionQueueJobsForMegaSplit(allJobs, visibleJobs) {
     leftHostersByKey.set(key, effectiveHosters);
     const resolved = _resolveMegaGroupMetrics(key, bucket, effectiveHosters, meta.order);
     totalLeftSpeedBps += resolved.speedBps;
+    if (resolved.phase === 'starting' || resolved.phase === 'downloading' || resolved.phase === 'queued') hasMegaDownloads = true;
   }
 
   const visibleRightJobs = [];
@@ -4639,7 +4659,8 @@ function _partitionQueueJobsForMegaSplit(allJobs, visibleJobs) {
     allLeftJobIds,
     allRightJobIds,
     totalLeftFiles: allLeftGroupBuckets.size,
-    totalLeftSpeedBps
+    totalLeftSpeedBps,
+    hasMegaDownloads
   };
 }
 
@@ -5180,6 +5201,19 @@ function handleMegaTwinRowContextMenu(e, row) {
 
 function _bindMegaTwinListeners() {
   if (_megaTwinListenersBound) return;
+  for (const id of ['megaTwinPane', 'queueMainPane']) {
+    const pane = document.getElementById(id);
+    const activate = () => {
+      _activeQueuePane = id;
+      if (selectedRecentIds.size) {
+        selectedRecentIds.clear();
+        applyRecentSelectionClasses();
+      }
+    };
+    pane.addEventListener('pointerdown', activate, true);
+    pane.addEventListener('focusin', activate);
+    pane.addEventListener('click', activate, true);
+  }
   const megaBody = document.getElementById('megaTwinBody');
   if (megaBody) {
     megaBody.addEventListener('click', (e) => {
@@ -5327,6 +5361,7 @@ function _renderMegaTwinPane(partition) {
   const showSplit = partition.totalLeftFiles > 0 && !_megaTwinCollapsed;
   const splitChanged = showSplit !== _megaTwinSplitActive;
   _megaTwinSplitActive = showSplit;
+  if (!showSplit) _activeQueuePane = 'queueMainPane';
 
   if (leftPane && leftPane.hidden === showSplit) leftPane.hidden = !showSplit;
   if (divider && divider.hidden === showSplit) divider.hidden = !showSplit;
@@ -5453,6 +5488,7 @@ function renderQueueTable() {
   _prevLeftMegaJobIds = partition.allLeftJobIds;
 
   _renderMegaTwinPane(partition);
+  syncMegaSpeedSparkline(partition.hasMegaDownloads, partition.totalLeftSpeedBps);
 
   _sortedJobsCache = sortQueueJobs(partition.visibleRightJobs);
   if (selectionChanged) updateQueueActionButtons();
@@ -7314,7 +7350,10 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   if (e.key === 'Escape') {
+    const menuOpen = document.getElementById('contextMenu').style.display === 'block'
+      || document.getElementById('recentContextMenu').style.display === 'block';
     hideContextMenu();
+    if (menuOpen) return;
     if (_historyRetentionMenuOpen) {
       e.preventDefault();
       closeHistoryRetentionMenu(true);
@@ -7370,6 +7409,12 @@ document.addEventListener('keydown', (e) => {
   const hasVisibleModal = Boolean(topModal) || Array.from(document.querySelectorAll('.modal-overlay')).some(modal => modal.style.display !== 'none');
   if (hasVisibleModal) return;
   const activeView = document.querySelector('.view.active');
+  if (e.defaultPrevented || e.target.isContentEditable) return;
+  if (e.key === 'Escape' && activeView?.id === 'upload-view' && selectedJobIds.size) {
+    e.preventDefault();
+    _setQueuePaneSelection(false);
+    return;
+  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
     if (activeView && activeView.id === 'upload-view') {
       e.preventDefault();
@@ -7377,12 +7422,7 @@ document.addEventListener('keydown', (e) => {
         sessionFilesData.forEach(r => selectedRecentIds.add(r.order));
         renderRecentUploadsPanel();
       } else {
-        const visibleJobs = _getVisibleQueueJobs();
-        selectedJobIds.clear();
-        visibleJobs.forEach(j => selectedJobIds.add(j.id));
-        selectionAnchorJobId = visibleJobs[0]?.id || null;
-        renderQueueTable();
-        updateQueueActionButtons();
+        _setQueuePaneSelection(true);
       }
     }
   }
@@ -9671,7 +9711,7 @@ function _measureSparklineCanvas(canvas) {
 
 function _shouldRunSparklineTimer() {
   if (document.hidden) return false;
-  if (uploading || (lastUploadStats.globalSpeedKbs || 0) > 0) return true;
+  if (uploading || megaSpeedBps > 0 || (lastUploadStats.globalSpeedKbs || 0) > 0) return true;
   return uploadSpeedState.history.some(v => v > 0);
 }
 
@@ -9691,14 +9731,44 @@ function _syncUploadSpeedSparklineTimer() {
   }
 }
 
+function syncMegaSpeedSparkline(visible, speedBps) {
+  megaSpeedBps = visible ? speedBps : 0;
+  if (megaSpeedVisible === visible) {
+    if (megaSpeedBps > 0 && uploadSpeedTimer === null) _syncUploadSpeedSparklineTimer();
+    return;
+  }
+  megaSpeedVisible = visible;
+  document.getElementById('megaSpeedSparkline').hidden = !visible;
+  megaSpeedState = window.SpeedHistory.createInitialSpeedHistoryState();
+  if (visible) updateMegaSpeedSparkline();
+  _syncUploadSpeedSparklineTimer();
+}
+
+function updateMegaSpeedSparkline() {
+  if (!megaSpeedVisible) return;
+  window.SpeedHistory.updateSpeedHistory(megaSpeedState, megaSpeedBps);
+  _setUploadTelemetryText('megaSpeedValue', getUploadSpeedText(megaSpeedBps / 1000));
+  drawMegaSpeedSparkline();
+}
+
+function drawMegaSpeedSparkline() {
+  if (!megaSpeedVisible) return;
+  const canvas = document.getElementById('megaSpeedCanvas');
+  const blue = document.documentElement.dataset.theme === 'light' ? '#186ac9' : '#56adff';
+  drawSpeedHistory(canvas, canvas.clientWidth, canvas.clientHeight, megaSpeedState.history, blue);
+}
+
 function drawUploadSpeedSparkline() {
   const canvas = document.getElementById('uploadSpeedCanvas');
   if (!canvas) return;
   if (_sparklineCanvasWidth <= 0 || _sparklineCanvasHeight <= 0) {
     _measureSparklineCanvas(canvas);
   }
-  const width = _sparklineCanvasWidth;
-  const height = _sparklineCanvasHeight;
+  if (!_sparklineStrokeColor) _refreshSparklineStrokeColor();
+  drawSpeedHistory(canvas, _sparklineCanvasWidth, _sparklineCanvasHeight, uploadSpeedState.history, _sparklineStrokeColor);
+}
+
+function drawSpeedHistory(canvas, width, height, values, color) {
   if (width <= 0 || height <= 0) return;
   const scale = Math.max(1, window.devicePixelRatio || 1);
   const pixelWidth = Math.round(width * scale);
@@ -9710,7 +9780,6 @@ function drawUploadSpeedSparkline() {
   const context = canvas.getContext('2d');
   context.setTransform(scale, 0, 0, scale, 0, 0);
   context.clearRect(0, 0, width, height);
-  const values = uploadSpeedState.history;
   if (values.length < 2) return;
   const maximum = Math.max(1, ...values);
   const step = width / Math.max(1, values.length - 1);
@@ -9725,18 +9794,19 @@ function drawUploadSpeedSparkline() {
   context.lineTo(0, height);
   context.closePath();
   const fill = context.createLinearGradient(0, 0, 0, height);
-  fill.addColorStop(0, 'rgba(117, 211, 155, .22)');
-  fill.addColorStop(1, 'rgba(117, 211, 155, 0)');
+  fill.addColorStop(0, color);
+  fill.addColorStop(1, 'transparent');
+  context.globalAlpha = 0.22;
   context.fillStyle = fill;
   context.fill();
+  context.globalAlpha = 1;
   context.beginPath();
   values.forEach((value, index) => {
     const x = index * step;
     if (index === 0) context.moveTo(x, y(value));
     else context.lineTo(x, y(value));
   });
-  if (!_sparklineStrokeColor) _refreshSparklineStrokeColor();
-  context.strokeStyle = _sparklineStrokeColor;
+  context.strokeStyle = color;
   context.lineWidth = 1.5;
   context.lineJoin = 'round';
   context.lineCap = 'round';
@@ -9746,6 +9816,7 @@ function drawUploadSpeedSparkline() {
 function updateUploadSpeedSparkline() {
   const speedKbs = Math.max(0, Number(lastUploadStats.globalSpeedKbs) || 0);
   window.SpeedHistory.updateSpeedHistory(uploadSpeedState, speedKbs * 1000);
+  updateMegaSpeedSparkline();
   updateUploadSpeedDisplays();
   drawUploadSpeedSparkline();
   if (uploadSpeedTimer !== null && !_shouldRunSparklineTimer()) {
@@ -9758,6 +9829,9 @@ function initUploadSpeedSparkline() {
   if (_sparklineInitialized) return;
   _sparklineInitialized = true;
   document.querySelector('.upload-speed-baseline')?.remove();
+  if (typeof window.ResizeObserver !== 'undefined') {
+    new window.ResizeObserver(drawMegaSpeedSparkline).observe(document.getElementById('megaSpeedCanvas'));
+  }
   _refreshSparklineStrokeColor();
   const canvas = document.getElementById('uploadSpeedCanvas');
   if (canvas) {
@@ -13828,7 +13902,7 @@ function getCredsFieldsHtml(authType, account, hoster) {
       <div class="settings-row">
         <label for="accField_password">Passwort</label>
         <input type="password" class="key-input" id="accField_password" name="password" autocomplete="current-password" value="${escapeAttr(account.password || '')}" placeholder="Passwort">
-        <button class="toggle-vis" type="button" title="Passwort anzeigen" aria-label="Passwort anzeigen" aria-pressed="false">&#128065;</button>
+        <button class="toggle-vis" type="button" title="Passwort anzeigen" aria-label="Passwort anzeigen" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12Q12 -2 22 12Q12 26 2 12Z"/><circle cx="12" cy="12" r="3"/></svg></button>
       </div>`;
   }
   // API key
@@ -13836,7 +13910,7 @@ function getCredsFieldsHtml(authType, account, hoster) {
     <div class="settings-row">
       <label for="accField_apiKey">API-Key</label>
       <input type="password" class="key-input" id="accField_apiKey" name="apiKey" autocomplete="off" spellcheck="false" value="${escapeAttr(account.apiKey || '')}" placeholder="API-Key">
-      <button class="toggle-vis" type="button" title="API-Key anzeigen" aria-label="API-Key anzeigen" aria-pressed="false">&#128065;</button>
+      <button class="toggle-vis" type="button" title="API-Key anzeigen" aria-label="API-Key anzeigen" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12Q12 -2 22 12Q12 26 2 12Z"/><circle cx="12" cy="12" r="3"/></svg></button>
     </div>`;
 }
 
@@ -13854,14 +13928,82 @@ function wireCredentialVisibilityButtons(container) {
   });
 }
 
+let accountOption = HOSTER_ADD_OPTIONS[0];
+
+function setupAccountPicker() {
+  const logos = {
+    'doodstream.com': 'doodstream.ico',
+    'voe.sx': 'voe.png',
+    'vidmoly.me': 'vidmoly.png',
+    'byse.sx': 'byse.svg',
+    'clouddrop.cc': 'clouddrop.svg'
+  };
+  const list = document.getElementById('accountHosterList');
+  const search = document.getElementById('accountHosterSearch');
+  const methods = document.getElementById('accountMethods');
+  for (const hoster of new Set(HOSTER_ADD_OPTIONS.map(opt => opt.hoster))) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.hoster = hoster;
+    const types = HOSTER_ADD_OPTIONS.filter(opt => opt.hoster === hoster).map(getAccountAuthLabel);
+    button.innerHTML = `<img src="hoster-icons/${logos[hoster]}" width="18" height="18" alt=""><span>${escapeHtml(getHosterLabel(hoster))}</span><small>${types.join(' · ')}</small>`;
+    button.addEventListener('click', () => {
+      if (accountOption.hoster !== hoster) chooseAccountOption(HOSTER_ADD_OPTIONS.find(opt => opt.hoster === hoster));
+    });
+    list.append(button);
+  }
+  search.addEventListener('input', () => {
+    const query = search.value.trim().toLowerCase();
+    for (const button of list.children) button.hidden = !button.dataset.hoster.includes(query);
+    document.getElementById('accountHosterEmpty').hidden = Boolean(list.querySelector('button:not([hidden])'));
+  });
+  methods.addEventListener('click', event => {
+    const button = event.target.closest('button');
+    if (!button || button.value === accountOption.value) return;
+    chooseAccountOption(HOSTER_ADD_OPTIONS.find(opt => opt.value === button.value));
+  });
+}
+
+function chooseAccountOption(opt) {
+  const switching = accountOption.hoster === opt.hoster && accountOption.authType !== opt.authType
+    && document.getElementById('accountModal').getAttribute('aria-hidden') === 'false';
+  accountOption = opt;
+  _invalidateAccountSubmit();
+  for (const button of document.getElementById('accountHosterList').children) {
+    button.setAttribute('aria-pressed', String(button.dataset.hoster === opt.hoster));
+  }
+  document.getElementById('accountHosterTitle').textContent = getHosterLabel(opt.hoster);
+  const methods = document.getElementById('accountMethods');
+  methods.classList.toggle('switching', switching);
+  if (methods.dataset.hoster !== opt.hoster) {
+    methods.dataset.hoster = opt.hoster;
+    const options = HOSTER_ADD_OPTIONS.filter(item => item.hoster === opt.hoster);
+    methods.replaceChildren(...options.map(item => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.value = item.value;
+      button.textContent = getAccountAuthLabel(item);
+      button.disabled = options.length === 1;
+      return button;
+    }));
+  }
+  for (const button of methods.children) button.setAttribute('aria-pressed', String(button.value === opt.value));
+  const fields = document.getElementById('accountCredsFields');
+  if (switching) fields.dataset.enter = opt.authType;
+  else delete fields.dataset.enter;
+  fields.innerHTML = getCredsFieldsHtml(opt.authType, {}, opt.hoster);
+  wireCredentialVisibilityButtons(fields);
+  _wireCredFieldInvalidation();
+}
+
 function openAccountModal(editAccountId) {
   editingAccountId = editAccountId || null;
   _resetAccountModalState();
   const modal = document.getElementById('accountModal');
   const title = document.getElementById('accountModalTitle');
   const subtitle = document.getElementById('accountModalSubtitle');
-  const hosterRow = document.getElementById('accountHosterRow');
-  const hosterSelect = document.getElementById('accountHosterSelect');
+  modal.classList.toggle('account-add', !editingAccountId);
+  const search = document.getElementById('accountHosterSearch');
   const credsContainer = document.getElementById('accountCredsFields');
   const statusEl = document.getElementById('accountModalStatus');
   const saveBtn = document.getElementById('saveAccountBtn');
@@ -13875,31 +14017,25 @@ function openAccountModal(editAccountId) {
     if (!found) return;
     title.textContent = 'Account bearbeiten';
     subtitle.textContent = `Zugangsdaten für ${getAccountDisplayName(found.name, found.account)} bearbeiten und prüfen.`;
-    hosterRow.style.display = 'none';
     saveBtn.textContent = window.AccountSubmit.getAccountSubmitLabel({ isEdit: true });
     if (labelInput) labelInput.value = found.account.label || '';
+    delete credsContainer.dataset.enter;
     credsContainer.innerHTML = getCredsFieldsHtml(found.account.authType || 'login', found.account, found.name);
+    wireCredentialVisibilityButtons(credsContainer);
+    _wireCredFieldInvalidation();
   } else {
     title.textContent = 'Account hinzufügen';
-    subtitle.textContent = 'Wähle einen Hoster und gib deine Zugangsdaten ein. Der Account wird vor dem Anlegen geprüft.';
-    hosterRow.style.display = 'flex';
-    saveBtn.textContent = window.AccountSubmit.getAccountSubmitLabel({ isEdit: false });
-    hosterSelect.innerHTML = HOSTER_ADD_OPTIONS.map(opt =>
-      `<option value="${opt.value}">${escapeHtml(opt.label)}</option>`
-    ).join('');
-    const firstOpt = HOSTER_ADD_OPTIONS[0];
+    subtitle.textContent = 'Wähle einen Hoster und gib deine Zugangsdaten ein.';
+    search.value = '';
+    search.dispatchEvent(new window.Event('input'));
     if (labelInput) labelInput.value = '';
-    credsContainer.innerHTML = getCredsFieldsHtml(firstOpt.authType, {}, firstOpt.hoster);
+    chooseAccountOption(HOSTER_ADD_OPTIONS[0]);
   }
-
-  wireCredentialVisibilityButtons(credsContainer);
-
-  _wireCredFieldInvalidation();
 
   modal.style.display = 'flex';
   modal.setAttribute('aria-hidden', 'false');
   _pushModalFocus(modal, {
-    initialFocus: () => (editingAccountId ? document.getElementById('accField_label') : hosterSelect),
+    initialFocus: () => (editingAccountId ? document.getElementById('accField_label') : search),
     fallbackFocusId: 'addAccountBtn',
     syncFocus: true
   });
@@ -14003,7 +14139,8 @@ function _syncAccountSubmitButton() {
   saveBtn.disabled = _accountSubmitter.isBusy() || _accountModalCommitLocked;
 }
 
-function _invalidateAccountSubmit() {
+function _invalidateAccountSubmit(event) {
+  if (event?.target?.id !== 'accField_label') _hideOtpField();
   _accountModalSession++;
   const statusEl = document.getElementById('accountModalStatus');
   if (statusEl) {
@@ -14033,10 +14170,7 @@ function _determineHosterContext() {
     if (!found) return null;
     return { hosterName: found.name, authType: found.account.authType || 'login', accountId: editingAccountId, isEdit: true };
   }
-  const selectValue = document.getElementById('accountHosterSelect')?.value;
-  if (!selectValue) return null;
-  const opt = HOSTER_ADD_OPTIONS.find(o => o.value === selectValue);
-  if (!opt) return null;
+  const opt = accountOption;
   return { hosterName: opt.hoster, authType: opt.authType, accountId: null, isEdit: false };
 }
 
@@ -14094,6 +14228,12 @@ async function saveAccount() {
   const mySession = _accountModalSession;
   const otpInput = document.getElementById('accField_otp');
   const otp = otpInput ? otpInput.value.trim() : '';
+  if (otpInput && !otp) {
+    statusEl.textContent = 'Bitte den Code aus der E-Mail eingeben.';
+    statusEl.className = 'account-modal-status error';
+    otpInput.focus();
+    return;
+  }
   const payload = {
     hoster: ctx.hosterName,
     authType: ctx.authType,
@@ -14146,8 +14286,8 @@ async function saveAccount() {
 
   if (result.status === 'otp_required') {
     const validation = result.validation || {};
-    statusEl.textContent = validation.message || 'OTP wurde an deine E-Mail gesendet.';
-    statusEl.className = 'account-modal-status error';
+    statusEl.textContent = otp && validation.message ? validation.message : 'Bitte den Code aus der E-Mail eingeben.';
+    statusEl.className = otp ? 'account-modal-status error' : 'account-modal-status';
     _showOtpField();
     saveBtn.textContent = _defaultAccountSubmitButtonText(ctx);
     return;
@@ -14203,16 +14343,17 @@ function _applyCommittedAccount(persisted, validation) {
 }
 
 function _showOtpField() {
-  if (document.getElementById('accField_otp')) return; // already visible
-  const container = document.getElementById('accountCredsFields');
-  const otpHtml = `
-    <div class="settings-row" id="otpFieldRow">
-      <label>OTP Code</label>
-      <input type="text" class="key-input" id="accField_otp" placeholder="6-stelliger Code aus E-Mail" autocomplete="one-time-code" inputmode="numeric" maxlength="10">
-    </div>`;
-  container.insertAdjacentHTML('beforeend', otpHtml);
-  // Auto-focus the OTP field
-  setTimeout(() => document.getElementById('accField_otp')?.focus(), 50);
+  let input = document.getElementById('accField_otp');
+  if (!input) {
+    document.getElementById('accountCredsFields').insertAdjacentHTML('beforeend', `
+      <div class="settings-row" id="otpFieldRow">
+        <label for="accField_otp">Code aus E-Mail</label>
+        <input type="text" class="key-input" id="accField_otp" autocomplete="one-time-code" inputmode="numeric" maxlength="10" aria-describedby="accountModalStatus">
+      </div>`);
+    input = document.getElementById('accField_otp');
+  }
+  input.focus();
+  input.select();
 }
 
 function _hideOtpField() {
@@ -15326,12 +15467,16 @@ function setupListeners() {
   });
 
   document.getElementById('upload-view').addEventListener('click', (e) => {
-    if (e.target.closest('.view-main') && !e.target.closest('.queue-row, .btn, .toolbar-btn, .queue-command-bar, .queue-filter-bar, th, .context-menu, .recent-files-panel')) {
+    if (e.target.closest('.view-main') && !e.target.closest('.queue-row, .twin-caption-bar, .btn, .toolbar-btn, .queue-command-bar, .queue-filter-bar, th, .context-menu, .recent-files-panel')) {
       if (selectedJobIds.size > 0) {
-        selectedJobIds.clear();
-        selectionAnchorJobId = null;
-        renderQueueTable();
-        updateQueueActionButtons();
+        if (e.target.closest('#megaTwinPane, #queueMainPane')) {
+          _setQueuePaneSelection(false);
+        } else {
+          selectedJobIds.clear();
+          selectionAnchorJobId = null;
+          applyQueueSelectionClasses();
+          updateQueueActionButtons();
+        }
       }
     }
   });
@@ -15357,14 +15502,12 @@ function setupListeners() {
     if (e.target.id === 'accountModal') closeAccountModal();
   });
 
-  document.getElementById('accountHosterSelect').addEventListener('change', (e) => {
-    _invalidateAccountSubmit();
-    const opt = HOSTER_ADD_OPTIONS.find(o => o.value === e.target.value);
-    const authType = opt ? opt.authType : 'login';
-    const credsContainer = document.getElementById('accountCredsFields');
-    credsContainer.innerHTML = getCredsFieldsHtml(authType, {}, opt ? opt.hoster : e.target.value);
-    wireCredentialVisibilityButtons(credsContainer);
-    _wireCredFieldInvalidation();
+  setupAccountPicker();
+  document.getElementById('accountCredsFields').addEventListener('keydown', event => {
+    if (event.key === 'Enter' && event.target.id === 'accField_otp' && !event.isComposing) {
+      event.preventDefault();
+      saveAccount();
+    }
   });
 
   // Delete account modal
