@@ -4434,10 +4434,10 @@ function _isMegaErrorMessage(errorText) {
 function _shouldPreferRightOnRetry(job) {
   if (!_isMegaJob(job)) return false;
   if (job.status === 'done') return true;
-  if (job.status === 'error') {
+  if (job.status === 'error' || job.status === 'skipped') {
     if (job.isMegaStageError === true) return false;
     if (job.isMegaStageError === false) return true;
-    return !_isMegaErrorMessage(job.error);
+    return job.status === 'error' && !_isMegaErrorMessage(job.error);
   }
   return false;
 }
