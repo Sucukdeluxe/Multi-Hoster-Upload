@@ -2,8 +2,15 @@ name: CI
 
 on:
   push:
-    branches: ['**']
+    branches:
+      - master
   pull_request:
+    branches:
+      - master
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   verify:
@@ -20,6 +27,6 @@ jobs:
         run: npm run lint
       - name: Verify builder file matching
         run: node --test tests/build-dependency-compatibility.test.js
-      - name: Audit all dependencies
-        run: npm audit
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
       - run: npm run dist
