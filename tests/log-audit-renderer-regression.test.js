@@ -473,6 +473,7 @@ function createMegaTwinDomSandbox() {
 
   makeEl('megaTwinSplit', 'div');
   makeEl('megaTwinPane', 'section');
+  makeEl('queueMainPane', 'section');
   makeEl('megaTwinDivider', 'div');
   makeEl('queueMainCaptionBar', 'div');
   const megaContainer = makeEl('megaTwinContainer', 'div');
@@ -532,6 +533,7 @@ function createMegaTwinDomSandbox() {
     'let _megaTwinSplitPct = 40;',
     'let _megaTwinCollapsed = false;',
     'let _megaTwinSplitActive = false;',
+    "let _activeQueuePane = 'queueMainPane';",
     'let _megaTwinHasLeftFiles = false;',
     'let _megaTwinGroupsCache = [];',
     'let _megaTwinSelectionAnchorKey = null;',

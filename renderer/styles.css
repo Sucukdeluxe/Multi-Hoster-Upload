@@ -1664,6 +1664,173 @@ select.hs-input { flex: 0 0 auto; max-width: none; width: auto; min-width: 140px
 .status-warn .account-status-dot { background: var(--warning); }
 .status-unchecked .account-status-dot { background: var(--text-dim); }
 
+#accountModal svg {
+  display: block;
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+}
+#accountModal .toggle-vis, #closeAccountModalBtn {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+}
+#accountHosterRow, .account-methods { display: none; }
+#accountModal.account-add .modal-card {
+  width: min(732px, 100%);
+  max-height: calc(100vh - 48px);
+  border-radius: 12px;
+}
+#accountModal.account-add .modal-body {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  padding: 0;
+  min-height: 0;
+}
+.account-add #accountHosterRow {
+  display: block;
+  padding: 20px 16px;
+  border-right: 1px solid var(--border);
+}
+.account-search { position: relative; margin-bottom: 14px; }
+.account-search svg { position: absolute; top: 9px; left: 10px; color: var(--text-muted); }
+#accountHosterSearch { padding-left: 34px; width: 100%; }
+#accountHosterList button, #accountMethods button {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 14px;
+  line-height: 20px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+#accountHosterList button:not([hidden]) {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  gap: 8px;
+  padding: 0 9px;
+  height: 38px;
+  margin-bottom: 3px;
+  color: var(--text);
+  font-weight: 600;
+}
+#accountHosterList button span, #accountHosterList small {
+  text-box: trim-both cap alphabetic;
+  padding-block: 3px;
+  margin-block: -3px;
+}
+@supports not (text-box: trim-both cap alphabetic) {
+  #accountHosterList button span, #accountHosterList small { line-height: 18px; }
+}
+#accountHosterList small {
+  margin-left: auto;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+#accountHosterList button:hover, #accountMethods button:not([aria-pressed="true"]):hover { background: var(--bg-card-hover); }
+#accountHosterList button[aria-pressed="true"], #accountMethods::before {
+  background: var(--bg-active);
+  border-color: var(--border-hover);
+  color: var(--text);
+}
+#accountHosterList img { display: block; flex: 0 0 auto; object-fit: contain; }
+#accountHosterEmpty { color: var(--text-muted); font-size: 13px; }
+.account-add .account-form { padding: 18px 20px 0; min-width: 0; }
+.account-add .account-methods { display: block; }
+.account-methods h4 { font-size: 17px; line-height: 24px; }
+.account-method-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 14px 0;
+  font-size: 13px;
+}
+#accountMethods {
+  position: relative;
+  display: flex;
+  padding: 2px;
+  border: 1px solid var(--border-hover);
+  background: var(--bg-input);
+  border-radius: 7px;
+}
+#accountMethods::before {
+  content: "";
+  position: absolute;
+  inset: 2px auto 2px 2px;
+  width: 100px;
+  border: 1px solid var(--border-hover);
+  border-radius: 5px;
+  box-sizing: border-box;
+  pointer-events: none;
+}
+#accountMethods:has(button:nth-child(2)[aria-pressed="true"])::before { transform: translateX(100%); }
+#accountMethods button { position: relative; width: 100px; height: 30px; }
+#accountMethods button[aria-pressed="true"] { color: var(--text); }
+@media (prefers-reduced-motion: no-preference) {
+  #accountMethods.switching::before { transition: transform 200ms cubic-bezier(.22, 1, .36, 1); }
+  #accountCredsFields[data-enter] > .settings-row:not(#otpFieldRow) {
+    animation: account-field-enter 180ms cubic-bezier(.22, 1, .36, 1);
+  }
+  #accountCredsFields[data-enter="api"] { --field-offset: 10px; }
+  #accountCredsFields[data-enter="login"] { --field-offset: -10px; }
+  #otpFieldRow { animation: account-field-enter 180ms ease-out; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #accountMethods::before, #accountMethods button { transition: none !important; }
+}
+@keyframes account-field-enter {
+  from { opacity: .35; transform: translateX(var(--field-offset, 0)); }
+  to { opacity: 1; transform: translateX(0); }
+}
+#accountMethods button:disabled { cursor: default; }
+#accountModal.account-add .settings-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 5px 8px;
+  margin: 12px 0 0;
+}
+#accountModal.account-add .settings-row label {
+  grid-column: 1 / -1;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 18px;
+}
+#accountModal.account-add .key-input {
+  width: 100%;
+  max-width: none;
+  min-height: 34px;
+  height: 34px;
+  min-width: 0;
+  font-size: 13px;
+}
+.account-add .settings-row input:last-child { grid-column: 1 / -1; }
+#accountModal.account-add #otpFieldRow {
+  grid-template-columns: auto minmax(0, 180px);
+  align-items: center;
+}
+#accountModal.account-add #otpFieldRow label { grid-column: 1; }
+#accountModal.account-add #otpFieldRow input { grid-column: 2; }
+#accountModal.account-add .account-form { min-height: 390px; }
+.account-add .account-modal-status { margin: 8px 0; overflow-wrap: anywhere; font-size: 13px; }
+@media (max-width: 740px) {
+  #accountModal.account-add .modal-body { grid-template-columns: 1fr; }
+  .account-add #accountHosterRow { padding-bottom: 0; border-right: 0; }
+  #accountHosterList { display: flex; flex-wrap: wrap; }
+  #accountHosterList button:not([hidden]) { width: auto; }
+  #accountHosterList small { display: none; }
+  .account-method-row { flex-wrap: wrap; gap: 6px; }
+}
+
 .account-modal-status {
   margin-top: 12px;
   font-size: 12px;
@@ -2781,6 +2948,17 @@ select.hs-input { flex: 0 0 auto; max-width: none; width: auto; min-width: 140px
   font-variant-numeric: tabular-nums;
   text-align: right;
   white-space: nowrap;
+}
+
+#megaSpeedSparkline[hidden] { display: none; }
+#megaSpeedSparkline { grid-template-columns: max-content minmax(0, 1fr); }
+#megaSpeedSparkline strong { text-align: left; }
+@media (prefers-reduced-motion: no-preference) {
+  #megaSpeedSparkline:not([hidden]) { animation: reveal-mega-speed 180ms ease-out; }
+}
+@keyframes reveal-mega-speed {
+  from { clip-path: inset(0 0 0 100%); opacity: 0; }
+  to { clip-path: inset(0); opacity: 1; }
 }
 
 .header-spacer {
@@ -5566,6 +5744,12 @@ input[type="checkbox"] {
   .upload-speed-chart {
     display: none;
   }
+
+  .header-utilities:has(#megaSpeedSparkline:not([hidden])) .upload-speed-sparkline {
+    display: grid;
+    width: 128px;
+  }
+  .header-utilities:has(#megaSpeedSparkline:not([hidden])) .upload-speed-chart { display: block; }
 
   .settings-layout {
     height: auto;
