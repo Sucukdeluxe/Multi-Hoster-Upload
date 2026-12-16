@@ -26,6 +26,7 @@ const startupDiagnostics = createStartupDiagnostics({
 app.once('before-quit', () => startupDiagnostics.write('process-quit-requested'));
 const ConfigStore = require('./lib/config-store');
 const UploadManager = require('./lib/upload-manager');
+const { createProgressBatch } = require('./lib/upload-progress');
 const { createSourceFileCleanup, createCompletedSourceSelfHealer } = require('./lib/source-file-cleanup');
 const { createEarlySourceCleanup } = require('./lib/early-source-cleanup');
 const { normalizeFile: normalizeCleanupFile } = require('./lib/source-cleanup-policy');
@@ -1854,7 +1855,8 @@ async function handleCloudDropBridgePreferencesUpdate(prefs) {
 const cloudDropBridge = new CloudDropBridgeClient({
   getSettings: () => getCloudDropBridgeSettings(),
   getRuntimeInfo: () => {
-    const cfg = configStore.load();
+    const { hosters, cloudDropBridge: settings } = configStore.getCloudDropBridgeSnapshot();
+    const cfg = { hosters, globalSettings: { mega: { cloudDropBridge: settings } } };
     const availableHosters = getCloudDropBridgeAvailableHosters(cfg);
     const bridge = getCloudDropBridgeSettings(cfg);
     const selectedHosters = resolveBridgeSelectedHosters(bridge.hosters, availableHosters);
@@ -3930,7 +3932,7 @@ function filterLocalSourceCleanupGroups(groups, jobs) {
 async function registerAutomationCompletionJobs(manager, jobs) {
   if (!manager || !Array.isArray(jobs)) return;
   if (!manager._automationCompletionMetadata) manager._automationCompletionMetadata = new Map();
-  const folderSettings = configStore.load().globalSettings?.folderMonitor || {};
+  const folderSettings = configStore.getGlobalSetting('folderMonitor') || {};
   const candidates = jobs.filter(job => {
     if (job?.sourceType === 'mega') return false;
     const monitoredManualJob = folderSettings.enabled === true && isPathWithinAutomationFolder(job?.file, folderSettings.folderPath, folderSettings.recursive === true);
@@ -5497,7 +5499,8 @@ ipcMain.handle('reset-statistics', async (_event, scope) => {
   return true;
 });
 
-ipcMain.handle('get-history', () => {
+ipcMain.handle('get-history', (_event, query) => {
+  if (typeof query?.revision === 'string') return configStore.loadHistorySnapshot(query.revision);
   return configStore.loadHistory();
 });
 
@@ -6127,50 +6130,27 @@ ipcMain.handle('start-upload', async (_event, payload) => {
   _thisManager.sourceFileCleanup = sourceCleanup;
   const _producerTracker = trackUploadProducer(_thisManager);
 
-  const _progressByJob = new Map();
-  const _progressTerminalQueue = [];
-  let _progressFlushTimer = null;
+  const progressBatch = createProgressBatch();
+  const deliverProgress = batch => safeSend('upload-progress-batch', batch);
+  let progressFlushTimer = null;
   const PROGRESS_BATCH_INTERVAL_MS = 200;
-  function _scheduleProgressFlush() {
-    if (_progressFlushTimer) return;
-    _progressFlushTimer = setTimeout(() => {
-      _progressFlushTimer = null;
-      if (!mainWindow || mainWindow.isDestroyed()) {
-        _progressByJob.clear();
-        _progressTerminalQueue.length = 0;
-        return;
-      }
-      const batch = _progressTerminalQueue.splice(0);
-      for (const v of _progressByJob.values()) batch.push(v);
-      _progressByJob.clear();
-      if (batch.length) safeSend('upload-progress-batch', batch);
-    }, PROGRESS_BATCH_INTERVAL_MS);
-  }
 
   function _flushProgressToRendererNow() {
-    if (_progressFlushTimer) {
-      clearTimeout(_progressFlushTimer);
-      _progressFlushTimer = null;
+    if (progressFlushTimer) {
+      clearTimeout(progressFlushTimer);
+      progressFlushTimer = null;
     }
     if (!mainWindow || mainWindow.isDestroyed()) return false;
-    const batch = _progressTerminalQueue.splice(0);
-    for (const value of _progressByJob.values()) batch.push(value);
-    _progressByJob.clear();
-    if (batch.length) safeSend('upload-progress-batch', batch);
-    return true;
+    return progressBatch.flush(deliverProgress, performance.now(), true);
   }
 
   function _queueProgressForRenderer(data) {
-    const isTerminal = data.status === 'done' || data.status === 'error' || data.status === 'aborted' || data.status === 'skipped';
-    if (isTerminal) {
-      if (data.jobId) _progressByJob.delete(data.jobId);
-      _progressTerminalQueue.push(data);
-    } else if (data.jobId) {
-      _progressByJob.set(data.jobId, data);
-    } else {
-      _progressTerminalQueue.push(data);
-    }
-    _scheduleProgressFlush();
+    progressBatch.push(data);
+    if (progressFlushTimer) return;
+    progressFlushTimer = setTimeout(() => {
+      progressFlushTimer = null;
+      progressBatch.flush(deliverProgress);
+    }, PROGRESS_BATCH_INTERVAL_MS);
   }
 
   _thisManager._automationCompletionProgress = new Map();
@@ -6379,14 +6359,7 @@ ipcMain.handle('start-upload', async (_event, payload) => {
       historyPersisted = false;
       debugLog(`appendHistory failed: ${err.message}`);
     }
-    if (_progressFlushTimer) {
-      clearTimeout(_progressFlushTimer);
-      _progressFlushTimer = null;
-    }
-    const finalProgressBatch = _progressTerminalQueue.splice(0);
-    for (const value of _progressByJob.values()) finalProgressBatch.push(value);
-    _progressByJob.clear();
-    if (finalProgressBatch.length) safeSend('upload-progress-batch', finalProgressBatch);
+    _flushProgressToRendererNow();
     const queuePersisted = await requestUploadFinalization(summary, !automationCompletionsPersisted);
     const finalizationPersisted = queuePersisted && automationCompletionsPersisted;
     if (finalizationPersisted) {
@@ -6499,7 +6472,7 @@ ipcMain.handle('add-jobs-to-batch', async (_event, payload) => {
   const batchManager = uploadManager;
   const initialGate = checkBatchAcceptingGate(batchManager);
   if (initialGate) return initialGate;
-  const config = configStore.load();
+  const config = configStore.getUploadAccountSnapshot();
   const jobs = sanitizeIncomingUploadJobs(payload && payload.jobs);
   const sourceCleanupGroups = filterLocalSourceCleanupGroups(
     payload && Array.isArray(payload.sourceCleanupGroups) ? payload.sourceCleanupGroups : [],
@@ -6530,7 +6503,7 @@ ipcMain.handle('add-jobs-to-batch', async (_event, payload) => {
   await registerAutomationCompletionJobs(batchManager, jobs);
   const postRegisterGate = checkBatchAcceptingGate(batchManager);
   if (postRegisterGate) return postRegisterGate;
-  const latestConfig = configStore.load();
+  const latestConfig = { hosters: configStore.getHosters() };
   const livePools = buildAccountPools(latestConfig);
   reconcileSessionAccountOverrides(livePools);
   batchManager.updateAccountPools(livePools);
@@ -8005,8 +7978,9 @@ function reconcileMegaRetryCacheWithPendingQueue(pendingQueue) {
 }
 
 ipcMain.handle('save-pending-queue', async (_event, pendingQueue) => {
-  await configStore.savePendingQueue(pendingQueue);
-  void reconcileMegaRetryCacheWithPendingQueue(pendingQueue);
+  await configStore.savePendingQueue(pendingQueue, {
+    onCommitted: snapshot => { void reconcileMegaRetryCacheWithPendingQueue(snapshot); }
+  });
   return true;
 });
 
@@ -8635,8 +8609,7 @@ ipcMain.handle('automation:pause-after-active', () => {
   return enqueueAutomationLifecycle(async generation => {
     let monitorError = '';
     await withAutomationStatusSuppressed(async () => {
-      const latest = configStore.load();
-      const settings = latest.globalSettings?.folderMonitor || {};
+      const settings = configStore.getGlobalSetting('folderMonitor') || {};
       await configStore.saveFolderMonitorRuntimeState({ ...settings, paused: true, pausedAt: intent.pausedAt });
       monitorError = await stopped;
     });
@@ -8651,8 +8624,7 @@ ipcMain.handle('automation:resume', () => {
     const pauseIntent = automationPauseIntent;
     let result;
     await withAutomationStatusSuppressed(async () => {
-      const latest = configStore.load();
-      const settings = latest.globalSettings?.folderMonitor || {};
+      const settings = configStore.getGlobalSetting('folderMonitor') || {};
       const normalized = normalizeAutomationSettings(settings);
       const pausedSettings = {
         ...settings,

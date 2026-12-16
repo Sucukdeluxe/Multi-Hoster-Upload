@@ -555,6 +555,7 @@ function createMegaTwinDomSandbox() {
     extractFunction('_updateMegaTwinRowInPlace'),
     extractFunction('_resetMegaTwinVirtualPool', false),
     extractFunction('_createMegaTwinVirtualSpacerRow', false),
+    extractFunction('_virtualQueueWindow'),
     extractFunction('_renderMegaTwinVirtualRows', false),
     extractFunction('_onMegaTwinScroll', false),
     extractFunction('handleMegaTwinRowClick'),
@@ -677,6 +678,8 @@ function createAutomationReconcileSandbox(opts = {}) {
     extractFunction('flattenAutomationHistoryRows'),
     extractFunction('automationSettings'),
     extractFunction('automationErrorDetail'),
+    'let _rendererHistory = null;',
+    extractFunction('readRendererHistory'),
     extractFunction('loadAutomationEvidenceSnapshot'),
     extractFunction('invalidateAutomationEvidenceSnapshot'),
     extractFunction('hasFiniteAutomationMetadata'),
@@ -843,6 +846,8 @@ function createQueuePersistSandbox(opts = {}) {
 
   const code = [
     'let _lastPersistedQueueSignature = undefined;',
+    'let _pendingSnapshotCommit = null;',
+    extractFunction('commitQueueSnapshot'),
     extractFunction('getJobAutoRetryRoundsUsed', false),
     extractFunction('_serializePersistedQueueSignature', false),
     extractFunction('buildPersistedQueueState'),
@@ -1147,6 +1152,21 @@ describe('Log-Audit Renderer Regression: Bug U3 (Virtualized #megaTwinBody)', ()
 
     assert.ok(metrics.megaKeyWrites <= 25, `Expected <=25 key writes across 10 handoffs, got ${metrics.megaKeyWrites}`);
     assert.equal(metrics.trCreated, 0);
+  });
+
+  it('reserves the same caption slot when a MEGA wave finishes before the next starts', () => {
+    const { sandbox } = createMegaTwinDomSandbox();
+    const groups = makeMegaGroups(12, 0);
+    const caption = sandbox.document.getElementById('megaTwinCaptionMeta');
+    for (const [speed, text] of [[15_000_000, '· 15 MB/s'], [0, '· 0 B/s'], [40_000_000, '· 40 MB/s']]) {
+      sandbox._renderMegaTwinPane({
+        visibleLeftGroups: groups,
+        visibleRightJobs: [],
+        totalLeftFiles: groups.length,
+        totalLeftSpeedBps: speed
+      });
+      assert.equal(caption.textContent, text);
+    }
   });
 
   it('updates visible slice cleanly on scroll and preserves click/shift selection and collapse cleanup', () => {
@@ -1554,4 +1574,103 @@ describe('Log-Audit Renderer Regression: Bug U6 (Redundant save-pending-queue St
     assert.equal(savedSnapshots.length, 11);
     assert.equal(savedSnapshots.at(-1).queueJobs.find(j => j.id === 'j5-skip').status, 'skipped');
   });
+});
+
+it('sends the serialized queue once with cleanup tokens, retry state and pending MEGA resume data', async () => {
+  const local = {
+    id: 'm-1', fileName: 'Große "Datei".mkv', file: 'C:\\mock\\test.mkv', hoster: 'voe.sx', status: 'error',
+    sourceCleanupToken: 'test-cleanup', sourceCleanupRequiredHosters: ['voe.sx', 'byse.sx'],
+    sourceCleanupCompletedHosters: ['byse.sx'], sourceCleanupFingerprint: { fileIdentity: 'test', size: 345 },
+    sourceFileIdentity: 'device:mock', sourceMtimeMs: 125, sourceSize: 345, error: 'Fehler',
+    failureDetails: { reason: 'Unvollständig' }, autoRetryExhausted: true, autoRetryRoundsUsed: 4, maxAttempts: 5
+  };
+  const mega = {
+    id: 'm-2', sourceType: 'mega', file: 'mega://file/a', fileName: 'Übertragung.mkv', hoster: 'byse.sx',
+    status: 'uploading', megaMeta: { canonicalFileKey: 'mega://file/a' }, remoteResume: { id: 'remote-1' }
+  };
+  const { sandbox } = createQueuePersistSandbox({ initialJobs: [local, mega] });
+  const messages = [];
+  sandbox.runPendingQueueWrite = operation => operation();
+  sandbox.window.api = { savePendingQueue: async value => { messages.push(value); } };
+  vm.runInContext(extractFunction('savePendingQueueTracked'), sandbox);
+  await sandbox.persistQueueStateNow();
+  await sandbox.persistQueueStateNow();
+  assert.equal(messages.length, 1);
+  assert.equal(typeof messages[0], 'string');
+  const data = JSON.parse(messages[0]);
+  assert.ok(Number.isSafeInteger(data.savedAt));
+  const [failed, running] = data.queueJobs;
+  for (const [field, value] of Object.entries(local)) assert.deepEqual(failed[field], value, field);
+  assert.deepEqual(running.remoteResume, mega.remoteResume);
+  assert.deepEqual(running.megaMeta, mega.megaMeta);
+  assert.equal(running.status, 'preview');
+  assert.equal(Object.hasOwn(running, 'failureDetails'), false);
+  assert.equal(Object.hasOwn(running, 'sourceCleanupRequiredHosters'), false);
+  await sandbox.persistQueueStateNow({ force: true });
+  assert.equal(messages.length, 2);
+});
+
+it('history renderer reuses only explicitly confirmed revisions and propagates read errors', async () => {
+  const requests = [];
+  const replies = [
+    { revision: 'v1', history: [{ id: 'original' }] },
+    { revision: 'v1', unchanged: true },
+    { revision: 'v2', history: [{ id: 'updated' }] },
+    { revision: 'unexpected', unchanged: true }
+  ];
+  const sandbox = { window: { api: { getHistorySnapshot: async tag => {
+    requests.push(tag);
+    if (!replies.length) throw Error('unreadable history');
+    return replies.shift();
+  } } } };
+  vm.runInNewContext('let _rendererHistory = null;\n' + extractFunction('readRendererHistory'), sandbox);
+  const initial = await sandbox.readRendererHistory();
+  assert.strictEqual(await sandbox.readRendererHistory(), initial);
+  assert.equal((await sandbox.readRendererHistory())[0].id, 'updated');
+  await assert.rejects(sandbox.readRendererHistory(), /Ungültiger Verlauf/);
+  await assert.rejects(sandbox.readRendererHistory(), /unreadable/);
+  assert.deepEqual(requests, ['', 'v1', 'v1', 'v2', 'v2']);
+});
+
+it('duplicate snapshots wait for durability and share failures without suppressing a retry', async () => {
+  const job = { id: 'm', fileName: 'm.mkv', file: 'C:/mock/m.mkv', hoster: 'voe.sx', status: 'queued' };
+  const { sandbox } = createQueuePersistSandbox({ initialJobs: [job] });
+  let reject;
+  let writes = 0;
+  let completed = 0;
+  sandbox.savePendingQueueTracked = () => {
+    writes++;
+    return new Promise((_, no) => { reject = no; });
+  };
+  const first = sandbox.persistQueueStateNow();
+  const same = sandbox.persistQueueStateNow().then(() => { completed++; });
+  const all = Promise.allSettled([first, same]);
+  await new Promise(resolve => setImmediate(resolve));
+  reject(new Error('disk busy'));
+  const settled = await all;
+  assert.equal(writes, 1);
+  assert.equal(completed, 0);
+  assert.deepEqual(settled.map(row => row.status), ['rejected', 'rejected']);
+  sandbox.savePendingQueueTracked = async () => { writes++; };
+  await sandbox.persistQueueStateNow();
+  assert.equal(writes, 2);
+});
+
+it('a failed merged write does not mark its latest signature as durable', async () => {
+  const job = { id: 'm', fileName: 'm.mkv', file: 'C:/mock/m.mkv', hoster: 'voe.sx', status: 'queued' };
+  const { sandbox } = createQueuePersistSandbox({ initialJobs: [job] });
+  let calls = 0;
+  let reject;
+  const merged = new Promise((_, no) => { reject = no; });
+  sandbox.savePendingQueueTracked = () => { calls++; return merged; };
+  const first = sandbox.persistQueueStateNow();
+  sandbox.getQueueJobs()[0].automationPaused = true;
+  const last = sandbox.persistQueueStateNow();
+  const results = Promise.allSettled([first, last]);
+  reject(new Error('disk busy'));
+  assert.ok((await results).every(x => x.status === 'rejected'));
+  assert.equal(calls, 2);
+  sandbox.savePendingQueueTracked = async () => { calls++; };
+  await sandbox.persistQueueStateNow();
+  assert.equal(calls, 3);
 });

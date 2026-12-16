@@ -43,6 +43,42 @@ function extractFunction(name) {
   throw new Error(`Unbalanced braces for ${name}`);
 }
 
+it('keeps Ctrl+A scoped through live handoffs and leaves individual selections untouched', () => {
+  const state = {
+    _megaTwinSplitActive: true,
+    _activeQueuePane: 'megaTwinPane',
+    _megaTwinGroupsCache: [{ key: 'file', jobIds: ['m1', 'm2'] }, { key: 'stay', jobIds: ['m3'] }],
+    _sortedJobsCache: [{ id: 'u1' }, { id: 'u2' }],
+    applyQueueSelectionClasses() {},
+    updateQueueActionButtons() {}
+  };
+  const selectionSource = appSrc.match(/class QueueSelection extends Set \{[\s\S]*?\n\}/);
+  assert.ok(selectionSource);
+  const code = selectionSource[0] +
+    '\nthis.selectedJobIds = new QueueSelection();\n' + extractFunction('_setQueuePaneSelection');
+  vm.runInNewContext(code, state);
+  const ids = state.selectedJobIds;
+  ids.add('u2');
+  state._setQueuePaneSelection(true);
+  ids.dropMoved(new Set(['m3']));
+  state._megaTwinGroupsCache.shift();
+  state._sortedJobsCache.push({ id: 'm1' }, { id: 'm2' });
+  state._setQueuePaneSelection(false);
+  assert.deepEqual([...ids], ['u2']);
+  state._activeQueuePane = 'queueMainPane';
+  state._setQueuePaneSelection(true);
+  ids.dropMoved(new Set(['m1', 'm3']));
+  assert.deepEqual([...ids], ['u2', 'u1', 'm2']);
+  ids.delete('m2');
+  ids.add('m2');
+  ids.dropMoved(new Set(['m2']));
+  assert.ok(ids.has('m2'));
+  ids.clear();
+  ids.add('u1');
+  ids.dropMoved(new Set(['u1']));
+  assert.deepEqual([...ids], ['u1']);
+});
+
 it('selects and clears only the active queue pane including grouped and virtual rows', () => {
   const state = {
     _megaTwinSplitActive: true,
@@ -486,4 +522,76 @@ describe('MEGA Twin-Table retry and partition flow', () => {
     assert.deepEqual([...after.allRightJobIds], ['skip-cached']);
     assert.deepEqual([...after.allLeftJobIds], ['skip-fresh']);
   });
+});
+
+it('patches only the visible rows touched by progress and repartitions on changed membership or volatile sort', () => {
+  const local = { id: 'a', status: 'uploading', file: 'a', _rev: 2 };
+  const sibling = { id: 'b', status: 'queued', file: 'b', _rev: 1 };
+  const mega = { id: 'c', file: 'mega://file/c', sourceType: 'mega', status: 'uploading', megaPhase: 'downloading', megaPct: 22, megaSpeedBps: 505, _rev: 1 };
+  const jobs = [local, sibling, mega];
+  const rows = [];
+  const group = { key: mega.file, jobs: [mega], phase: 'downloading', speedBps: 1, order: 2, hosters: ['voe.sx'] };
+  const pending = new Set([local, mega]);
+  const frame = {
+    source: jobs, revision: 1, epoch: 1, groups: [group],
+    body: { children: [{ _renderedJob: local }, { _renderedJob: sibling }] },
+    megaBody: { children: [{ _renderedGroup: group }] }
+  };
+  const sandbox = {
+    queueJobs: jobs, _queueStructureRev: 1, _queueRenderEpoch: 1,
+    queueSortState: { key: 'filename' }, _STATIC_SORT_KEYS: new Set(['filename', 'host']),
+    _hasActiveQueueFilters: () => false, _megaTwinSplitActive: true, _megaTwinGroupsCache: frame.groups,
+    _vPoolTbody: null, _megaVPoolTbody: null,
+    document: { getElementById: () => null },
+    syncMegaSpeedSparkline: (visible, speed) => rows.push(['speed', visible, speed]),
+    _updateRowInPlace: (tr, job) => rows.push(['local', job.id]),
+    _updateMegaTwinRowInPlace: (tr, next) => rows.push(['mega', next.pct])
+  };
+  vm.runInNewContext(['_isMegaStatusDetail', '_getJobMegaPct', '_resolveJobMegaPhase', '_getMegaGroupPhaseRank',
+    '_resolveMegaGroupMetrics', '_refreshTransferRows'].map(extractFunction).join('\n'), sandbox);
+  assert.equal(sandbox._refreshTransferRows(frame, pending), true);
+  assert.ok(rows.some(row => row[0] === 'local' && row[1] === 'a'));
+  assert.ok(!rows.some(row => row[1] === 'b'));
+  assert.ok(rows.some(row => row[0] === 'mega' && row[1] === 22));
+  assert.ok(rows.some(row => row[0] === 'speed' && row[1] === true && row[2] === 505));
+  sandbox.queueSortState.key = 'progress';
+  assert.equal(sandbox._refreshTransferRows(frame, pending), false);
+  sandbox.queueSortState.key = 'filename';
+  sandbox._queueStructureRev++;
+  assert.equal(sandbox._refreshTransferRows(frame, pending), false);
+  sandbox._queueStructureRev--;
+  mega.megaPhase = 'staged-ready';
+  assert.equal(sandbox._refreshTransferRows(frame, pending), false);
+});
+
+it('coalesces vertical wheel deltas into one atomic virtual render and leaves native gestures intact', () => {
+  const frames = [];
+  let surface;
+  const viewport = {
+    scrollTop: 140,
+    addEventListener(type, cb) { if (type === 'wheel') surface = cb; }
+  };
+  let virtual = true;
+  const renders = [];
+  const ctx = { Math, requestAnimationFrame: cb => frames.push(cb) };
+  vm.runInNewContext(extractFunction('_bindVirtualWheel'), ctx);
+  ctx._bindVirtualWheel(viewport, () => virtual, () => renders.push(viewport.scrollTop));
+  const wheel = (deltaY, options) => {
+    let prevented = false;
+    surface({ deltaY, deltaMode: 0, deltaX: 0, cancelable: true, preventDefault() { prevented = true; }, ...options });
+    return prevented;
+  };
+  assert.equal(wheel(82.25), true);
+  assert.equal(wheel(91.25), true);
+  assert.equal(wheel(-13.5), true);
+  assert.equal(frames.length, 1);
+  assert.equal(viewport.scrollTop, 140);
+  frames.shift()();
+  assert.deepEqual(renders, [300]);
+  for (const options of [{ ctrlKey: true }, { shiftKey: true }, { deltaX: 60 }, { deltaMode: 1 }, { cancelable: false }, { defaultPrevented: true }]) {
+    assert.equal(wheel(40, options), false);
+  }
+  virtual = false;
+  assert.equal(wheel(300), false);
+  assert.equal(frames.length, 0);
 });

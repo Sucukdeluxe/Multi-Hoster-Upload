@@ -1303,9 +1303,10 @@ test('extended ack retry window defaults to 5 attempts and succeeds on attempt 4
 
   try {
     client.start();
-    await waitForCondition(() => ackedPayloads.length === 1);
+    await waitForCondition(() => ackedPayloads.length === 1 && logs.some(line => line.includes('Ack für Job job-ack-4 bestätigt')));
     await client.stop();
 
+    assert.equal(ackedPayloads.length, 1);
     assert.equal(ackAttempts, 4);
     assert.equal(ackedPayloads[0].status, 'completed');
     assert.equal(ackedPayloads[0].queuedCount, 1);
