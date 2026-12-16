@@ -113,7 +113,7 @@ const {
 } = from('./lib/hosters');
 const { downloadMegaFileToPath } = from('./lib/mega-downloader');
 const { MegaSmartProxyManager } = from('./lib/mega-smart-proxy');
-if (setup.proxies.some(addr => !/^http:\/\/127\.0\.0\.1:\d+$/.test(addr))) throw Error('Local endpoints only');
+if (setup.proxies.some((addr) => !/^http:\/\/127\.0\.0\.1:\d+$/.test(addr))) throw Error('Local endpoints only');
 const proxyManager = setup.proxies.length
   ? new MegaSmartProxyManager({
       customProxies: setup.proxies.join('\n'),
@@ -580,7 +580,37 @@ function profileStart({ name, ms }) {
       return 'started';
     });
 }
+const workerProfiles = [];
+function activeWorkers() {
+  const slots = proxyManager?.transferReader?.slots;
+  if (proxyManager && !slots?.size) throw Error('Missing range workers');
+  return Array.from(slots || [], (slot) => slot.worker);
+}
+async function workerCounters(workers) {
+  return {
+    main: process.threadCpuUsage(),
+    ids: workers.map((w) => w.threadId),
+    pool: await Promise.all(workers.map((w) => w.cpuUsage()))
+  };
+}
+async function workerBegin({ trace }) {
+  const workers = activeWorkers();
+  if (trace) {
+    for (const w of workers) workerProfiles.push(await w.startCpuProfile());
+  }
+  return workerCounters(workers);
+}
+async function workerStop({ tag }) {
+  const result = await workerCounters(activeWorkers());
+  for (const [i, profiler] of workerProfiles.entries()) {
+    const sample = await profiler.stop();
+    fs.writeFileSync(path.join(path.dirname(folder), tag + '-worker' + i + '.cpuprofile'), sample);
+  }
+  return result;
+}
 globalThis.perfTest = {
+  workerBegin,
+  workerStop,
   snapshot,
   start,
   finish,

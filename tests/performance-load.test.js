@@ -435,3 +435,168 @@ test('pausing after a second worker wave observes every rejection before slower 
   assert.equal(result.late, 0);
   assert.deepEqual(await fs.readdir(dir), []);
 });
+
+test('a large pause stops active and waiting jobs synchronously with bounded listeners and distinct cancel reasons', { timeout: 10000 }, async t => {
+  const { getEventListeners } = require('node:events');
+  const { setImmediate: nextTurn } = require('node:timers/promises');
+  const UploadManager = require('../lib/upload-manager');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mhu-pause-load-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'payload.mkv');
+  await fs.writeFile(file, Buffer.alloc(512, 0x41));
+  const manager = new UploadManager(
+    { 'byse.sx': { parallelCount: 1, retries: 0 } },
+    {},
+    { 'byse.sx': [{ id: 'a', authType: 'api', apiKey: 'fixture' }] }
+  );
+  let entered = 0;
+  let continueUpload;
+  const wait = new Promise(resolve => { continueUpload = resolve; });
+  let active;
+  manager._executeUpload = async (_task, _cb, signal) => {
+    entered++;
+    active = signal;
+    await wait;
+    signal.throwIfAborted();
+    throw new Error('transfer unexpectedly continued');
+  };
+  const jobs = Array.from({ length: 384 }, (_, i) => ({
+    jobId: 'item-' + i, hoster: 'byse.sx', accountId: 'a', apiKey: 'fixture', file
+  }));
+  const settled = new Set();
+  const messages = new Map();
+  manager.on('job-settled', item => settled.add(item.jobId));
+  manager.on('progress', item => { if (item.status === 'aborted') messages.set(item.jobId, item.error); });
+  const batch = manager.startBatch(jobs);
+  try {
+    const until = Date.now() + 5000;
+    while ((!active || manager.jobAbortControllers.size < jobs.length) && Date.now() < until) await nextTurn();
+    assert.ok(active);
+    assert.equal(manager.jobAbortControllers.size, jobs.length);
+    const listenerCount = getEventListeners(manager.abortController.signal, 'abort').length
+      + getEventListeners(manager.queueAdmissionAbortController.signal, 'abort').length;
+    manager.cancelJobs(['item-300']);
+    manager.pauseImmediately();
+    assert.equal(manager._getSemaphore('byse.sx').queue.size, 0);
+    assert.ok(active.aborted);
+    assert.equal(active.reason.name, 'AbortError');
+    const resumed = manager.resumeAfterActive();
+    await nextTurn();
+    assert.equal(manager.isStoppingAfterActive(), true);
+    continueUpload();
+    await Promise.all([resumed, batch]);
+    assert.equal(entered, 1);
+    assert.equal(settled.size, jobs.length);
+    assert.equal(messages.get('item-300'), 'Abgebrochen');
+    assert.equal(messages.get('item-0'), 'Warteschlange angehalten');
+    assert.equal(messages.get('item-320'), 'Warteschlange angehalten');
+    assert.equal(manager._getSemaphore('byse.sx').active, 0);
+    assert.ok(listenerCount < 16, 'per-job listener fanout: ' + listenerCount);
+    assert.equal(manager.isStoppingAfterActive(), false);
+  } finally {
+    continueUpload();
+    manager.cancel();
+    await batch;
+  }
+});
+
+test('capacity runs isolate the mock server and reject missing cores, mixed workers and stale counters', () => {
+  const { remainingCpus, summarize } = require('./performance/capacity.cjs');
+  assert.equal(remainingCpus(4294967295, 65280), 4294902015);
+  assert.throws(() => remainingCpus(15, 15), /CPU/);
+  assert.throws(() => remainingCpus(29, 6), /CPU/);
+  assert.throws(() => remainingCpus(15, 0), /CPU/);
+  const counters = n => ({ user: n * 1000000, system: 0 });
+  const point = n => ({ main: counters(n), pool: [counters(n * 2), counters(n)], ids: [3, 5] });
+  const run = {
+    resources: { cpu0: point(2), cpu1: point(3), bg0: [], bg1: [] },
+    main: { elapsed: 2000, cpu: counters(6) },
+    traffic: { before: { up: 0, down: 1e9 }, after: { up: 2e9, down: 3e9 } }
+  };
+  const summary = summarize([run, run]);
+  assert.equal(summary.workers, 150);
+  assert.equal(summary.mainThread, 50);
+  assert.equal(summary.workerSecondsPerGB, 1.5);
+  assert.equal(summary.processSecondsPerGB, 1.5);
+  run.resources.cpu1.ids[0] = 4;
+  assert.throws(() => summarize([run]), /worker/i);
+  run.resources.cpu1 = point(1);
+  assert.throws(() => summarize([run]), /counter/i);
+});
+
+test('an active upload survives finish-and-resume and still reports a later immediate pause', { timeout: 10000 }, async t => {
+  const UploadManager = require('../lib/upload-manager');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mhu-pause-resume-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'payload.mkv');
+  await fs.writeFile(file, Buffer.alloc(512));
+  const manager = new UploadManager(
+    { 'byse.sx': { parallelCount: 1, retries: 0 } },
+    {},
+    { 'byse.sx': [{ id: 'a', authType: 'api', apiKey: 'fixture' }] }
+  );
+  const started = Promise.withResolvers();
+  manager._executeUpload = async (_task, _cb, signal) => {
+    started.resolve(signal);
+    await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    signal.throwIfAborted();
+  };
+  const events = [];
+  manager.on('progress', message => { if (message.status === 'aborted') events.push(message.error); });
+  const batch = manager.startBatch([{ jobId: 'running', hoster: 'byse.sx', accountId: 'a', apiKey: 'fixture', file }]);
+  try {
+    const signal = await started.promise;
+    manager.finishAfterActive();
+    await manager.resumeAfterActive();
+    assert.equal(signal.aborted, false);
+    manager.pauseImmediately();
+    assert.equal(signal.aborted, true);
+    await Promise.all([manager.resumeAfterActive(), batch]);
+    assert.deepEqual(events, ['Warteschlange angehalten']);
+  } finally {
+    manager.cancel();
+    await batch;
+  }
+});
+
+test('progress batches keep ordered account results but render each affected card only once', async () => {
+  const vm = require('node:vm');
+  const src = await fs.readFile(path.join(__dirname, '../renderer/app.js'), 'utf8');
+  const start = src.indexOf('function _reportProgressError(');
+  const end = src.indexOf('function handleProgress(data', start);
+  assert.ok(start >= 0 && end > start);
+  const renders = [];
+  const events = [];
+  const errors = [];
+  const context = {
+    accountStatuses: {},
+    window: { api: { debugLog: message => errors.push(message) } },
+    _uiThrottleTimer: 1,
+    _scheduleUiFlush: () => events.push('flush'),
+    handleProgress(data, pending) {
+      events.push(data.status);
+      context._recordProgressAccount(data, pending);
+    },
+    updateAccountCard(id) {
+      renders.push([id, context.accountStatuses[id].status]);
+      if (id === 'missing') throw Error('missing card');
+    }
+  };
+  vm.runInNewContext(src.slice(start, end), context);
+  const result = (accountId, status, extra = {}) => ({ accountId, hoster: 'byse.sx', status, ...extra });
+  context.handleProgressBatch([
+    result('a', 'done'), result('b', 'uploading'), result('missing', 'error'),
+    result('a', 'error', { error: 'expired' }), result('b', 'done'),
+    result('b', 'error', { isMegaStageError: true }), result('b', 'done')
+  ]);
+  assert.deepEqual(events, ['done', 'uploading', 'error', 'error', 'done', 'error', 'done', 'flush']);
+  assert.deepEqual(renders, [['a', 'error'], ['missing', 'error'], ['b', 'ok']]);
+  assert.equal(errors.length, 1);
+  assert.equal(context.accountStatuses.a.message, 'expired');
+  assert.ok(context.accountStatuses.a.lastSuccessAt);
+  assert.ok(context.accountStatuses.a.lastFailureAt);
+  context._recordProgressAccount(result('a', 'done'));
+  assert.deepEqual(renders.at(-1), ['a', 'ok']);
+  context.handleProgressBatch([result('a', 'done'), result('a', 'done')]);
+  assert.equal(renders.length, 5);
+});

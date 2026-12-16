@@ -856,6 +856,7 @@ function createQueuePersistSandbox(opts = {}) {
     extractFunction('clearPersistedQueueStateSoon'),
     extractFunction('_isMegaStatusDetail'),
     extractFunction('_clearJobMegaRuntimeFields'),
+    extractFunction('_recordProgressAccount'),
     extractFunction('_handleProgressImpl'),
     'this.getQueueJobs = () => queueJobs;',
     'this.setQueueJobs = (next) => { queueJobs = next; };'

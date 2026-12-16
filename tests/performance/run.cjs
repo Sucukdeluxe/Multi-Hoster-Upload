@@ -54,6 +54,18 @@ if (
   spec.upMB < 0
 )
   throw Error('Out of bounds');
+if (options.mask !== undefined || options.rate !== undefined) {
+  spec.mask = Number(options.mask);
+  spec.rate = Number(options.rate ?? 150);
+  if (
+    !Number.isSafeInteger(spec.mask) ||
+    spec.mask < 1 ||
+    !Number.isSafeInteger(spec.rate) ||
+    spec.rate < 0 ||
+    spec.rate > 300
+  )
+    throw Error('Provide --mask and an optional --rate between 0 and 300');
+}
 const copyTree = async () => {
   fs.mkdirSync(output, { recursive: true });
   fs.mkdirSync(tempDir);
@@ -68,6 +80,7 @@ const copyTree = async () => {
 async function bench() {
   const target = await copyTree();
   let app,
+    capacity,
     server,
     p,
     knownPid,
@@ -93,6 +106,8 @@ async function bench() {
   };
   delete env.ELECTRON_RUN_AS_NODE;
   try {
+    if (spec.mask)
+      capacity = await require('./capacity.cjs').begin({ folder: tempDir, mask: spec.mask, rate: spec.rate });
     app = await _electron.launch({
       executablePath: require('electron'),
       cwd: target,
@@ -139,6 +154,7 @@ async function bench() {
       null,
       { polling: 100, timeout: 18000 }
     );
+    if (capacity) await capacity.verify(app);
     await delay(800);
     if (!(await main('getReady'))) throw Error('Headless check failed');
     console.log('READY', tag, 'jobs', jobList.length);
@@ -179,7 +195,7 @@ async function bench() {
     console.log('WARM', warm);
     if (warm.upActive < 60 || warm.downActive !== 6 || !warm.download) throw Error('Insufficient concurrent work');
     await delay(spec.warmup);
-    const results = await run({ p, main, info, server, spec, trace, tag, output, filename });
+    const results = await run({ p, main, info, server, spec, trace, tag, output, filename, capacity });
     fs.writeFileSync(path.join(output, tag + '.json'), JSON.stringify({ spec, seeded, warm, ...results }));
     const { markers, renderer, main: sample } = results;
     if (errors.length) throw Error('Renderer: ' + errors.join(' '));
@@ -243,6 +259,7 @@ async function bench() {
         await Promise.race([new Promise((res) => app.process().once('exit', res)), delay(3500)]);
     }
     server?.stop();
+    await capacity?.stop();
   }
 }
 bench()

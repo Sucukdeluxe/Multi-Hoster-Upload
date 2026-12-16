@@ -498,3 +498,49 @@ test('MegaSmartProxyManager pool cache supports 1000+ distinct proxies without 5
   assert.equal(manager.agentCache.size, 1000);
   manager.close();
 });
+
+test('small resize reversals keep the same virtual rows and a later expansion covers the viewport', () => {
+  const { sandbox, megaContainer, megaBody, queueContainer, queueBody } = createSpacerSandbox();
+  const groups = Array.from({ length: 300 }, (_, i) => ({ key: 'id-' + i }));
+  sandbox.setSortedJobs(groups.map(g => ({ id: g.key })));
+  const resize = height => {
+    megaContainer.clientHeight = queueContainer.clientHeight = height;
+    sandbox._renderMegaTwinVirtualRows(megaBody, groups, true);
+    sandbox._renderVirtualRows(queueBody, true);
+  };
+  megaContainer.scrollTop = queueContainer.scrollTop = 90 * 28;
+  resize(476);
+  const old = [megaBody.children.slice(), queueBody.children.slice()];
+  resize(308);
+  resize(476);
+  for (const [i, body] of [megaBody, queueBody].entries()) {
+    assert.equal(body.children.length, old[i].length);
+    assert.ok(old[i].every((node, pos) => body.children[pos] === node));
+  }
+  resize(980);
+  for (const [body, key] of [[megaBody, 'megaKey'], [queueBody, 'jobId']]) {
+    const ids = new Set(body.children.map(node => node.dataset[key]));
+    for (let i = 90; i < 125; i++) assert.ok(ids.has('id-' + i));
+  }
+  resize(224);
+  assert.ok(megaBody.children.length <= 24);
+  assert.ok(queueBody.children.length <= 24);
+});
+
+test('virtual queues cover direct jumps to both ends without shrinking the scroll reserve', () => {
+  const { sandbox, megaContainer, megaBody, queueContainer, queueBody } = createSpacerSandbox();
+  const groups = Array.from({ length: 300 }, (_, i) => ({ key: 'id-' + i }));
+  sandbox.setSortedJobs(groups.map(g => ({ id: g.key })));
+  megaContainer.clientHeight = queueContainer.clientHeight = 476;
+  for (const first of [0, 5, 138, 283, 279, 0]) {
+    megaContainer.scrollTop = queueContainer.scrollTop = first * 28;
+    sandbox._renderMegaTwinVirtualRows(megaBody, groups, true);
+    sandbox._renderVirtualRows(queueBody, true);
+    for (const [body, key] of [[megaBody, 'megaKey'], [queueBody, 'jobId']]) {
+      const ids = new Set(body.children.map(node => node.dataset[key]).filter(Boolean));
+      for (let i = first; i < first + 17; i++) assert.ok(ids.has('id-' + i));
+      if (first === 0) assert.ok(ids.has('id-29'));
+      if (first === 283) assert.ok(ids.has('id-270'));
+    }
+  }
+});

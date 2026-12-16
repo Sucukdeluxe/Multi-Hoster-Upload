@@ -146,3 +146,93 @@ test('_applyFittedColumnWidths converts legacy pixel column widths to percentage
   }
   assert.ok(Math.abs(sum - 100) < 0.001, `expected total % near 100, got ${sum}`);
 });
+
+test('tab navigation updates focusability before changing the displayed panels', () => {
+  const handlers = {};
+  const focusedDuring = [];
+  const active = new Set(['upload']);
+  const bar = {
+    querySelector: () => null,
+    addEventListener: (key, fn) => { handlers[key] = fn; }
+  };
+  const names = ['upload', 'accounts', 'settings', 'history'];
+  const tabs = names.map(name => ({
+    dataset: { view: name },
+    parentElement: bar,
+    closest() { return this; },
+    focus() { this.focused = true; },
+    classList: {
+      contains: () => name === 'upload',
+      add() {},
+      remove() {}
+    },
+    setAttribute(key, value) { this[key] = value; },
+    set tabIndex(value) {
+      this.index = value;
+      focusedDuring.push([...active]);
+    }
+  }));
+  const views = names.map(name => ({
+    id: name + '-view',
+    classList: { add: () => active.add(name), remove: () => active.delete(name) },
+    querySelector: () => null
+  }));
+  const context = {
+    window: { ResizeObserver: class {} },
+    document: { querySelectorAll: selector => selector === '.tab' ? tabs : views },
+    requestAnimationFrame() {},
+    _syncSidebarIndicator() {},
+    closeHistoryRetentionMenu() {},
+    _automationSnapshotDirty: false,
+    clampRecentPanelHeight() {}
+  };
+  const start = APP_JS.indexOf("  const tabs = Array.from(document.querySelectorAll('.tab'));");
+  const end = APP_JS.indexOf('})();', start);
+  assert.ok(start > 0 && end > start);
+  vm.runInNewContext(APP_JS.slice(start, end), context);
+  handlers.click({ target: tabs[1] });
+  assert.deepEqual([...active], ['accounts']);
+  assert.equal(tabs[0].index, -1);
+  assert.equal(tabs[1].index, 0);
+  assert.equal(tabs[1]['aria-selected'], 'true');
+  handlers.keydown({ key: 'Home', preventDefault() {} });
+  assert.deepEqual([...active], ['upload']);
+  assert.equal(tabs[0].focused, true);
+  assert.deepEqual(focusedDuring, [['upload'], ['upload'], ['accounts'], ['accounts']]);
+});
+
+test('fixed tables keep fractional shares while resizing and reserve only the constrained columns', () => {
+  const saved = { filename: 0.21, size: 0.14, host: 0.1, status: 0.19, elapsed: 0.06, remaining: 0.06, speed: 0.11, progress: 0.13 };
+  const { context, container, ths } = createColumnHarness(554, saved, ['elapsed', 'remaining']);
+  const table = {};
+  context.document.getElementById = id => id === 'queueTable' ? table : id === 'queueContainer' ? container : null;
+  context.window.getComputedStyle = node => node === table ? { tableLayout: 'fixed' } : { display: node.hidden ? 'none' : 'table-cell' };
+  const fit = width => {
+    container.clientWidth = width;
+    context._applyFittedColumnWidths();
+    const visible = ths.filter(th => !th.hidden);
+    const fixed = visible.filter(th => th.style.width.endsWith('px'));
+    const shares = visible.filter(th => th.style.width.endsWith('%'));
+    const sum = cols => cols.reduce((s, th) => s + Number.parseFloat(th.style.width), 0);
+    assert.equal(fixed.length + shares.length, visible.length);
+    assert.ok(Math.abs(sum(shares) - 100) < 0.001);
+    const minimum = visible.reduce((n, th) => n + context._getQueueColMinWidth(th.dataset.col), 0);
+    for (const th of fixed) assert.equal(th.style.width, context._getQueueColMinWidth(th.dataset.col) + 'px');
+    for (const th of shares) {
+      const px = Number.parseFloat(th.style.width) * (width - sum(fixed)) / 100;
+      const lower = context._getQueueColMinWidth(th.dataset.col) * Math.min(1, width / minimum);
+      assert.ok(px >= lower - 0.01, th.dataset.col + ' too narrow at ' + width);
+    }
+    for (const th of ths.filter(t => t.hidden)) assert.equal(th.style.width, '');
+    return visible.map(th => th.style.width);
+  };
+  const widths = fit(554);
+  assert.deepEqual(widths, fit(555));
+  assert.deepEqual(widths, fit(556));
+  assert.deepEqual(widths.filter(w => w.endsWith('px')), ['72px', '136px']);
+  for (const hidden of [false, true]) {
+    for (const th of ths) th.hidden = hidden && ['elapsed', 'remaining'].includes(th.dataset.col);
+    for (const width of [360, 541, 542, 543, 600, 633, 634, 635, 744, 892, 1300]) fit(width);
+  }
+  assert.deepEqual(context._idealColumnWidths, saved);
+});
