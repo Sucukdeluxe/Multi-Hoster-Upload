@@ -285,6 +285,14 @@ body {
 /* Views */
 .view { display: none; flex: 1; overflow: hidden; flex-direction: column; }
 .view.active { display: flex; }
+@supports (content-visibility: hidden) and (interactivity: inert) {
+  .view:not(.active) {
+    display: grid;
+    content-visibility: hidden;
+    interactivity: inert;
+    flex: 0 0 0;
+  }
+}
 
 /* Buttons */
 .btn {
@@ -507,7 +515,8 @@ body {
 /* Queue Table */
 .queue-table {
   width: 100%;
-  border-collapse: collapse;
+  border-collapse: separate;
+  border-spacing: 0;
   font-size: 12px;
   table-layout: fixed;
 }

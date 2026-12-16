@@ -925,3 +925,78 @@ describe('Task 4: Safe self-healing for missed 5/5 completed source files', () =
     }
   });
 });
+
+describe('upload completion batches', () => {
+  it('resolves each local file once per completion batch and never reuses a different path', t => {
+    const jobs = Array.from({ length: 300 }, (_, i) => ({
+      file: 'C:\\drop\\' + Math.floor(i / 3) + '.mkv',
+      hoster: ['a', 'b', 'c'][i % 3],
+      sourceCleanupRequiredHosters: ['a', 'b', 'c']
+    }));
+    const first = SourceCleanupPolicy.createCompletionBatch('win32');
+    const resolve = t.mock.method(path.win32, 'resolve');
+    try {
+      for (const job of jobs.slice(0, 27)) {
+        job.status = 'done';
+        first(jobs, job);
+      }
+      assert.equal(resolve.mock.callCount(), 100);
+      jobs[0].file = 'C:\\moved\\first.mkv';
+      assert.deepEqual(first(jobs, jobs[0]), [jobs[0]]);
+      assert.equal(resolve.mock.callCount(), 101);
+      SourceCleanupPolicy.createCompletionBatch('win32')(jobs, jobs[1]);
+      assert.equal(resolve.mock.callCount(), 202);
+    } finally {
+      resolve.mock.restore();
+    }
+  });
+
+  it('matches sequential completion for current paths, aliases and tokens without admitting staged files', () => {
+    const browser = {};
+    vm.runInNewContext(fs.readFileSync(path.join(REPO_ROOT, 'lib/source-cleanup-policy.js'), 'utf8'), { window: browser });
+    for (const policy of [SourceCleanupPolicy, browser.SourceCleanupPolicy]) {
+      const row = (id, file, token, hoster = 'a') => ({
+        id, file, hoster, sourceCleanupToken: token, sourceCleanupRequiredHosters: ['a', 'b', 'c'], status: 'queued'
+      });
+      const jobs = [
+        row('a', 'C:\\drop\\ONE.mkv', 't1'),
+        row('b', 'c:/drop/./one.mkv', 't2', 'b'),
+        row('c', 'C:\\elsewhere\\two.mkv', 't1', 'c'),
+        row('stage', 'C:\\drop\\.mhu-mega-stage\\one.mkv', 't1'),
+        row('remote', 'mega://file/F1', 't1'),
+        { ...row('meta', 'C:\\drop\\ONE.mkv', 't1'), sourceType: 'mega' },
+        row('other', 'C:\\drop\\other.mkv', 'other'),
+        row('unnamed', '', 't1')
+      ];
+      const prior = structuredClone(jobs);
+      const mark = policy.createCompletionBatch('win32');
+      const check = (idx, expected) => {
+        jobs[idx].status = prior[idx].status = 'done';
+        const actual = Array.from(mark(jobs, jobs[idx]), job => job.id);
+        const individual = Array.from(policy.markCompleted(prior, prior[idx], 'win32'), job => job.id);
+        assert.deepEqual(actual, expected);
+        assert.deepEqual(actual, individual);
+        assert.deepEqual(jobs, prior);
+      };
+      check(0, ['a', 'b', 'c', 'unnamed']);
+      check(3, []);
+      check(4, []);
+      check(5, []);
+      for (const queue of [jobs, prior]) {
+        queue[2].sourceCleanupToken = 'changed';
+        queue[1].file = 'C:\\drop\\other.mkv';
+        queue[5].sourceType = 'local';
+        queue.push(row('added', 'C:\\drop\\OTHER.mkv', 't3', 'c'));
+      }
+      check(1, ['b', 'other', 'added']);
+      check(0, ['a', 'meta', 'unnamed']);
+      assert.deepEqual(Array.from(jobs[0].sourceCleanupCompletedHosters), ['a']);
+      for (const i of [3, 4]) assert.equal(jobs[i].sourceCleanupCompletedHosters, undefined);
+      assert.equal(jobs[1].sourceCleanupCompletedHosters.includes('c'), false);
+      check(8, ['b', 'other', 'added']);
+      assert.deepEqual(Array.from(jobs[1].sourceCleanupCompletedHosters), ['a', 'b', 'c']);
+      jobs[1].file = 'mega://file/F2';
+      assert.deepEqual(Array.from(policy.createCompletionBatch('win32')(jobs, jobs[1])), []);
+    }
+  });
+});

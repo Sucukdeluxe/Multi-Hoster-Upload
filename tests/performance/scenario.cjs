@@ -4,7 +4,7 @@ const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const assert = require('node:assert/strict');
 const instrument = require('./renderer.cjs');
-async function run({ p, main, info, server, spec, trace, tag, output, filename }) {
+async function run({ p, main, info, server, spec, trace, tag, output, filename, capacity }) {
   await p.evaluate(instrument);
   const cdp = await p.context().newCDPSession(p);
   await cdp.send('Performance.enable');
@@ -59,6 +59,9 @@ async function run({ p, main, info, server, spec, trace, tag, output, filename }
     actions.push('drag-' + selector);
   };
   const sizes = await p.evaluate(() => window.__driver.start());
+  const resources = capacity
+    ? { config: capacity.state, bg0: await capacity.stats(), cpu0: await main('workerBegin', { trace }) }
+    : null;
   const before = { ...server.stats };
   if (trace) {
     await cdp.send('Profiler.enable');
@@ -223,10 +226,15 @@ async function run({ p, main, info, server, spec, trace, tag, output, filename }
       await main('stopProfile');
     }
     const mainResult = await main('finish');
+    if (resources) {
+      resources.cpu1 = await main('workerStop', { tag });
+      resources.bg1 = await capacity.stats();
+    }
     const renderer = await p.evaluate(() => window.__driver.finish());
     const endPerf = await getMetrics();
     const perf = Object.fromEntries(Object.keys(startPerf).map((k) => [k, endPerf[k] - startPerf[k]]));
     const pre = {
+      ...(resources && { resources }),
       main: mainResult,
       renderer,
       inputs,

@@ -595,3 +595,55 @@ test('mid-batch failure under maxConcurrentFiles slot pressure spills failed fil
   await coord.releaseHoster('mega://file/S3', 'voe.sx', { leaseId: 'l3', preserveOnError: false });
   await coord.cleanupBatch({ preserveRetained: true });
 });
+
+test('retry budget lookups keep one timer and charge expired files until deletion finishes', async t => {
+  const tempRoot = await mkTempRoot('mhu-rc-budget-');
+  t.after(async () => {
+    await MegaStageCoordinator.clearRetryCache(tempRoot);
+    await fsp.rm(tempRoot, { recursive: true, force: true });
+  });
+  const store = async (nodeId, size, ttl) => {
+    const source = new MegaStageCoordinator({ tempRoot, batchId: nodeId, retainFailedTtlMs: ttl });
+    const key = 'mega://file/' + nodeId;
+    const meta = { nodeId, fileName: nodeId + '.mkv', canonicalFileKey: key, fileSize: size };
+    source.registerFilePlan(key, meta, ['byse.sx'], { autoPrefetch: false });
+    await source.acquireStagedFile(key, async filePath => {
+      await fsp.writeFile(filePath, Buffer.alloc(size));
+      return { filePath, fileSize: size, fileName: meta.fileName, verifiedOnDisk: true };
+    }, { hoster: 'byse.sx', meta });
+    await source.releaseHoster(key, 'byse.sx', { preserveOnError: true });
+    await source.cleanupBatch({ preserveRetained: true });
+    return key;
+  };
+  const later = await store('BUDGET01', 64, 86400000);
+  const earlier = await store('BUDGET02', 16, 60000);
+  const manifest = path.join(tempRoot, STAGE_DIR_NAME, RETRY_CACHE_MANIFEST_NAME);
+  const entries = JSON.parse(await fsp.readFile(manifest, 'utf8')).entries;
+  const entry = entries.find(item => item.canonicalKey === earlier);
+  assert.ok(entry.expiresAt < entries.find(item => item.canonicalKey === later).expiresAt);
+  const next = new MegaStageCoordinator({ tempRoot, batchId: 'next' });
+  const timer = t.mock.method(global, 'setTimeout');
+  try {
+    for (let i = 0; i < 256; i++) {
+      assert.equal(next._getRetryCacheBytes(), 80);
+      assert.equal(next._canAcquireBudget(1, 'other-' + i), true);
+    }
+    assert.equal(timer.mock.callCount(), 0);
+  } finally {
+    timer.mock.restore();
+  }
+  const clock = t.mock.method(Date, 'now', () => entry.expiresAt);
+  try {
+    assert.equal(next._getRetryCacheBytes(), 80);
+    const reconciled = await MegaStageCoordinator.reconcileRetryCache(tempRoot, [later, earlier]);
+    assert.equal(reconciled.remainingCount, 1);
+  } finally {
+    clock.mock.restore();
+  }
+  const until = Date.now() + 5000;
+  while (next._getRetryCacheBytes() > 64 && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(next._getRetryCacheBytes(), 64);
+  const status = await MegaStageCoordinator.reconcileRetryCache(tempRoot, [later]);
+  assert.equal(status.remainingCount, 1);
+  await next.cleanupBatch();
+});

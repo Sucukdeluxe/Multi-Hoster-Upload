@@ -31,6 +31,22 @@ Für den Vergleich beider Stände dasselbe Skript und dieselbe Laufzeitumgebung 
 | `--relays` | 0 | Anzahl lokaler HTTP-Endpunkte für den Proxy-Modus, maximal 128 |
 | `--hybrid` | 0 | Mit 1 und gesetzten Relays beide Downloadwege nutzen |
 | `--trace` | 0 | Mit 1 separate CPU-Profile für Renderer und Hauptprozess aufnehmen |
+| `--mask` | aus | Optionale Windows-CPU-Maske für Electron und die Hintergrundlast. Mindestens eine erlaubte CPU bleibt für den lokalen HTTP-Server frei. |
+| `--rate` | 150 | Nur mit `--mask`. MB/s pro Entpack-Thread, maximal 300. Mit 0 entfallen Entpacken und Bildkompression. |
+
+### Begrenzte CPU-Leistung
+
+Die Maske vor dem Lauf anhand der lokalen Topologie wählen. Das Beispiel setzt vier vollständige SMT-Kernpaare auf den logischen CPUs 8 bis 15 voraus. Der Treiber prüft die geerbte Maske von Electron, Renderer und Hintergrundprozess. Der Test verändert ausschließlich die Affinität des eigenen Testprozesses, die von den gestarteten Kindern geerbt wird. Vor der Messung wechselt der Treiber mit dem HTTP-Server auf die übrigen erlaubten CPUs.
+
+```powershell
+node tests/performance/run.cjs --tag=acht-threads --mask=65280 --rate=0 --cycles=1 --relays=64 --upMB=300 --downMB=700 --downSize=1024
+node tests/performance/run.cjs --tag=mit-last --mask=65280 --rate=150 --cycles=1 --relays=64 --upMB=300 --downMB=700 --downSize=1024
+node tests/performance/report.cjs .artifacts/perf/mit-last.json
+```
+
+Zwei Threads entpacken synthetische Daten und schreiben sie in je eine 32-MiB-Ringdatei im isolierten Testprofil. Ein dritter komprimiert synthetische Bilder mit 1.440 × 910 Pixeln und einem Ziel von 30 Bildern pro Sekunde. Das bildet konkurrierende CPU- und Schreiblast näherungsweise ab. Es werden weder eine Remotedesktop-Sitzung noch ein Downloader gestartet.
+
+Der Bericht zeigt unter `capacity` die gemessene Entpackrate und Bildrate, die CPU-Anteile des Hauptthreads, der MEGA-Worker im Proxy-Modus und der Hintergrundlast. 100 % entsprechen einem voll belegten logischen Prozessor. Die Worker-Zeit pro GB bezieht sich auf empfangene Download-Bytes. Die CPU-Zeit des gesamten Hauptprozesses einschließlich Worker bezieht sich auf die Summe aus Upload- und Download-Bytes am lokalen Testserver. Bei aktivem `--trace=1` werden im Proxy-Modus zusätzlich einzelne Worker-Profile gespeichert. Für den Leistungsvergleich ohne Profiler dieselben Optionen in umgekehrter Reihenfolge wiederholen.
 
 Für das zweite Lastprofil mit 64 lokalen Endpunkten denselben Test mit `--relays=64 --upMB=300 --downMB=300 --downSize=512` ausführen. Die Endpunkte beantworten die Testanfragen direkt auf 127.0.0.1. Die Anwendung verwendet dabei die normale Verbindungsverwaltung und den Stream-Code. Öffentliche Proxylisten sind deaktiviert. Mit `--hybrid=1` werden zusätzlich direkte Streams gestartet. Bei abgeschlossenen Downloads prüft das Skript die übertragenen Bytes der verwendeten Wege.
 
