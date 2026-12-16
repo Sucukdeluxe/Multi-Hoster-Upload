@@ -175,7 +175,7 @@ describe('Task 1: No silent token drop in earlySourceCleanup and sourceFileClean
     for (let i = 0; i < prepareResults.length; i += 1) {
       observedDelays.push(await scheduler.runNext());
     }
-    await waitUntil(() => !fs.existsSync(file));
+    await waitUntil(() => !fs.existsSync(file) && audits.some((event) => event.outcome === 'deleted'));
 
     assert.deepEqual(observedDelays, [2000, 2000, 4000, 8000, 16000, 30000]);
     assert.equal(retries.length, 5);
