@@ -4881,16 +4881,33 @@ input[type="checkbox"] {
   grid-template-columns: auto minmax(0, 1fr) auto auto;
 }
 
+.account-card-controls {
+  display: contents;
+}
+
+.account-card:has(.account-otp-action) {
+  row-gap: 8px;
+}
+
 .account-otp-action {
-  display: flex;
-  flex-wrap: wrap;
+  margin-top: 0;
 }
 
 .account-otp-input {
-  flex: 1 0 150px;
-  width: 150px;
-  min-width: min(150px, 100%);
-  max-width: 100%;
+  flex: 0 1 180px;
+  min-width: 112px;
+  min-height: 32px;
+}
+
+@container account-group (width > 1020px) {
+  .account-card:has(.account-otp-action) :is(.account-card-drag-handle, .account-status, .account-card-actions) {
+    grid-row: 1 / 3;
+  }
+
+  .account-otp-action {
+    grid-column: 2;
+    grid-row: 2;
+  }
 }
 
 @container account-group (max-width: 1020px) {
@@ -4899,10 +4916,28 @@ input[type="checkbox"] {
     align-items: start;
   }
 
-  .account-card-actions {
-    grid-column: 2 / -1;
+  .account-card-controls {
+    display: flex;
+    grid-column: 1 / -1;
+    align-items: center;
     justify-content: flex-end;
     flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .account-otp-action {
+    flex: 1 1 254px;
+    min-width: 0;
+  }
+
+  .account-card-actions {
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+
+  .account-card-controls:has(.account-otp-action) .btn {
+    padding-inline: clamp(5px, 10cqi - 65px, 7px);
+    white-space: nowrap;
   }
 }
 
@@ -4911,28 +4946,18 @@ input[type="checkbox"] {
     grid-template-columns: auto minmax(0, 1fr);
   }
 
-  .account-status,
-  .account-card-actions {
+  .account-status {
     grid-column: 2;
     justify-self: start;
   }
 
+  .account-card-controls,
   .account-card-actions {
     justify-content: flex-start;
   }
 
   .account-otp-action {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
-  .account-otp-input {
-    flex: none;
-    width: 100%;
-  }
-
-  .account-otp-action .btn {
-    width: 100%;
+    flex-wrap: wrap;
   }
 }
 
