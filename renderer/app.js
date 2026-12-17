@@ -5250,7 +5250,6 @@ function _renderMegaTwinVirtualRows(megaBody, groups, fromScroll = false) {
       existingByKey.set(key, tr);
     } else {
       if (tr === _hoveredMegaTwinRow) _hoveredMegaTwinRow = null;
-      tr.remove();
       recycled.push(tr);
     }
   }
@@ -5270,10 +5269,17 @@ function _renderMegaTwinVirtualRows(megaBody, groups, fromScroll = false) {
     nextRows[i] = tr;
   }
 
+  for (let i = 0; i < recycled.length; i++) {
+    recycled[i].remove();
+  }
+
+  let cursor = _megaVPoolTop.nextSibling;
   for (let i = 0; i < needed; i++) {
     const tr = nextRows[i];
-    if (tr.parentNode !== megaBody) {
-      megaBody.insertBefore(tr, _megaVPoolBot);
+    if (tr === cursor) {
+      cursor = cursor.nextSibling;
+    } else {
+      megaBody.insertBefore(tr, cursor || _megaVPoolBot);
     }
   }
 
