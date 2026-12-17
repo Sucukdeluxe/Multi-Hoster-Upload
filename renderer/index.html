@@ -194,7 +194,8 @@
     </section>
   </div>
 
-  <div id="upload-view" class="view active" role="tabpanel" aria-labelledby="upload-tab">
+  <div class="view-stage">
+  <div id="upload-view" class="view active" role="tabpanel" aria-labelledby="upload-tab" aria-hidden="false">
     <aside class="view-sidebar" aria-label="Upload-Übersicht">
       <div class="view-navigation-card upload-navigation-card">
       <div class="view-sidebar-header">
@@ -476,7 +477,7 @@
     </main>
   </div>
 
-  <div id="accounts-view" class="view" role="tabpanel" aria-labelledby="accounts-tab">
+  <div id="accounts-view" class="view" role="tabpanel" aria-labelledby="accounts-tab" aria-hidden="true" inert>
     <aside class="view-sidebar" aria-label="Account-Übersicht">
       <div class="view-navigation-card">
       <div class="view-sidebar-header">
@@ -643,7 +644,7 @@
     </div>
   </div>
 
-  <div id="settings-view" class="view" role="tabpanel" aria-labelledby="settings-tab">
+  <div id="settings-view" class="view" role="tabpanel" aria-labelledby="settings-tab" aria-hidden="true" inert>
     <div class="settings-container">
       <div class="settings-header">
         <div>
@@ -658,7 +659,7 @@
     </div>
   </div>
 
-  <div id="history-view" class="view statistics-mode" role="tabpanel" aria-labelledby="history-tab">
+  <div id="history-view" class="view statistics-mode" role="tabpanel" aria-labelledby="history-tab" aria-hidden="true" inert>
     <aside class="view-sidebar" aria-label="Verlaufsübersicht">
       <div class="view-navigation-card">
       <div class="view-sidebar-header">
@@ -737,6 +738,7 @@
       <div id="historyCapNotice" class="history-cap-notice" style="display:none"></div>
       <div id="historyContainer"></div>
     </main>
+  </div>
   </div>
 
   <div class="context-menu" id="contextMenu" role="menu" style="display:none">

@@ -2276,6 +2276,7 @@ async function init() {
 // --- Tab switching ---
 let _historyDirty = false;
 let _historyEverLoaded = false;
+let _historyLoadInFlight = false;
 let clampRecentPanelHeight = () => {};
 function _isHistoryTabActive() {
   const tab = document.querySelector('.tab.active');
@@ -2291,6 +2292,21 @@ function _isHistoryTabActive() {
   for (const t of tabs) tabsByView[t.dataset.view] = t;
   for (const v of views) viewsById[v.id] = v;
   let activeTab = tabs.find(t => t.classList.contains('active')) || tabs[0];
+  const syncViewInteractivity = (activeViewEl) => {
+    for (const v of views) {
+      const isActive = v === activeViewEl;
+      v.inert = !isActive;
+      v.setAttribute?.('aria-hidden', String(!isActive));
+    }
+  };
+  syncViewInteractivity(activeTab ? viewsById[`${activeTab.dataset.view}-view`] : null);
+
+  const prefetchHistoryIfNeeded = () => {
+    if (typeof loadHistory !== 'function' || _historyLoadInFlight) return;
+    if (_historyDirty || !_historyEverLoaded) {
+      loadHistory();
+    }
+  };
 
   const handle = (target) => {
     const tab = target.closest('.tab');
@@ -2302,12 +2318,20 @@ function _isHistoryTabActive() {
       activeTab.classList.remove('active');
       activeTab.setAttribute('aria-selected', 'false');
       const prevView = viewsById[`${activeTab.dataset.view}-view`];
-      if (prevView) prevView.classList.remove('active');
+      if (prevView) {
+        prevView.classList.remove('active');
+        prevView.inert = true;
+        prevView.setAttribute?.('aria-hidden', 'true');
+      }
     }
     tab.classList.add('active');
     tab.setAttribute('aria-selected', 'true');
     const nextView = viewsById[`${tab.dataset.view}-view`];
-    if (nextView) nextView.classList.add('active');
+    if (nextView) {
+      nextView.classList.add('active');
+      nextView.inert = false;
+      nextView.setAttribute?.('aria-hidden', 'false');
+    }
     if (tab.dataset.view === 'upload') {
       if (typeof window.ResizeObserver !== 'function') _applyFittedColumnWidths();
       requestAnimationFrame(clampRecentPanelHeight);
@@ -2324,8 +2348,8 @@ function _isHistoryTabActive() {
       _syncSidebarIndicator(activeSidebarButton, true);
     }
     if (tab.dataset.view === 'history') window.UploadStatisticsView?.refresh(true);
-    if (tab.dataset.view === 'history' && (_historyDirty || !_historyEverLoaded)) {
-      loadHistory();
+    if (tab.dataset.view === 'history') {
+      prefetchHistoryIfNeeded();
     }
   };
 
@@ -2371,6 +2395,13 @@ function _isHistoryTabActive() {
       }
     }
     tabBar.addEventListener('click', (e) => handle(e.target));
+    const maybePrefetchHistory = (e) => {
+      if (e.target?.closest?.('.tab')?.dataset?.view === 'history') {
+        prefetchHistoryIfNeeded();
+      }
+    };
+    tabBar.addEventListener('pointerover', maybePrefetchHistory);
+    tabBar.addEventListener('pointerdown', maybePrefetchHistory);
     tabBar.addEventListener('keydown', (e) => {
       if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
       e.preventDefault();
@@ -14841,6 +14872,7 @@ let _historyLoadGeneration = 0;
 let _historyLocale = '';
 async function loadHistory() {
   const generation = ++_historyLoadGeneration;
+  _historyLoadInFlight = true;
   _historyLoadError = false;
   const container = document.getElementById('historyContainer');
   const loader = container && !container.childElementCount ? setTimeout(() => {
@@ -14859,6 +14891,7 @@ async function loadHistory() {
     return;
   } finally {
     if (loader) clearTimeout(loader);
+    if (generation === _historyLoadGeneration) _historyLoadInFlight = false;
   }
   if (generation !== _historyLoadGeneration) return;
   try {
