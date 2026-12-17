@@ -14299,12 +14299,14 @@ function readAccountCredsFromModal(authType) {
 
 const _accountSubmitter = window.AccountSubmit.createAccountSubmitter();
 let _accountModalCommitLocked = false;
+let _accountOtpRequestPending = false;
 let _autoCloseTimer = null;
 let _accountModalSession = 0;
 
 function _resetAccountModalState() {
   _accountModalSession++;
   _accountModalCommitLocked = false;
+  _accountOtpRequestPending = false;
   if (_autoCloseTimer) { clearTimeout(_autoCloseTimer); _autoCloseTimer = null; }
   _syncAccountSubmitButton();
 }
@@ -14319,25 +14321,28 @@ function _defaultAccountSubmitButtonText(ctx) {
 }
 
 function _syncAccountSubmitButton() {
+  const busy = _accountSubmitter.isBusy() || _accountOtpRequestPending || _accountModalCommitLocked;
   const saveBtn = document.getElementById('saveAccountBtn');
-  if (!saveBtn) return;
-  saveBtn.textContent = _defaultAccountSubmitButtonText(_determineHosterContext());
-  saveBtn.disabled = _accountSubmitter.isBusy() || _accountModalCommitLocked;
+  if (saveBtn) {
+    saveBtn.textContent = _defaultAccountSubmitButtonText(_determineHosterContext());
+    saveBtn.disabled = busy;
+  }
+  const resendBtn = document.getElementById('requestNewOtpBtn');
+  if (resendBtn) resendBtn.disabled = busy;
+  const otpInput = document.getElementById('accField_otp');
+  if (otpInput) otpInput.disabled = busy;
 }
 
 function _invalidateAccountSubmit(event) {
   if (event && event.target.id !== 'accField_label') _hideOtpField();
   _accountModalSession++;
+  _accountOtpRequestPending = false;
   const statusEl = document.getElementById('accountModalStatus');
   if (statusEl) {
     statusEl.textContent = '';
     statusEl.className = 'account-modal-status';
   }
-  const saveBtn = document.getElementById('saveAccountBtn');
-  if (saveBtn && !_accountSubmitter.isBusy() && !_accountModalCommitLocked) {
-    saveBtn.disabled = false;
-    saveBtn.textContent = _defaultAccountSubmitButtonText(_determineHosterContext());
-  }
+  _syncAccountSubmitButton();
 }
 
 function _wireCredFieldInvalidation() {
@@ -14388,7 +14393,7 @@ function _findDuplicateAccount(ctx, creds) {
 }
 
 async function saveAccount() {
-  if (_accountSubmitter.isBusy() || _accountModalCommitLocked) return;
+  if (_accountSubmitter.isBusy() || _accountOtpRequestPending || _accountModalCommitLocked) return;
 
   const ctx = _determineHosterContext();
   if (!ctx) return;
@@ -14432,8 +14437,7 @@ async function saveAccount() {
     isCurrent: () => _isAccountSubmitCurrent(mySession, ctx, snapshotKey)
   });
   if (!submission) return;
-  saveBtn.disabled = true;
-  saveBtn.textContent = _defaultAccountSubmitButtonText(ctx);
+  _syncAccountSubmitButton();
   statusEl.textContent = 'Prüfe Zugangsdaten…';
   statusEl.className = 'account-modal-status checking';
 
@@ -14530,16 +14534,106 @@ function _applyCommittedAccount(persisted, validation) {
   refreshFolderMonitorHostersDom();
 }
 
+async function requestAccountModalOtp() {
+  if (_accountSubmitter.isBusy() || _accountOtpRequestPending || _accountModalCommitLocked) return;
+  const ctx = _determineHosterContext();
+  if (!ctx) return;
+  const creds = readAccountCredsFromModal(ctx.authType);
+  const statusEl = document.getElementById('accountModalStatus');
+  if (!creds.enabled) {
+    statusEl.textContent = localizeUiText('Bitte Zugangsdaten eingeben.');
+    statusEl.className = 'account-modal-status error';
+    return;
+  }
+  if (_findDuplicateAccount(ctx, creds)) {
+    statusEl.textContent = localizeUiText('Dieser Account ist bereits vorhanden.');
+    statusEl.className = 'account-modal-status error';
+    return;
+  }
+
+  const snapshotKey = _credsSnapshotKey(ctx.authType, creds);
+  const mySession = _accountModalSession;
+  _accountOtpRequestPending = true;
+  _syncAccountSubmitButton();
+  statusEl.textContent = localizeUiText('Fordere neuen Code an…');
+  statusEl.className = 'account-modal-status checking';
+
+  let validation;
+  let requestError = null;
+  try {
+    validation = await window.api.validateCredentials({
+      hoster: ctx.hosterName,
+      authType: ctx.authType,
+      username: creds.username || '',
+      password: creds.password || '',
+      apiKey: creds.apiKey || '',
+      otp: '',
+      requestNewOtp: true
+    });
+  } catch (error) {
+    requestError = error;
+  } finally {
+    if (mySession === _accountModalSession) {
+      _accountOtpRequestPending = false;
+    }
+  }
+
+  const current = _isAccountSubmitCurrent(mySession, ctx, snapshotKey);
+  _syncAccountSubmitButton();
+  if (!current) return;
+
+  if (requestError) {
+    statusEl.textContent = requestError.message || localizeUiText('Neuen Code anfordern fehlgeschlagen');
+    statusEl.className = 'account-modal-status error';
+    return;
+  }
+
+  const status = validation?.status;
+  if (status === 'otp_required') {
+    if (ctx.isEdit && ctx.accountId) {
+      accountStatuses[ctx.accountId] = {
+        ...(accountStatuses[ctx.accountId] || {}),
+        status: 'otp_required',
+        message: validation.message || '',
+        checkedAt: new Date().toISOString()
+      };
+      updateAccountCard(ctx.accountId);
+    }
+    _showOtpField();
+    const otpInput = document.getElementById('accField_otp');
+    if (otpInput) {
+      otpInput.value = '';
+      otpInput.focus();
+    }
+    statusEl.textContent = validation.message || localizeUiText('Neuer Code wurde an deine E-Mail gesendet.');
+    statusEl.className = 'account-modal-status ok';
+    return;
+  }
+
+  if (status === 'ok' || status === 'warn') {
+    _hideOtpField();
+    statusEl.textContent = validation.message || localizeUiText('Login erfolgreich');
+    statusEl.className = 'account-modal-status ok';
+    return;
+  }
+
+  statusEl.textContent = validation?.message || localizeUiText('Neuen Code anfordern fehlgeschlagen');
+  statusEl.className = 'account-modal-status error';
+}
+
 function _showOtpField() {
   let input = document.getElementById('accField_otp');
   if (!input) {
     document.getElementById('accountCredsFields').firstElementChild.insertAdjacentHTML('beforeend', `
       <div class="settings-row" id="otpFieldRow">
-        <label for="accField_otp">Code aus E-Mail</label>
+        <label for="accField_otp">${escapeHtml(localizeUiText('Code aus E-Mail'))}</label>
         <input type="text" class="key-input" id="accField_otp" autocomplete="one-time-code" inputmode="numeric" maxlength="10" aria-describedby="accountModalStatus">
+        <button type="button" class="btn btn-secondary account-otp-resend-btn" id="requestNewOtpBtn">${escapeHtml(localizeUiText('Neuen Code anfordern'))}</button>
       </div>`);
     input = document.getElementById('accField_otp');
+    document.getElementById('requestNewOtpBtn')?.addEventListener('click', requestAccountModalOtp);
   }
+  _syncAccountSubmitButton();
   input.focus();
   input.select();
 }
