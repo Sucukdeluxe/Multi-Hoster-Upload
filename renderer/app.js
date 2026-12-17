@@ -1832,7 +1832,7 @@ function setAutomationTestBackgroundInert(active) {
   if (active) {
     if (automationTestInertState.length > 0) return;
     automationTestInertState = Array.from(document.body.children)
-      .filter(element => element !== overlay && 'inert' in element)
+      .filter(element => element !== overlay && !(typeof element.contains === 'function' && element.contains(overlay)) && 'inert' in element)
       .map(element => ({ element, inert: element.inert }));
     automationTestInertState.forEach(({ element }) => { element.inert = true; });
     return;
@@ -10258,7 +10258,7 @@ function _setAppAlertBackgroundInert(active) {
   if (active) {
     if (_appAlertInertState.length > 0) return;
     _appAlertInertState = Array.from(document.body.children)
-      .filter(element => element !== modal && 'inert' in element)
+      .filter(element => element !== modal && !(typeof element.contains === 'function' && element.contains(modal)) && 'inert' in element)
       .map(element => ({ element, inert: element.inert }));
     _appAlertInertState.forEach(({ element }) => { element.inert = true; });
     return;
@@ -15419,7 +15419,7 @@ function setClosePreparationUi(active) {
       cancelDisplay: cancelButton.style.display
     };
     closePreparationInertState = Array.from(document.body.children)
-      .filter(element => element !== overlay && 'inert' in element)
+      .filter(element => element !== overlay && !(typeof element.contains === 'function' && element.contains(overlay)) && 'inert' in element)
       .map(element => ({ element, inert: element.inert }));
     closePreparationInertState.forEach(({ element }) => { element.inert = true; });
     message.textContent = 'Einstellungen werden gespeichert…';
@@ -16126,7 +16126,7 @@ function _setUpdateBackgroundInert(active) {
   if (active) {
     if (_updateDialogInertState.length > 0) return;
     _updateDialogInertState = Array.from(document.body.children)
-      .filter(element => element !== overlay && 'inert' in element)
+      .filter(element => element !== overlay && !(typeof element.contains === 'function' && element.contains(overlay)) && 'inert' in element)
       .map(element => ({ element, inert: element.inert }));
     _updateDialogInertState.forEach(({ element }) => { element.inert = true; });
     return;
