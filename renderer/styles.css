@@ -283,15 +283,45 @@ body {
 .update-banner span { flex: 1; }
 
 /* Views */
-.view { display: none; flex: 1; overflow: hidden; flex-direction: column; }
-.view.active { display: flex; }
-@supports (content-visibility: hidden) and (interactivity: inert) {
+.view-stage {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg-main);
+}
+
+.view {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  flex-direction: column;
+}
+
+.view:not(.active) {
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.view:not(.active) .account-collapse.is-open,
+.view:not(.active) .local-backup-password-collapse.is-open {
+  visibility: hidden;
+}
+
+@supports (interactivity: inert) {
   .view:not(.active) {
-    display: grid;
-    content-visibility: hidden;
     interactivity: inert;
-    flex: 0 0 0;
   }
+}
+
+.view.active {
+  visibility: visible;
+  opacity: 1;
+  pointer-events: auto;
+  z-index: 1;
 }
 
 /* Buttons */
@@ -3709,14 +3739,14 @@ select.hs-input { flex: 0 0 auto; max-width: none; width: auto; min-width: 140px
   background: var(--bg-main);
 }
 
-#upload-view.active,
-#accounts-view.active,
-#history-view.active {
+#upload-view,
+#accounts-view,
+#history-view {
   display: grid;
   grid-template-columns: 314px minmax(0, 1fr);
 }
 
-#settings-view.active {
+#settings-view {
   display: flex;
 }
 
@@ -3869,7 +3899,7 @@ select.hs-input { flex: 0 0 auto; max-width: none; width: auto; min-width: 140px
   overflow: hidden;
 }
 
-#upload-view.active {
+#upload-view {
   grid-template-columns: 314px minmax(0, 1fr);
 }
 
@@ -5383,7 +5413,7 @@ input[type="checkbox"] {
 }
 
 @media (max-width: 1199px) {
-  #upload-view.active {
+  #upload-view {
     grid-template-columns: 260px minmax(0, 1fr);
   }
 
@@ -5435,8 +5465,8 @@ input[type="checkbox"] {
   .queue-table .col-speed { width: 11%; }
   .queue-table .col-progress { width: 13%; }
 
-  #accounts-view.active,
-  #history-view.active {
+  #accounts-view,
+  #history-view {
     grid-template-columns: 314px minmax(0, 1fr);
   }
 
@@ -5454,9 +5484,9 @@ input[type="checkbox"] {
 }
 
 @media (max-width: 999px) {
-  #upload-view.active,
-  #accounts-view.active,
-  #history-view.active {
+  #upload-view,
+  #accounts-view,
+  #history-view {
     grid-template-columns: 72px minmax(0, 1fr);
   }
 
@@ -5495,7 +5525,7 @@ input[type="checkbox"] {
     padding: 0;
   }
 
-  #upload-view.active {
+  #upload-view {
     grid-template-columns: 216px minmax(0, 1fr);
   }
 

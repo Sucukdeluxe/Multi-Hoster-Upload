@@ -198,7 +198,23 @@ test('tab navigation updates focusability before changing the displayed panels',
   handlers.keydown({ key: 'Home', preventDefault() {} });
   assert.deepEqual([...active], ['upload']);
   assert.equal(tabs[0].focused, true);
+  assert.equal(views[0].inert, false);
+  assert.equal(views[1].inert, true);
+  assert.equal(views[2].inert, true);
+  assert.equal(views[3].inert, true);
   assert.deepEqual(focusedDuring, [['upload'], ['upload'], ['accounts'], ['accounts']]);
+});
+
+test('top-level views stay warm-stacked inside view-stage without content-visibility eviction', () => {
+  const styles = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'styles.css'), 'utf8');
+  const html = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
+  assert.match(styles, /\.view-stage\s*\{[^}]*position:\s*relative;[^}]*background:\s*var\(--bg-main\);/s);
+  assert.match(styles, /\.view\s*\{[^}]*position:\s*absolute;[^}]*inset:\s*0;/s);
+  assert.doesNotMatch(styles, /content-visibility:\s*hidden/);
+  assert.match(html, /<div class="view-stage">\s*<div id="upload-view" class="view active"/);
+  assert.match(html, /id="accounts-view" class="view"[^>]*aria-hidden="true" inert/);
+  assert.match(html, /id="settings-view" class="view"[^>]*aria-hidden="true" inert/);
+  assert.match(html, /id="history-view" class="view statistics-mode"[^>]*aria-hidden="true" inert/);
 });
 
 test('fixed tables keep fractional shares while resizing and reserve only the constrained columns', () => {
