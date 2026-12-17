@@ -1853,12 +1853,41 @@ select.hs-input { flex: 0 0 auto; max-width: none; width: auto; min-width: 140px
 }
 #accountModal .settings-row input:last-child { grid-column: 1 / -1; }
 #accountModal #otpFieldRow {
-  grid-template-columns: auto minmax(0, 180px);
+  grid-template-columns: auto minmax(96px, 1fr) auto;
   align-items: center;
+  gap: 8px;
 }
-#accountModal #otpFieldRow label { grid-column: 1; }
-#accountModal #otpFieldRow input { grid-column: 2; font-variant-numeric: tabular-nums; }
+#accountModal #otpFieldRow label {
+  grid-column: 1;
+  white-space: nowrap;
+}
+#accountModal #otpFieldRow input {
+  grid-column: 2;
+  font-variant-numeric: tabular-nums;
+}
 #accountModal #otpFieldRow input:focus { border-color: var(--accent); }
+#accountModal #otpFieldRow .account-otp-resend-btn {
+  grid-column: 3;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 12px;
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+#accountModal #otpFieldRow .account-otp-resend-btn:disabled {
+  opacity: .6;
+  cursor: default;
+  pointer-events: none;
+}
+@media (max-width: 520px) {
+  #accountModal #otpFieldRow {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  #accountModal #otpFieldRow label { grid-column: 1 / -1; }
+  #accountModal #otpFieldRow input { grid-column: 1; }
+  #accountModal #otpFieldRow .account-otp-resend-btn { grid-column: 2; }
+}
 #accountModal .account-form { min-height: 390px; }
 #accountModal .account-modal-status { margin: 8px 0; overflow-wrap: anywhere; font-size: 13px; }
 @media (max-width: 740px) {
