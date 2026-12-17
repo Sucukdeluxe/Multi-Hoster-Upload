@@ -537,7 +537,7 @@ body {
   overflow-x: hidden;
   overflow-y: auto;
   padding: 0;
-  background: rgba(255, 255, 255, 0.02);
+  background: color-mix(in srgb, var(--bg-main) 98%, #ffffff 2%);
   contain: strict;
   will-change: scroll-position;
 }
@@ -605,7 +605,6 @@ body.col-resizing, body.col-resizing * { cursor: col-resize !important; user-sel
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  contain: layout style paint;
 }
 
 .virtual-spacer td {
@@ -8751,6 +8750,10 @@ body.is-resizing-h * {
   .mega-twin-split.is-split-active #queueTable .col-progress {
     width: 14%;
   }
+}
+
+[data-theme="light"] .queue-container {
+  background: var(--bg-main);
 }
 
 [data-theme="light"] .twin-caption-bar {
