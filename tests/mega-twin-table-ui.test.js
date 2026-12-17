@@ -596,3 +596,66 @@ it('coalesces vertical wheel deltas into one atomic virtual render and leaves na
   assert.equal(wheel(300), false);
   assert.equal(frames.length, 0);
 });
+
+it('debounces brief Temp-Limit flaps and sparkline hide gaps without resetting speed history', () => {
+  let now = 10000;
+  const capacityEl = { hidden: true, textContent: '', title: '' };
+  const sparkEl = { hidden: true };
+  let timers = [];
+  let nextTimerId = 1;
+  let resets = 0;
+  const ctx = {
+    Date: { now: () => now },
+    uiLocalizer: { getLanguage: () => 'de' },
+    _formatMegaGbValue: b => (b / (1024 ** 3)).toFixed(1),
+    _megaTempLimitShown: false,
+    _megaTempLimitSince: 0,
+    _megaTempLimitClearSince: 0,
+    _megaSpeedHideTimer: null,
+    megaSpeedVisible: false,
+    megaSpeedBps: 0,
+    megaSpeedState: null,
+    uploadSpeedTimer: null,
+    window: { SpeedHistory: { createInitialSpeedHistoryState: () => ({ resets: ++resets, history: [] }) } },
+    updateMegaSpeedSparkline: () => {},
+    _syncUploadSpeedSparklineTimer: () => {},
+    document: { getElementById: id => (id === 'megaTwinCapacity' ? capacityEl : id === 'megaSpeedSparkline' ? sparkEl : null) },
+    setTimeout: (fn, ms) => { const id = nextTimerId++; timers.push({ id, fn, at: now + ms }); return id; },
+    clearTimeout: id => { timers = timers.filter(t => t.id !== id); }
+  };
+  vm.runInNewContext([
+    extractFunction('updateMegaDownloadCapacity'),
+    extractFunction('_applyMegaSpeedSparklineHidden'),
+    extractFunction('syncMegaSpeedSparkline')
+  ].join('\n'), ctx);
+
+  const blocked = { activeDownloads: 5, maxActiveDownloads: 8, waitingFiles: 10, activeFiles: 32, maxConcurrentFiles: 32, reservedDiskBytes: 30e9, maxDiskBytes: 64e9 };
+  const free = { ...blocked, activeFiles: 30, activeDownloads: 8 };
+  ctx.updateMegaDownloadCapacity(blocked);
+  assert.equal(capacityEl.textContent, '· 5/8 aktiv');
+  now += 1000;
+  ctx.updateMegaDownloadCapacity(blocked);
+  assert.equal(capacityEl.textContent, '· 5/8 aktiv');
+  now += 600;
+  ctx.updateMegaDownloadCapacity(blocked);
+  assert.equal(capacityEl.textContent, '· 5/8 aktiv · Temp-Limit');
+  now += 300;
+  ctx.updateMegaDownloadCapacity(free);
+  assert.equal(capacityEl.textContent, '· 8/8 aktiv · Temp-Limit');
+  now += 900;
+  ctx.updateMegaDownloadCapacity(free);
+  assert.equal(capacityEl.textContent, '· 8/8 aktiv');
+
+  ctx.syncMegaSpeedSparkline(true, 500e6);
+  assert.equal(sparkEl.hidden, false);
+  const initialResets = resets;
+  ctx.syncMegaSpeedSparkline(false, 0);
+  assert.equal(sparkEl.hidden, false);
+  assert.equal(timers.length, 1);
+  ctx.syncMegaSpeedSparkline(true, 620e6);
+  assert.equal(timers.length, 0);
+  assert.equal(resets, initialResets);
+  ctx.syncMegaSpeedSparkline(false, 0);
+  timers[0].fn();
+  assert.equal(sparkEl.hidden, true);
+});

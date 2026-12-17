@@ -5270,13 +5270,10 @@ function _renderMegaTwinVirtualRows(megaBody, groups, fromScroll = false) {
     nextRows[i] = tr;
   }
 
-  let cursor = _megaVPoolTop.nextSibling;
   for (let i = 0; i < needed; i++) {
     const tr = nextRows[i];
-    if (tr === cursor) {
-      cursor = cursor.nextSibling;
-    } else {
-      megaBody.insertBefore(tr, cursor || _megaVPoolBot);
+    if (tr.parentNode !== megaBody) {
+      megaBody.insertBefore(tr, _megaVPoolBot);
     }
   }
 
@@ -6368,16 +6365,45 @@ function _deriveFallbackMegaStageStats() {
   };
 }
 
+let _megaTempLimitShown = false;
+let _megaTempLimitSince = 0;
+let _megaTempLimitClearSince = 0;
+
 function updateMegaDownloadCapacity(stage) {
   const capacity = document.getElementById('megaTwinCapacity');
   if (!capacity) return;
   const show = Boolean(stage && stage.maxActiveDownloads > 0 && (stage.waitingFiles > 0 || stage.activeDownloads > 0));
   if (capacity.hidden === show) capacity.hidden = !show;
-  if (!show) return;
+  if (!show) {
+    _megaTempLimitShown = false;
+    _megaTempLimitSince = 0;
+    _megaTempLimitClearSince = 0;
+    return;
+  }
   const isEn = uiLocalizer.getLanguage() === 'en';
   const active = `${stage.activeDownloads}/${stage.maxActiveDownloads} ${isEn ? 'active' : 'aktiv'}`;
-  const full = stage.activeFiles >= stage.maxConcurrentFiles && stage.waitingFiles > 0 && stage.activeDownloads < stage.maxActiveDownloads;
-  const text = `· ${active}${full ? (isEn ? ' · Temp files full' : ' · Temp-Limit') : ''}`;
+  const filesFull = stage.maxConcurrentFiles > 0 && stage.activeFiles >= stage.maxConcurrentFiles;
+  const diskFull = stage.maxDiskBytes > 0 && stage.reservedDiskBytes >= stage.maxDiskBytes;
+  const rawFull = (filesFull || diskFull) && stage.waitingFiles > 0 && stage.activeDownloads < stage.maxActiveDownloads;
+  const now = Date.now();
+  if (stage.waitingFiles === 0) {
+    _megaTempLimitShown = false;
+    _megaTempLimitSince = 0;
+    _megaTempLimitClearSince = 0;
+  } else if (rawFull) {
+    _megaTempLimitClearSince = 0;
+    if (!_megaTempLimitShown) {
+      if (!_megaTempLimitSince) _megaTempLimitSince = now;
+      if (now - _megaTempLimitSince >= 1500) _megaTempLimitShown = true;
+    }
+  } else {
+    _megaTempLimitSince = 0;
+    if (_megaTempLimitShown) {
+      if (!_megaTempLimitClearSince) _megaTempLimitClearSince = now;
+      if (now - _megaTempLimitClearSince >= 800) _megaTempLimitShown = false;
+    }
+  }
+  const text = `· ${active}${_megaTempLimitShown ? (isEn ? ' · Temp files full' : ' · Temp-Limit') : ''}`;
   if (capacity.textContent !== text) capacity.textContent = text;
   const files = `${stage.activeFiles}/${stage.maxConcurrentFiles} ${isEn ? 'temporary files' : 'Temp-Dateien'}`;
   const disk = `${_formatMegaGbValue(stage.reservedDiskBytes)}/${_formatMegaGbValue(stage.maxDiskBytes)} GB`;
@@ -9991,17 +10017,47 @@ function _syncUploadSpeedSparklineTimer() {
   }
 }
 
+let _megaSpeedHideTimer = null;
+
+function _applyMegaSpeedSparklineHidden() {
+  _megaSpeedHideTimer = null;
+  if (!megaSpeedVisible) return;
+  megaSpeedVisible = false;
+  megaSpeedBps = 0;
+  const el = document.getElementById('megaSpeedSparkline');
+  if (el) el.hidden = true;
+  megaSpeedState = window.SpeedHistory.createInitialSpeedHistoryState();
+  _syncUploadSpeedSparklineTimer();
+}
+
 function syncMegaSpeedSparkline(visible, speedBps) {
-  megaSpeedBps = visible ? speedBps : 0;
-  if (megaSpeedVisible === visible) {
-    if (megaSpeedBps > 0 && uploadSpeedTimer === null) _syncUploadSpeedSparklineTimer();
+  if (visible) {
+    if (_megaSpeedHideTimer !== null) {
+      clearTimeout(_megaSpeedHideTimer);
+      _megaSpeedHideTimer = null;
+    }
+    megaSpeedBps = speedBps;
+    if (megaSpeedVisible) {
+      if (megaSpeedBps > 0 && uploadSpeedTimer === null) _syncUploadSpeedSparklineTimer();
+      return;
+    }
+    megaSpeedVisible = true;
+    const el = document.getElementById('megaSpeedSparkline');
+    if (el) el.hidden = false;
+    megaSpeedState = window.SpeedHistory.createInitialSpeedHistoryState();
+    updateMegaSpeedSparkline();
+    _syncUploadSpeedSparklineTimer();
     return;
   }
-  megaSpeedVisible = visible;
-  document.getElementById('megaSpeedSparkline').hidden = !visible;
-  megaSpeedState = window.SpeedHistory.createInitialSpeedHistoryState();
-  if (visible) updateMegaSpeedSparkline();
-  _syncUploadSpeedSparklineTimer();
+  megaSpeedBps = 0;
+  if (!megaSpeedVisible) return;
+  if (typeof setTimeout !== 'function') {
+    _applyMegaSpeedSparklineHidden();
+    return;
+  }
+  if (_megaSpeedHideTimer === null) {
+    _megaSpeedHideTimer = setTimeout(_applyMegaSpeedSparklineHidden, 1000);
+  }
 }
 
 function updateMegaSpeedSparkline() {
