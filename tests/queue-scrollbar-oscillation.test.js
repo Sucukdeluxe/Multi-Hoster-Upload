@@ -9,6 +9,7 @@ const vm = require('node:vm');
 const ROOT = path.join(__dirname, '..');
 const APP_JS = fs.readFileSync(path.join(ROOT, 'renderer', 'app.js'), 'utf8');
 const STYLES_CSS = fs.readFileSync(path.join(ROOT, 'renderer', 'styles.css'), 'utf8');
+const INDEX_HTML = fs.readFileSync(path.join(ROOT, 'renderer', 'index.html'), 'utf8');
 
 function extractFunctionSource(source, name) {
   const marker = `function ${name}(`;
@@ -251,4 +252,50 @@ test('fixed tables keep fractional shares while resizing and reserve only the co
     for (const width of [360, 541, 542, 543, 600, 633, 634, 635, 744, 892, 1300]) fit(width);
   }
   assert.deepEqual(context._idealColumnWidths, saved);
+});
+
+test('all modal overlays sit outside .view-stage as body-level dialogs and never inert themselves', () => {
+  const lines = INDEX_HTML.split(/\r?\n/);
+  let depth = 0;
+  let stageDepth = -1;
+  const insideStage = [];
+  const outsideStage = [];
+  for (const line of lines) {
+    if (line.includes('class="view-stage"')) stageDepth = depth;
+    const opens = (line.match(/<div\b/g) || []).length;
+    const closes = (line.match(/<\/div>/g) || []).length;
+    const modalMatch = line.match(/class="[^"]*\bmodal-overlay\b[^"]*"[^>]*id="([^"]+)"/);
+    if (modalMatch) {
+      if (stageDepth >= 0 && depth > stageDepth) insideStage.push(modalMatch[1]);
+      else outsideStage.push(modalMatch[1]);
+    }
+    depth += opens - closes;
+    if (stageDepth >= 0 && depth <= stageDepth) stageDepth = -1;
+  }
+  assert.deepEqual(insideStage, []);
+  for (const id of ['accountModal', 'jobLogModal', 'deleteAccountModal', 'appAlertModal', 'historyClearModal', 'hosterModal', 'megaImportModal']) {
+    assert.ok(outsideStage.includes(id), `expected ${id} outside .view-stage`);
+  }
+
+  const modal = { id: 'appAlertModal', inert: false, isConnected: true, contains(node) { return node === this; } };
+  const nestedHost = { id: 'nestedHost', inert: false, isConnected: true, contains(node) { return node === modal; } };
+  const stage = { id: 'stage', inert: false, isConnected: true, contains() { return false; } };
+  const header = { id: 'header', inert: false, isConnected: true, contains() { return false; } };
+  const context = {
+    _appAlertInertState: [],
+    document: {
+      getElementById(id) { return id === 'appAlertModal' ? modal : null; },
+      body: { children: [header, stage, nestedHost, modal] }
+    }
+  };
+  vm.createContext(context);
+  vm.runInContext(extractFunctionSource(APP_JS, '_setAppAlertBackgroundInert'), context);
+  context._setAppAlertBackgroundInert(true);
+  assert.equal(header.inert, true);
+  assert.equal(stage.inert, true);
+  assert.equal(nestedHost.inert, false);
+  assert.equal(modal.inert, false);
+  context._setAppAlertBackgroundInert(false);
+  assert.equal(header.inert, false);
+  assert.equal(stage.inert, false);
 });

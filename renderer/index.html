@@ -537,113 +537,6 @@
     </main>
   </div>
 
-  <div class="modal-overlay" id="accountModal" style="display:none" aria-hidden="true">
-    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle" aria-describedby="accountModalSubtitle">
-      <div class="modal-header">
-        <div>
-          <h3 id="accountModalTitle">Account hinzufügen</h3>
-          <p id="accountModalSubtitle">Wähle einen Hoster und gib deine Zugangsdaten ein.</p>
-        </div>
-        <button class="icon-btn" id="closeAccountModalBtn" aria-label="Schließen"><svg aria-hidden="true"><use href="#icon-close"></use></svg></button>
-      </div>
-      <div class="modal-body">
-        <aside id="accountHosterRow">
-          <span class="account-fixed-label">Hoster</span>
-          <div class="account-search">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
-            <input id="accountHosterSearch" class="key-input" type="search" placeholder="Hoster suchen…" aria-label="Hoster suchen" autocomplete="off">
-          </div>
-          <div id="accountHosterList" role="group" aria-label="Hoster"></div>
-          <p id="accountHosterEmpty" hidden>Kein Hoster gefunden.</p>
-        </aside>
-        <div class="account-form">
-          <div class="account-methods">
-            <h4 id="accountHosterTitle"></h4>
-            <div class="account-method-row">
-              <span id="accountMethodLabel">Anmeldemethode</span>
-              <div id="accountMethods" role="group" aria-labelledby="accountMethodLabel"></div>
-            </div>
-          </div>
-          <div class="settings-row">
-            <label for="accField_label">Label (optional)</label>
-            <input type="text" class="key-input" id="accField_label" name="accountLabel" autocomplete="off" placeholder="z. B. Hauptaccount, Premium, Kunde XY" maxlength="60">
-          </div>
-          <div id="accountCredsFields"></div>
-          <div class="account-modal-status" id="accountModalStatus" role="status" aria-live="polite"></div>
-        </div>
-      </div>
-      <div class="modal-footer">
-        <button class="btn btn-secondary" id="cancelAccountModalBtn">Abbrechen</button>
-        <button class="btn btn-primary" id="saveAccountBtn">Prüfen und anlegen</button>
-      </div>
-    </div>
-  </div>
-
-  <div class="modal-overlay" id="jobLogModal" style="display:none" aria-hidden="true">
-    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="jobLogTitle" style="width:min(820px,96%);max-height:80vh;display:flex;flex-direction:column">
-      <div class="modal-header">
-        <div><h3 id="jobLogTitle">Upload-Log</h3></div>
-        <button class="icon-btn" id="closeJobLogBtn" aria-label="Schließen">&times;</button>
-      </div>
-      <div class="modal-body" style="flex:1 1 auto;overflow:auto">
-        <pre id="jobLogBody" style="white-space:pre-wrap;font-family:ui-monospace,Consolas,Menlo,monospace;font-size:12px;line-height:1.4;margin:0">Keine Einträge.</pre>
-      </div>
-      <div class="modal-footer">
-        <button class="btn btn-secondary" id="copyJobLogBtn">In Zwischenablage</button>
-        <button class="btn btn-primary" id="closeJobLogBtn2">Schließen</button>
-      </div>
-    </div>
-  </div>
-
-  <div class="modal-overlay" id="deleteAccountModal" style="display:none" aria-hidden="true">
-    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="deleteAccountTitle" aria-describedby="deleteAccountMessage" style="width:min(400px,100%)">
-      <div class="modal-header">
-        <div><h3 id="deleteAccountTitle">Account löschen?</h3></div>
-        <button class="icon-btn" id="closeDeleteModalBtn" aria-label="Schließen">&times;</button>
-      </div>
-      <div class="modal-body">
-        <p id="deleteAccountMessage">Account wirklich löschen?</p>
-      </div>
-      <div class="modal-footer">
-        <button class="btn btn-secondary" id="cancelDeleteBtn">Abbrechen</button>
-        <button class="btn btn-danger" id="confirmDeleteBtn">Löschen</button>
-      </div>
-    </div>
-  </div>
-
-  <div class="modal-overlay app-alert-modal" id="appAlertModal" style="display:none" aria-hidden="true">
-    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="appAlertTitle" aria-describedby="appAlertMessage" style="width:min(420px,100%)">
-      <div class="modal-header">
-        <div><h3 id="appAlertTitle">Hinweis</h3></div>
-        <button class="icon-btn" id="appAlertCloseBtn" aria-label="Schließen">&times;</button>
-      </div>
-      <div class="modal-body">
-        <p id="appAlertMessage"></p>
-      </div>
-      <div class="modal-footer">
-        <button class="btn btn-secondary" id="appAlertCancelBtn" hidden>Abbrechen</button>
-        <button class="btn btn-secondary" id="appAlertAlternateBtn" hidden>Alternative</button>
-        <button class="btn btn-primary" id="appAlertConfirmBtn">OK</button>
-      </div>
-    </div>
-  </div>
-
-  <div class="modal-overlay" id="historyClearModal" style="display:none" aria-hidden="true">
-    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="historyClearModalTitle" aria-describedby="historyClearModalMessage" style="width:min(440px,100%)">
-      <div class="modal-header">
-        <div><h3 id="historyClearModalTitle">Verlauf löschen?</h3></div>
-        <button class="icon-btn" id="closeHistoryClearModalBtn" aria-label="Schließen">&times;</button>
-      </div>
-      <div class="modal-body">
-        <p id="historyClearModalMessage">Alle Verlaufseinträge werden dauerhaft gelöscht. Dieser Vorgang kann nicht rückgängig gemacht werden.</p>
-      </div>
-      <div class="modal-footer">
-        <button class="btn btn-secondary" id="cancelHistoryClearBtn">Abbrechen</button>
-        <button class="btn btn-danger" id="confirmHistoryClearBtn">Verlauf löschen</button>
-      </div>
-    </div>
-  </div>
-
   <div id="settings-view" class="view" role="tabpanel" aria-labelledby="settings-tab" aria-hidden="true" inert>
     <div class="settings-container">
       <div class="settings-header">
@@ -774,6 +667,113 @@
     <div class="shutdown-box" role="dialog" aria-modal="true" aria-labelledby="shutdownMessage">
       <p id="shutdownMessage">System wird heruntergefahren in <span id="shutdownSeconds">60</span>s...</p>
       <button class="btn btn-danger" id="cancelShutdownBtn">Abbrechen</button>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="accountModal" style="display:none" aria-hidden="true">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="accountModalTitle" aria-describedby="accountModalSubtitle">
+      <div class="modal-header">
+        <div>
+          <h3 id="accountModalTitle">Account hinzufügen</h3>
+          <p id="accountModalSubtitle">Wähle einen Hoster und gib deine Zugangsdaten ein.</p>
+        </div>
+        <button class="icon-btn" id="closeAccountModalBtn" aria-label="Schließen"><svg aria-hidden="true"><use href="#icon-close"></use></svg></button>
+      </div>
+      <div class="modal-body">
+        <aside id="accountHosterRow">
+          <span class="account-fixed-label">Hoster</span>
+          <div class="account-search">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+            <input id="accountHosterSearch" class="key-input" type="search" placeholder="Hoster suchen…" aria-label="Hoster suchen" autocomplete="off">
+          </div>
+          <div id="accountHosterList" role="group" aria-label="Hoster"></div>
+          <p id="accountHosterEmpty" hidden>Kein Hoster gefunden.</p>
+        </aside>
+        <div class="account-form">
+          <div class="account-methods">
+            <h4 id="accountHosterTitle"></h4>
+            <div class="account-method-row">
+              <span id="accountMethodLabel">Anmeldemethode</span>
+              <div id="accountMethods" role="group" aria-labelledby="accountMethodLabel"></div>
+            </div>
+          </div>
+          <div class="settings-row">
+            <label for="accField_label">Label (optional)</label>
+            <input type="text" class="key-input" id="accField_label" name="accountLabel" autocomplete="off" placeholder="z. B. Hauptaccount, Premium, Kunde XY" maxlength="60">
+          </div>
+          <div id="accountCredsFields"></div>
+          <div class="account-modal-status" id="accountModalStatus" role="status" aria-live="polite"></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" id="cancelAccountModalBtn">Abbrechen</button>
+        <button class="btn btn-primary" id="saveAccountBtn">Prüfen und anlegen</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="jobLogModal" style="display:none" aria-hidden="true">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="jobLogTitle" style="width:min(820px,96%);max-height:80vh;display:flex;flex-direction:column">
+      <div class="modal-header">
+        <div><h3 id="jobLogTitle">Upload-Log</h3></div>
+        <button class="icon-btn" id="closeJobLogBtn" aria-label="Schließen">&times;</button>
+      </div>
+      <div class="modal-body" style="flex:1 1 auto;overflow:auto">
+        <pre id="jobLogBody" style="white-space:pre-wrap;font-family:ui-monospace,Consolas,Menlo,monospace;font-size:12px;line-height:1.4;margin:0">Keine Einträge.</pre>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" id="copyJobLogBtn">In Zwischenablage</button>
+        <button class="btn btn-primary" id="closeJobLogBtn2">Schließen</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="deleteAccountModal" style="display:none" aria-hidden="true">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="deleteAccountTitle" aria-describedby="deleteAccountMessage" style="width:min(400px,100%)">
+      <div class="modal-header">
+        <div><h3 id="deleteAccountTitle">Account löschen?</h3></div>
+        <button class="icon-btn" id="closeDeleteModalBtn" aria-label="Schließen">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="deleteAccountMessage">Account wirklich löschen?</p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" id="cancelDeleteBtn">Abbrechen</button>
+        <button class="btn btn-danger" id="confirmDeleteBtn">Löschen</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay app-alert-modal" id="appAlertModal" style="display:none" aria-hidden="true">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="appAlertTitle" aria-describedby="appAlertMessage" style="width:min(420px,100%)">
+      <div class="modal-header">
+        <div><h3 id="appAlertTitle">Hinweis</h3></div>
+        <button class="icon-btn" id="appAlertCloseBtn" aria-label="Schließen">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="appAlertMessage"></p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" id="appAlertCancelBtn" hidden>Abbrechen</button>
+        <button class="btn btn-secondary" id="appAlertAlternateBtn" hidden>Alternative</button>
+        <button class="btn btn-primary" id="appAlertConfirmBtn">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="historyClearModal" style="display:none" aria-hidden="true">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="historyClearModalTitle" aria-describedby="historyClearModalMessage" style="width:min(440px,100%)">
+      <div class="modal-header">
+        <div><h3 id="historyClearModalTitle">Verlauf löschen?</h3></div>
+        <button class="icon-btn" id="closeHistoryClearModalBtn" aria-label="Schließen">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="historyClearModalMessage">Alle Verlaufseinträge werden dauerhaft gelöscht. Dieser Vorgang kann nicht rückgängig gemacht werden.</p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" id="cancelHistoryClearBtn">Abbrechen</button>
+        <button class="btn btn-danger" id="confirmHistoryClearBtn">Verlauf löschen</button>
+      </div>
     </div>
   </div>
 
