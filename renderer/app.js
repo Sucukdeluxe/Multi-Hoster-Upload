@@ -11775,8 +11775,8 @@ function renderSettings() {
           </div>
           <div class="settings-row" data-settings-keywords="zwischenspeicher parallele mega downloads gleichzeitig temp cache">
             <label for="megaMaxActiveDownloadsInput">Parallele MEGA-Downloads</label>
-            <input type="number" class="hs-input settings-autosave" id="megaMaxActiveDownloadsInput" value="${megaCfg.maxActiveMegaDownloads ?? 2}" min="1" max="12">
-            <span class="hint">1 bis 12 gleichzeitige Downloads aus MEGA in den Temp-Cache (Standard: 2)</span>
+            <input type="number" class="hs-input settings-autosave" id="megaMaxActiveDownloadsInput" value="${megaCfg.maxActiveMegaDownloads ?? 2}" min="1" max="24">
+            <span class="hint">1 bis 24 gleichzeitige Downloads aus MEGA in den Temp-Cache (Standard: 2)</span>
           </div>
           <div class="settings-row" data-settings-keywords="direkt worker verbindungen mega parallel speed geschwindigkeit">
             <label for="megaDirectConcurrencyInput">Direkt-Verbindungen pro Datei</label>
@@ -13181,7 +13181,7 @@ async function performSaveSettings(options = {}) {
       return {
         ...curMega,
         maxConcurrentFiles: elInt('megaMaxConcurrentFilesInput', curMega.maxConcurrentFiles ?? 12, 12, 1, 100),
-        maxActiveMegaDownloads: elInt('megaMaxActiveDownloadsInput', curMega.maxActiveMegaDownloads ?? 2, 2, 1, 12),
+        maxActiveMegaDownloads: elInt('megaMaxActiveDownloadsInput', curMega.maxActiveMegaDownloads ?? 2, 2, 1, 24),
         maxDiskGb: elInt('megaMaxDiskGbInput', curMega.maxDiskGb ?? 80, 80, 5, 250),
         directConcurrency: elInt('megaDirectConcurrencyInput', curMega.directConcurrency ?? 8, 8, 1, 16),
         directChunkSizeMb: elInt('megaDirectChunkSizeMbInput', curMega.directChunkSizeMb ?? 16, 16, 2, 32),
