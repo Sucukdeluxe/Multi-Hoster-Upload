@@ -1077,7 +1077,7 @@ function prepareIncomingMegaSettings(incomingMega, existingMega, options = {}) {
     src.maxActiveMegaDownloads !== undefined ? src.maxActiveMegaDownloads : existing.maxActiveMegaDownloads,
     2,
     1,
-    12
+    24
   );
 
   const smartProxyConfig = (proxiesChangedExplicitly || urlChangedExplicitly || customProxiesEnc || customProxyUrlEnc)
@@ -3848,7 +3848,7 @@ function sanitizeMegaSettingsForRenderer(mega) {
   const mddInfo = inspectMddProxyListSync();
   return {
     maxConcurrentFiles: clampMegaInt(src.maxConcurrentFiles, 12, 1, 100),
-    maxActiveMegaDownloads: clampMegaInt(src.maxActiveMegaDownloads, 2, 1, 12),
+    maxActiveMegaDownloads: clampMegaInt(src.maxActiveMegaDownloads, 2, 1, 24),
     maxDiskGb: clampMegaInt(src.maxDiskGb, 80, 5, 250),
     directConcurrency: clampMegaInt(src.directConcurrency, 8, 1, 16),
     proxyConcurrency: proxyMaxParallelSlots,
@@ -3881,6 +3881,7 @@ function sanitizeMegaSettingsForRenderer(mega) {
     mddProxyListCount: mddInfo.count,
     recheck509Minutes: clampMegaInt(src.recheck509Minutes, 60, 1, 1440),
     tempDir: typeof src.tempDir === 'string' ? src.tempDir : '',
+    stageDir: typeof src.stageDir === 'string' ? src.stageDir : '',
     cloudDropBridge: {
       enabled: bridge.enabled === true,
       baseUrl: bridge.baseUrl || DEFAULT_CLOUDDROP_BRIDGE_SETTINGS.baseUrl,
@@ -4860,7 +4861,7 @@ app.whenReady().then(async () => {
   try {
     const bootCfg = configStore.load();
     const megaCfg = bootCfg?.globalSettings?.mega || {};
-    const stageTempRoot = megaCfg.tempDir || os.tmpdir();
+    const stageTempRoot = MegaStageCoordinator.resolveStageTempRoot(megaCfg.stageDir || megaCfg.tempDir || '').stageRoot;
     const resumeEnabled = bootCfg?.globalSettings?.resumeQueueOnLaunch !== false;
     const { keys, sizesByKey } = resumeEnabled
       ? MegaStageCoordinator.extractOpenMegaQueueKeys(bootCfg?.globalSettings?.pendingQueue)
@@ -7961,7 +7962,7 @@ function reconcileMegaRetryCacheWithPendingQueue(pendingQueue) {
   const step = _megaRetryReconcileChain.catch(() => {}).then(async () => {
     try {
       const megaCfg = configStore.getGlobalSetting('mega');
-      const stageTempRoot = megaCfg?.tempDir || os.tmpdir();
+      const stageTempRoot = MegaStageCoordinator.resolveStageTempRoot(megaCfg?.stageDir || megaCfg?.tempDir || '').stageRoot;
       const { keys } = MegaStageCoordinator.extractOpenMegaQueueKeys(pendingQueue);
       const res = await MegaStageCoordinator.reconcileRetryCache(stageTempRoot, keys);
       if (res && res.removedCount > 0) {

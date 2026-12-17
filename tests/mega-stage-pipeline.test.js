@@ -628,7 +628,7 @@ test('cleanupBatch returns within bounded timeout even when a download ignores a
   hangGate.resolve();
 });
 
-test('ConfigStore sets new mega defaults, clamps maxActiveMegaDownloads 1..12 and maxConcurrentFiles 1..100, and preserves _cacheKey across _atomicWrite', async (t) => {
+test('ConfigStore sets new mega defaults, clamps maxActiveMegaDownloads 1..24 and maxConcurrentFiles 1..100, and preserves _cacheKey across _atomicWrite', async (t) => {
   const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-config-cache-'));
   t.after(async () => {
     await fsp.rm(tempRoot, { recursive: true, force: true });
@@ -651,7 +651,7 @@ test('ConfigStore sets new mega defaults, clamps maxActiveMegaDownloads 1..12 an
 
   await store.saveMegaSettings({ maxActiveMegaDownloads: 99, maxConcurrentFiles: 150, maxDiskGb: 500 });
   const afterClampHigh = store.load();
-  assert.equal(afterClampHigh.globalSettings.mega.maxActiveMegaDownloads, 12);
+  assert.equal(afterClampHigh.globalSettings.mega.maxActiveMegaDownloads, 24);
   assert.equal(afterClampHigh.globalSettings.mega.maxConcurrentFiles, 100);
   assert.equal(afterClampHigh.globalSettings.mega.maxDiskGb, 250);
 
