@@ -999,4 +999,91 @@ describe('upload completion batches', () => {
       assert.deepEqual(Array.from(policy.createCompletionBatch('win32')(jobs, jobs[1])), []);
     }
   });
+
+  it('allows early source cleanup when a required hoster has logToFile disabled but still blocks empty links', async (t) => {
+    const { hosterLogToFileEnabled } = require('../lib/log-policy');
+    const mainSource = fs.readFileSync(path.join(REPO_ROOT, 'main.js'), 'utf8');
+    assert.match(
+      mainSource,
+      /if \(shouldLogHosterToFile\(data\.hoster\)\) \{\s*appendUploadLog\(data\.hoster \|\| '', link, data\.fileName \|\| ''\);\s*\} else \{\s*debugLog\(`upload-log: skip \$\{data\.fileName\} @ \$\{data\.hoster\} \(logToFile disabled for hoster\)`\);\s*\}\s*if \(data\.jobId\) _loggedLinkJobIds\.add\(data\.jobId\);/
+    );
+
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-logtofile-disabled-'));
+    t.after(() => fsp.rm(tmpDir, { recursive: true, force: true }));
+
+    const fileOk = path.join(tmpDir, 'episode-ok.mkv');
+    const fileNoLink = path.join(tmpDir, 'episode-nolink.mkv');
+    await fsp.writeFile(fileOk, Buffer.from('payload-ok'));
+    await fsp.writeFile(fileNoLink, Buffer.from('payload-nolink'));
+
+    const hosterSettings = {
+      'doodstream.com': { logToFile: true },
+      'voe.sx': { logToFile: true },
+      'byse.sx': { logToFile: true },
+      'clouddrop.cc': { logToFile: false }
+    };
+    const loggedLines = [];
+    const loggedLinkJobIds = new Set();
+    const recordDone = (jobId, hoster, link) => {
+      if (!link) return;
+      if (hosterLogToFileEnabled(hosterSettings, hoster)) {
+        loggedLines.push(`${hoster}|${link}`);
+      }
+      loggedLinkJobIds.add(jobId);
+    };
+
+    const scheduler = createFakeScheduler();
+    const retries = [];
+    const cleanup = createSourceFileCleanup({
+      fs,
+      path,
+      isEnabled: () => true,
+      audit: () => true,
+      journal: makeJournal()
+    });
+    const hosters = ['doodstream.com', 'voe.sx', 'byse.sx', 'clouddrop.cc'];
+    await cleanup.registerGroups([
+      {
+        token: 'tok-ok',
+        file: fileOk,
+        requiredHosters: hosters,
+        jobs: hosters.map((hoster) => ({ jobId: `ok-${hoster}`, hoster, status: 'pending' }))
+      },
+      {
+        token: 'tok-nolink',
+        file: fileNoLink,
+        requiredHosters: hosters,
+        jobs: hosters.map((hoster) => ({ jobId: `nl-${hoster}`, hoster, status: 'pending' }))
+      }
+    ]);
+
+    for (const hoster of hosters) {
+      recordDone(`ok-${hoster}`, hoster, `https://${hoster}/ok`);
+      cleanup.settle({ token: 'tok-ok', jobId: `ok-${hoster}`, hoster, file: fileOk, status: 'done' });
+      recordDone(`nl-${hoster}`, hoster, hoster === 'clouddrop.cc' ? '' : `https://${hoster}/nl`);
+      cleanup.settle({ token: 'tok-nolink', jobId: `nl-${hoster}`, hoster, file: fileNoLink, status: 'done' });
+    }
+
+    assert.equal(loggedLines.some((line) => line.startsWith('clouddrop.cc|')), false);
+    assert.equal(loggedLines.length, 6);
+
+    const early = createEarlySourceCleanup({
+      cleanup,
+      schedule: scheduler.schedule,
+      cancel: scheduler.cancel,
+      prepare: async () => ({ queuePersisted: true, isDurable: (job) => loggedLinkJobIds.has(job.jobId) }),
+      onRetry: (info) => retries.push(info)
+    });
+
+    early.request('tok-ok');
+    early.request('tok-nolink');
+    await scheduler.runNext();
+    await waitUntil(() => !fs.existsSync(fileOk) && retries.length === 1);
+
+    assert.equal(fs.existsSync(fileOk), false);
+    assert.equal(fs.existsSync(fileNoLink), true);
+    assert.equal(retries[0].token, 'tok-nolink');
+    assert.equal(retries[0].reason, 'results-not-durable');
+    await early.close();
+  });
 });
