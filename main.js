@@ -6201,10 +6201,10 @@ ipcMain.handle('start-upload', async (_event, payload) => {
       if (link) {
         if (shouldLogHosterToFile(data.hoster)) {
           appendUploadLog(data.hoster || '', link, data.fileName || '');
-          if (data.jobId) _loggedLinkJobIds.add(data.jobId);
         } else {
           debugLog(`upload-log: skip ${data.fileName} @ ${data.hoster} (logToFile disabled for hoster)`);
         }
+        if (data.jobId) _loggedLinkJobIds.add(data.jobId);
       } else {
         debugLog(`WARNING: done but no link for ${data.fileName} @ ${data.hoster}: ${JSON.stringify(data.result)}`);
       }
