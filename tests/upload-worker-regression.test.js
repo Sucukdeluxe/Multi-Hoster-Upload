@@ -717,22 +717,24 @@ test.describe('Uploads through the worker pool', { concurrency: 4 }, () => {
       const file = await writeRandomFile(dir, 'live.bin', 12 * MIB);
       const { preamble } = multipartFraming('live.bin');
       const slices = [];
+      let announce = () => {};
       const throttle = {
         maxBps: 200_000,
+        onLimitChange(listener) {
+          announce = listener;
+          return () => {};
+        },
         async consume(bytes) {
           slices.push(bytes);
-          if (slices.length === 4) this.maxBps = 0;
-          if (slices.length === 7) this.maxBps = 800_000;
+          if (slices.length === 4) this.maxBps = 800_000;
+          if (slices.length === 7) this.maxBps = 0;
+          if (slices.length === 4 || slices.length === 7) announce();
         }
       };
       const result = await pool.upload({ ...multipartOptions(`${url}/live`, file), throttle, inline });
       assert.equal(result.statusCode, 200);
       assert.equal(sha256(received.get('/live').subarray(preamble.length, preamble.length + file.fileSize)), sha256(file.payload));
-      assert.deepEqual(slices.slice(0, 4), [50_000, 50_000, 50_000, 50_000]);
-      assert.equal(slices[4], 2 * MIB - 200_000);
-      assert.deepEqual(slices.slice(5, 7), [2 * MIB, 2 * MIB]);
-      assert.equal(slices[7], 200_000);
-      assert.equal(slices.reduce((sum, bytes) => sum + bytes, 0), file.fileSize);
+      assert.deepEqual(slices, [50_000, 50_000, 50_000, 50_000, 200_000, 200_000, 200_000]);
     });
   }
 
