@@ -162,14 +162,13 @@ test('MegaStageCoordinator scales tail overlap up to 8 and immediately promotes 
   await waitForCondition(() => gates.size === 16);
   assert.equal(coordinator.getStats().tailOverlapCount, 5);
 
-  while (gates.size > 0) {
+  await waitForCondition(() => {
     for (const [id, item] of Array.from(gates.entries())) {
       gates.delete(id);
       item.gate.resolve();
     }
-    await new Promise((r) => setTimeout(r, 15));
-  }
-  await waitForCondition(() => coordinator.getStats().readyFiles === 18);
+    return coordinator.getStats().readyFiles === 18;
+  });
   assert.equal(coordinator.getStats().activeDownloads, 0);
   assert.equal(coordinator.getStats().tailOverlapCount, 0);
 

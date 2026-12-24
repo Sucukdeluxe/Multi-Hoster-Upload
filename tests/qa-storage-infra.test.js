@@ -563,7 +563,7 @@ test('CloudLogSync preserves concurrent appends during _sync and on evicted docs
   await sync.append('C:\\logs\\session-b.log', 'CONFLICT_LINE\n');
   await waitUntil(() => {
     const docB = [...sync.documents.values()].find(d => d.filename.startsWith('session-b'));
-    return docB && docB.conflictCode === 'REMOTE_CONTENT_CHANGED';
+    return docB && docB.conflictCode === 'REMOTE_CONTENT_CHANGED' && sync.errorCode === 'REMOTE_CONTENT_CHANGED';
   });
   const docB = [...sync.documents.values()].find(d => d.filename.startsWith('session-b'));
   const savedDocB = JSON.parse(await fsp.readFile(path.join(tmpDir, `${docB.id}.json`), 'utf8'));
