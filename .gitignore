@@ -42,6 +42,7 @@ mcp-disabled.marker
 !/tests/clouddrop-bridge.test.js
 !/tests/clouddrop-bridge-stress.test.js
 !/tests/clouddrop-log-api.test.js
+!/tests/disk-io-perf-regression.test.js
 !/tests/doodstream-api-turbo.test.js
 !/tests/full-app-stability-simulation.test.js
 !/tests/hosters-hardening.test.js

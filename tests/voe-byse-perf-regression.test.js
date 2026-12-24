@@ -92,16 +92,25 @@ function makeMegaTask(index, hoster, prefix = 'NODE') {
   };
 }
 
-test('HTTP keep-alive options match 30s/60s in lib/voe-upload.js and lib/hosters.js', () => {
+test('HTTP keep-alive options match 30s/60s with tuned sockets in lib/voe-upload.js and lib/hosters.js', () => {
+  const expectedConnect = {
+    keepAlive: true,
+    keepAliveInitialDelay: 10000,
+    noDelay: true,
+    maxCachedSessions: 256,
+    highWaterMark: 256 * 1024
+  };
   assert.deepEqual(VoeUploader.__test.UPLOAD_AGENT_OPTIONS, {
     connectTimeout: 15_000,
     keepAliveTimeout: 30_000,
-    keepAliveMaxTimeout: 60_000
+    keepAliveMaxTimeout: 60_000,
+    connect: expectedConnect
   });
   assert.deepEqual(hosters.__test.UPLOAD_AGENT_OPTIONS, {
     connectTimeout: 15_000,
     keepAliveTimeout: 30_000,
-    keepAliveMaxTimeout: 60_000
+    keepAliveMaxTimeout: 60_000,
+    connect: expectedConnect
   });
 });
 

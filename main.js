@@ -3778,10 +3778,16 @@ function makeAccountPicker(config) {
   });
 }
 
+const ROTATION_CURSORS_DEBOUNCE_MS = 60_000;
+
 function persistRotation(pick) {
   if (!pick.dirty()) return;
   _rotationCursors = { ...rotationCursors(), ...pick.indices() };
-  configStore.saveRotationCursors(_rotationCursors).catch(error => debugLog(`rotation cursor save failed: ${error.message}`));
+  configStore.scheduleRotationCursorsSave(
+    _rotationCursors,
+    ROTATION_CURSORS_DEBOUNCE_MS,
+    error => debugLog(`rotation cursor save failed: ${error.message}`)
+  );
 }
 
 function buildUploadTasks(config, files, hosters, pick) {
@@ -4831,7 +4837,7 @@ app.whenReady().then(async () => {
   void _refreshMddProxyInfoAsync();
   void sweepStaleUpdateDirs();
   await ensureStatisticsReady().catch(error => debugLog(`statistics init failed: ${error.message}`));
-  statisticsTimer = setInterval(() => { void uploadStatistics.flush().catch(error => debugLog(`statistics save failed: ${error.message}`)); }, 30000);
+  statisticsTimer = setInterval(() => { void uploadStatistics.flush({ durable: false }).catch(error => debugLog(`statistics save failed: ${error.message}`)); }, 60000);
   statisticsTimer.unref();
   startupDiagnostics.write('application-ready', { hardwareAcceleration: app.isHardwareAccelerationEnabled(), gpuFeatures: app.getGPUFeatureStatus() });
   void app.getGPUInfo('basic').then(info => {
@@ -4983,6 +4989,7 @@ app.on('window-all-closed', () => {
 
 app.on('before-quit', (event) => {
   void _automationCompletionRemovalBatcher.flush();
+  void configStore.flushRotationCursors({ durable: true }).catch(() => {});
   if (!closeFlushApproved && mainWindow && !mainWindow.isDestroyed() && closeHandshakeReady) {
     event.preventDefault();
     requestClosePreparation();
@@ -4998,6 +5005,7 @@ app.on('will-quit', () => {
   clearPendingSelfHealTimer();
   clearAutomationCompletionPruneTimers();
   void _automationCompletionRemovalBatcher.flush();
+  void configStore.flushRotationCursors({ allowDuringQuiesce: true, durable: true }).catch(() => {});
   try { _quitAbortController.abort(); } catch {}
   clearShutdownTimer();
   releaseUploadPowerSaveBlocker();
@@ -7452,6 +7460,7 @@ ipcMain.handle('app:finish-close', async (event, payload = true) => {
   let approved = false;
   try {
     await waitForCloseOperation(_automationCompletionRemovalBatcher.flush(), CLOSE_STORAGE_TIMEOUT_MS);
+    await waitForCloseOperation(configStore.flushRotationCursors({ durable: true }), CLOSE_STORAGE_TIMEOUT_MS);
     if (!acquireCloseQuiesce(attempt)) return false;
     await waitForCloseOperation(waitForConfigStoreWrites(), CLOSE_STORAGE_TIMEOUT_MS);
     await waitForCloseOperation(drainRuntimeLogs(), CLOSE_STORAGE_TIMEOUT_MS);

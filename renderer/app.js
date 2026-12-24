@@ -3337,10 +3337,11 @@ function persistQueueStateSoon(immediate) {
     persistQueueStateNow().catch(() => {});
     return;
   }
+  const delay = uploading ? 3000 : 500;
   const maxWait = uploading ? 20000 : undefined;
   queuePersistThrottle.request(() => {
     persistQueueStateNow().catch(() => {});
-  }, 500, maxWait);
+  }, delay, maxWait);
 }
 
 function clearPersistedQueueStateSoon() {
@@ -9986,6 +9987,7 @@ let _sparklineCanvasWidth = 0;
 let _sparklineCanvasHeight = 0;
 let _sparklineStrokeColor = '';
 let _sparklineInitialized = false;
+let _uploadSpeedTimerIntervalMs = 0;
 
 function _refreshSparklineStrokeColor() {
   _sparklineStrokeColor = window.getComputedStyle(document.documentElement).getPropertyValue('--success').trim() || '#75d39b';
@@ -10007,19 +10009,33 @@ function _shouldRunSparklineTimer() {
   return uploadSpeedState.history.some(v => v > 0);
 }
 
+function _getSparklineIntervalMs() {
+  if (typeof document.hasFocus === 'function' && !document.hasFocus()) return 1000;
+  return 250;
+}
+
 function _syncUploadSpeedSparklineTimer() {
   if (!_sparklineInitialized) return;
   const active = _shouldRunSparklineTimer();
   if (active) {
+    const desiredInterval = _getSparklineIntervalMs();
     if (uploadSpeedTimer === null) {
       updateUploadSpeedSparkline();
-      uploadSpeedTimer = window.setInterval(updateUploadSpeedSparkline, 250);
+      _uploadSpeedTimerIntervalMs = desiredInterval;
+      uploadSpeedTimer = window.setInterval(updateUploadSpeedSparkline, desiredInterval);
+    } else if (_uploadSpeedTimerIntervalMs !== desiredInterval) {
+      window.clearInterval(uploadSpeedTimer);
+      _uploadSpeedTimerIntervalMs = desiredInterval;
+      uploadSpeedTimer = window.setInterval(updateUploadSpeedSparkline, desiredInterval);
     }
   } else if (uploadSpeedTimer !== null) {
     window.clearInterval(uploadSpeedTimer);
     uploadSpeedTimer = null;
-    updateUploadSpeedDisplays();
-    drawUploadSpeedSparkline();
+    _uploadSpeedTimerIntervalMs = 0;
+    if (!document.hidden) {
+      updateUploadSpeedDisplays();
+      drawUploadSpeedSparkline();
+    }
   }
 }
 
@@ -10137,6 +10153,14 @@ function drawSpeedHistory(canvas, width, height, values, color) {
 }
 
 function updateUploadSpeedSparkline() {
+  if (document.hidden) {
+    if (uploadSpeedTimer !== null) {
+      window.clearInterval(uploadSpeedTimer);
+      uploadSpeedTimer = null;
+      _uploadSpeedTimerIntervalMs = 0;
+    }
+    return;
+  }
   const speedKbs = Math.max(0, Number(lastUploadStats.globalSpeedKbs) || 0);
   window.SpeedHistory.updateSpeedHistory(uploadSpeedState, speedKbs * 1000);
   updateMegaSpeedSparkline();
@@ -10145,6 +10169,9 @@ function updateUploadSpeedSparkline() {
   if (uploadSpeedTimer !== null && !_shouldRunSparklineTimer()) {
     window.clearInterval(uploadSpeedTimer);
     uploadSpeedTimer = null;
+    _uploadSpeedTimerIntervalMs = 0;
+  } else if (uploadSpeedTimer !== null && _uploadSpeedTimerIntervalMs !== _getSparklineIntervalMs()) {
+    _syncUploadSpeedSparklineTimer();
   }
 }
 
@@ -10191,6 +10218,8 @@ function initUploadSpeedSparkline() {
   }
   updateUploadSpeedSparkline();
   _syncUploadSpeedSparklineTimer();
+  window.addEventListener('focus', _syncUploadSpeedSparklineTimer);
+  window.addEventListener('blur', _syncUploadSpeedSparklineTimer);
   if (typeof window.ResizeObserver !== 'function') {
     window.addEventListener('resize', () => {
       _measureSparklineCanvas(document.getElementById('uploadSpeedCanvas'));
@@ -10201,6 +10230,7 @@ function initUploadSpeedSparkline() {
     if (uploadSpeedTimer !== null) {
       window.clearInterval(uploadSpeedTimer);
       uploadSpeedTimer = null;
+      _uploadSpeedTimerIntervalMs = 0;
     }
   }, { once: true });
 }

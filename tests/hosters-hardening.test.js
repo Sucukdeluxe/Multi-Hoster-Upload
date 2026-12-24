@@ -1741,9 +1741,9 @@ test('Throttle ignores non-finite bytes and upload-file-io retries transient EPE
   assert.equal(Buffer.concat(chunks).toString('utf8'), 'eperm-ok-payload');
 });
 
-test('upload-file-io defaults to 16 concurrent read slots and 2 MiB read chunks', async (t) => {
+test('upload-file-io defaults to 8 concurrent read slots and 2 MiB read chunks', async (t) => {
   const reader = createUploadFileReader();
-  assert.equal(reader.snapshot().limit, 16);
+  assert.equal(reader.snapshot().limit, 8);
 
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-chunk2m-'));
   t.after(() => fsp.rm(tmpDir, { recursive: true, force: true }));
