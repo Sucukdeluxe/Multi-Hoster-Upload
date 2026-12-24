@@ -45,6 +45,9 @@ mcp-disabled.marker
 !/tests/disk-io-perf-regression.test.js
 !/tests/doodstream-api-turbo.test.js
 !/tests/full-app-stability-simulation.test.js
+!/tests/helpers/
+/tests/helpers/*
+!/tests/helpers/upload-loopback.cjs
 !/tests/hosters-hardening.test.js
 !/tests/log-audit-main-store-regression.test.js
 !/tests/log-audit-renderer-regression.test.js
@@ -86,6 +89,10 @@ mcp-disabled.marker
 !/tests/security-boundaries.test.js
 !/tests/updater-progress-smooth.test.js
 !/tests/upload-progress-100-final.test.js
+!/tests/upload-stream-worker.test.js
+!/tests/upload-worker-clouddrop.test.js
+!/tests/upload-worker-hosters.test.js
+!/tests/upload-worker-regression.test.js
 !/tests/voe-byse-perf-regression.test.js
 !/tests/voe-remote-404-guard.test.js
 !/tests/voe-session-and-503.test.js

@@ -40,6 +40,7 @@ const { createDoodstreamOtpCoordinator, selectUploadAuth } = require('./lib/acco
 const { createAccountCooldownController, createAccountPicker, selectFallbackAccount, isStorageExhaustedMessage } = require('./lib/account-rotation');
 const ClouddropUploader = require('./lib/clouddrop-upload');
 const clouddropLease = require('./lib/clouddrop-lease');
+const { shutdownUploadWorkerPool, setUploadWorkerLogger } = require('./lib/upload-worker-host');
 const megaDownloader = require('./lib/mega-downloader');
 const { CloudLogSync } = require('./lib/cloud-log-sync');
 const { checkForUpdate, prepareUpdate, verifyPreparedUpdate, launchVerifiedUpdate, launchPreparedUpdate, cleanupPreparedUpdate, sweepStaleUpdateDirs, abortUpdate, createUpdateAnnouncementState } = require('./lib/updater');
@@ -3009,6 +3010,8 @@ function _writeCrashLogAsync(prefix, err, extra) {
   } catch {}
 }
 
+setUploadWorkerLogger(message => debugLog(redactUploadManagerLogMessage(message)));
+
 process.on('unhandledRejection', (reason) => {
   debugLog(`UNHANDLED REJECTION: ${redactUploadManagerLogMessage(reason && reason.stack ? reason.stack : reason)}`);
   _writeCrashLogAsync('UNHANDLED REJECTION', reason);
@@ -3056,6 +3059,7 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']) {
       try { void megaDownloader.teardownCryptoWorkerPool?.(); } catch {}
       try { void megaDownloader.teardownSparseWorker?.(); } catch {}
       try { void clouddropLease.shutdownLeasePool?.(); } catch {}
+      try { void shutdownUploadWorkerPool?.(); } catch {}
       _flushAllLogsAndStateSync();
       closeFlushApproved = true;
       const forceTimer = setTimeout(() => process.exit(0), 2000);
@@ -5057,6 +5061,7 @@ app.on('will-quit', () => {
   try { void megaDownloader.teardownCryptoWorkerPool?.(); } catch {}
   try { void megaDownloader.teardownSparseWorker?.(); } catch {}
   try { void clouddropLease.shutdownLeasePool?.(); } catch {}
+  try { void shutdownUploadWorkerPool?.(); } catch {}
   try { void _webhookDispatcher?.close?.(); } catch {}
   try { _accountCooldowns.dispose?.(); } catch {}
   try { stopFolderMonitor(); } catch {}

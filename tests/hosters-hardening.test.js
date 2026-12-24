@@ -34,6 +34,7 @@ const { assertUploadConfirmation } = require('../lib/upload-confirmation');
 const DoodstreamUploader = require('../lib/doodstream-upload');
 const UploadManager = require('../lib/upload-manager');
 const ClouddropUploader = require('../lib/clouddrop-upload');
+const { createUploadWorkerSession } = require('../lib/upload-worker-host');
 const { uploadViaLease, shutdownLeasePool } = require('../lib/clouddrop-lease');
 const { e64 } = require('../lib/clouddrop-lease-crypto');
 const { createDoodstreamOtpCoordinator } = require('../lib/account-auth');
@@ -50,6 +51,7 @@ const {
   isContentLengthMismatchError,
   isPrematureCloseError
 } = require('../lib/http-error-utils');
+const { startTlsServer, createLoopbackAgent } = require('./helpers/upload-loopback.cjs');
 
 function makeFetchResponse(body, status = 200, headers = {}) {
   const text = typeof body === 'string' ? body : JSON.stringify(body);
@@ -656,27 +658,36 @@ test('ClouddropUploader and clouddrop-lease readFully throw on short-read EOF in
   const shortFile = path.join(tmpDir, 'truncated.bin');
   await fsp.writeFile(shortFile, Buffer.alloc(1024, 0x55));
 
-  const mockAgent = new MockAgent();
-  mockAgent.disableNetConnect();
-  t.after(() => mockAgent.close());
-
   let chunkUploads = 0;
-  const chunkPool = mockAgent.get('https://upload.clouddrop.cc');
-  chunkPool.intercept({ path: /\/api\/cloud\/upload\/.*/, method: 'PUT' }).reply(() => {
-    chunkUploads += 1;
-    return { statusCode: 200, data: '{}' };
+  const chunkServer = await startTlsServer(t, (req, res) => {
+    req.on('error', () => {});
+    req.resume();
+    req.once('end', () => {
+      chunkUploads += 1;
+      res.end('{}');
+    });
   });
 
+  let sleepCalls = 0;
   const uploader = new ClouddropUploader('cd_0123456789abcdef0123456789abcdef', {
-    dispatcher: mockAgent,
-    sleep: async () => {}
+    dispatcher: createLoopbackAgent(t, chunkServer),
+    sleep: async () => { sleepCalls += 1; }
   });
 
   await assert.rejects(
     () => uploader._uploadChunksToOvh({ sessionId: 'sess-eof', chunkSize: 65536 }, shortFile, 131072),
-    /Datei endet unerwartet/
+    (err) => err.code === 'ERR_UNEXPECTED_EOF' && /^Clouddrop: Datei endet unerwartet bei Byte 1024$/.test(err.message)
+  );
+  await assert.rejects(
+    () => uploader._uploadExpress(
+      { sessionId: 'sess-eof', uploadBaseUrl: 'https://express.clouddrop.cc', uploadTicket: 'tok-1', chunkSize: 65536 },
+      shortFile,
+      131072
+    ),
+    (err) => err.code === 'ERR_UNEXPECTED_EOF' && /^Clouddrop: Datei endet unerwartet bei Byte 1024$/.test(err.message)
   );
   assert.equal(chunkUploads, 0);
+  assert.equal(sleepCalls, 0);
 
   let megaPosts = 0;
   const megaServer = createTrackedHttpServer((req, res) => {
@@ -1096,7 +1107,13 @@ test('clouddrop-lease rejects HTTP 200 corrupt or null JSON, clouddrop-upload pr
   }
 
   let sleepCalls = 0;
+  const cloudServer = await startTlsServer(t, (req, res) => {
+    req.on('error', () => {});
+    req.resume();
+    req.once('end', () => res.end('{}'));
+  });
   const cdUploader = new ClouddropUploader('cd_0123456789abcdef0123456789abcdef', {
+    dispatcher: createLoopbackAgent(t, cloudServer),
     sleep: async () => { sleepCalls += 1; }
   });
   const missingFile = path.join(tmpDir, 'gone.mkv');
@@ -1522,15 +1539,15 @@ test('ClouddropUploader /complete rejects 401/500/network errors, 507 fails imme
     now: () => clock,
     sleep: async () => { clock += 600_000; }
   });
+  const expressSession = createUploadWorkerSession({ filePath: sampleFile, fileSize: 1024, dispatcher: mockAgent });
+  t.after(() => expressSession.close());
+  const expressRoute = { sessionId: 'sess-exp', baseUrl: 'https://express.clouddrop.cc', ticket: 't1' };
+  const expressChunk = { index: 0, offset: 0, length: 16 };
   expressPool.intercept({ path: '/upload/sess-exp/chunk/0', method: 'PUT' }).reply(200, '<html>proxy error</html>', {
     headers: { 'content-type': 'text/html' }
   }).times(2);
   await assert.rejects(
-    () => htmlUploader._putExpressChunk(
-      { sessionId: 'sess-exp', baseUrl: 'https://express.clouddrop.cc', ticket: 't1' },
-      0,
-      Buffer.alloc(16, 0xaa)
-    ),
+    () => htmlUploader._putExpressChunk(expressSession, expressRoute, expressChunk, { filePath: sampleFile }),
     (err) => {
       assert.equal(err.status, 200);
       assert.equal(err.transientNetwork, true);
@@ -1539,11 +1556,7 @@ test('ClouddropUploader /complete rejects 401/500/network errors, 507 fails imme
   );
 
   expressPool.intercept({ path: '/upload/sess-exp/chunk/0', method: 'PUT' }).reply(204, '');
-  const stored204 = await htmlUploader._putExpressChunk(
-    { sessionId: 'sess-exp', baseUrl: 'https://express.clouddrop.cc', ticket: 't1' },
-    0,
-    Buffer.alloc(16, 0xaa)
-  );
+  const stored204 = await htmlUploader._putExpressChunk(expressSession, expressRoute, expressChunk, { filePath: sampleFile });
   assert.equal(stored204, 'stored');
 
   expressPool.intercept({ path: '/upload/sess-exp2/chunk/0', method: 'PUT' }).reply(200, JSON.stringify({ ok: true }), {

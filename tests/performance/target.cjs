@@ -108,9 +108,8 @@ startModule.createStartupWindow = (B, opts) =>
     webPreferences: { ...opts.webPreferences, offscreen: true, backgroundThrottling: false }
   });
 const { request } = from('undici');
-const {
-  __test: { createUploadBody, uploadAgent }
-} = from('./lib/hosters');
+const { createUploadBody, uploadAgent } = from('./lib/hosters').__test;
+const uploadStreamInWorker = createUploadBody ? null : from('./lib/upload-worker-host').uploadStreamInWorker;
 const { downloadMegaFileToPath } = from('./lib/mega-downloader');
 const { MegaSmartProxyManager } = from('./lib/mega-smart-proxy');
 if (setup.proxies.some((addr) => !/^http:\/\/127\.0\.0\.1:\d+$/.test(addr))) throw Error('Local endpoints only');
@@ -223,6 +222,7 @@ fs.promises.open = async function (file, ...args) {
   return handle;
 };
 let nextUpload = 0,
+  nextBoundary = 0,
   seq = 0,
   running = true;
 const pace = {
@@ -268,6 +268,47 @@ async function localDownload(meta, to, opts) {
     totals.downActive--;
   }
 }
+async function sendOnMainThread(file, onProgress, signal) {
+  const body = await createUploadBody(file, { test: 'local' }, onProgress, pace, signal);
+  const response = await request(url + '/upload', {
+    method: 'POST',
+    headers: {
+      'content-type': 'multipart/form-data; boundary=' + body.boundary,
+      'content-length': String(body.totalSize)
+    },
+    body: body.iterable,
+    dispatcher: uploadAgent,
+    signal
+  });
+  return response.body.text();
+}
+async function sendInWorker(file, onProgress, signal) {
+  const { size } = await fs.promises.stat(file);
+  const boundary = '----FormBoundaryPerformance' + ++nextBoundary;
+  const preamble = Buffer.from(
+    `--${boundary}\r\nContent-Disposition: form-data; name="test"\r\n\r\nlocal\r\n` +
+      `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${path.basename(file)}"\r\n` +
+      'Content-Type: application/octet-stream\r\n\r\n'
+  );
+  const epilogue = Buffer.from(`\r\n--${boundary}--\r\n`);
+  const response = await uploadStreamInWorker({
+    url: url + '/upload',
+    method: 'POST',
+    mode: 'multipart',
+    filePath: file,
+    fileSize: size,
+    preamble,
+    epilogue,
+    headers: {
+      'Content-Type': 'multipart/form-data; boundary=' + boundary,
+      'Content-Length': String(preamble.length + size + epilogue.length)
+    },
+    onProgress,
+    throttle: pace,
+    signal
+  });
+  return response.bodyText;
+}
 class TestManager extends UploadManager {
   constructor(settings, globalSettings, pools, opts) {
     super(settings, globalSettings, pools, {
@@ -306,29 +347,18 @@ class TestManager extends UploadManager {
     totals.upPeak = Math.max(totals.upPeak, ++totals.upActive);
     let last = 0;
     try {
-      const body = await createUploadBody(
+      const send = uploadStreamInWorker ? sendInWorker : sendOnMainThread;
+      const answer = await send(
         task.file,
-        { test: 'local' },
         (bytes, size) => {
           totals.netChunks++;
           totals.up += bytes - last;
           last = bytes;
           cb(bytes, size);
         },
-        pace,
         signal
       );
-      const response = await request(url + '/upload', {
-        method: 'POST',
-        headers: {
-          'content-type': 'multipart/form-data; boundary=' + body.boundary,
-          'content-length': String(body.totalSize)
-        },
-        body: body.iterable,
-        dispatcher: uploadAgent,
-        signal
-      });
-      if ((await response.body.text()) !== 'ok') throw Error('Loopback upload unsuccessful');
+      if (answer !== 'ok') throw Error('Loopback upload unsuccessful');
       totals.upComplete++;
       return { file_code: 'fixture' + id, download_url: 'https://' + task.hoster + '/fixture' + id };
     } catch (e) {
