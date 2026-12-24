@@ -275,7 +275,7 @@ describe('Task 1: No silent token drop in earlySourceCleanup and sourceFileClean
 
     durableJobs.add('job-a');
     await scheduler.runNext();
-    await waitUntil(() => !fs.existsSync(fileA));
+    await waitUntil(() => !fs.existsSync(fileA) && cleanup.describeToken('tok-a') === null);
 
     assert.equal(fs.existsSync(fileA), false);
     assert.equal(cleanup.hasActivePath(fileA), false);
