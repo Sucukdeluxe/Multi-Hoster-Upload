@@ -37,7 +37,7 @@ const VidmolyUploader = require('./lib/vidmoly-upload');
 const VoeUploader = require('./lib/voe-upload');
 const DoodstreamUploader = require('./lib/doodstream-upload');
 const { createDoodstreamOtpCoordinator, selectUploadAuth } = require('./lib/account-auth');
-const { createAccountCooldownController, createAccountPicker, selectFallbackAccount, isStorageExhaustedMessage } = require('./lib/account-rotation');
+const { STORAGE_RECHECK_INTERVAL_MS, createAccountCooldownController, createAccountPicker, createStorageRecheck, selectFallbackAccount, isStorageExhaustedMessage } = require('./lib/account-rotation');
 const ClouddropUploader = require('./lib/clouddrop-upload');
 const clouddropLease = require('./lib/clouddrop-lease');
 const { shutdownUploadWorkerPool, setUploadWorkerLogger } = require('./lib/upload-worker-host');
@@ -77,7 +77,7 @@ const { SystemMetrics } = require('./lib/system-metrics');
 const { parseMegaUrls, resolveMegaMetadata, redactMegaUrl } = require('./lib/mega-metadata');
 const { MegaSmartProxyManager, parseProxyLine, parseProxyConfig } = require('./lib/mega-smart-proxy');
 const { fetchByseAccountStorage, isByseStorageFull, clearByseStorageCache } = require('./lib/byse-account-storage');
-const { isVoeStorageFull } = require('./lib/voe-account-storage');
+const { getVoeStorageBytes, isVoeStorageFull } = require('./lib/voe-account-storage');
 const { MegaStageCoordinator } = require('./lib/mega-stage-coordinator');
 const {
   CloudDropBridgeClient,
@@ -2278,6 +2278,13 @@ const _accountCooldowns = createAccountCooldownController({
   },
   onChange: _publishAccountPauseState
 });
+const _recheckFullAccounts = createStorageRecheck({
+  cooldowns: _accountCooldowns,
+  readStorage: readAccountStorage,
+  onRecovered: (hoster, accountId) => rotLog(`main: account has free space again ${hoster} ${accountId}`),
+  onError: (hoster, accountId, error) => rotLog(`main: storage recheck failed ${hoster} ${accountId}: ${error?.message || error}`)
+});
+let _storageRecheckInterval = null;
 const _sessionAccountOverrides = new Map(); // hoster -> account object
 
 // Per-job log collector: backs the right-click "Log anzeigen" modal so the
@@ -4162,6 +4169,22 @@ async function fetchVoeAccountStorage(account, options = {}) {
   return storage || null;
 }
 
+async function readAccountStorage(hoster, accountId) {
+  const account = buildAccountPools({ hosters: configStore.getHosters() })[hoster]?.find(entry => entry.id === accountId);
+  if (!account) return null;
+  if (hoster === 'byse.sx') {
+    return withTimeout(signal => fetchByseAccountStorage(account, { forceRefresh: true, signal }), HEALTH_CHECK_TIMEOUT, 'Byse-Check');
+  }
+  if (hoster === 'voe.sx') {
+    return getVoeStorageBytes(await withTimeout(
+      signal => fetchVoeAccountStorage({ ...account, ...selectUploadAuth(hoster, account) }, { forceRefresh: true, signal }),
+      HEALTH_CHECK_TIMEOUT,
+      'VOE-Check'
+    ));
+  }
+  return null;
+}
+
 async function checkVoeHealth(hosterConfig, options = {}) {
   const signal = options.signal;
   if (signal?.aborted) throw createHealthAbortError();
@@ -4951,6 +4974,8 @@ app.whenReady().then(async () => {
   void runAutomaticUpdateCheck(true);
   updateCheckInterval = setInterval(() => { void runAutomaticUpdateCheck(true); }, 5 * 60 * 1000);
   updateCheckInterval.unref?.();
+  _storageRecheckInterval = setInterval(() => { void _recheckFullAccounts(); }, STORAGE_RECHECK_INTERVAL_MS);
+  _storageRecheckInterval.unref?.();
   startAutomationCompletionPruneScheduler();
   try {
     screen?.on?.('display-metrics-changed', handleDisplayMetricsChange);
@@ -5039,6 +5064,8 @@ app.on('will-quit', () => {
   folderMonitorRendererReadyGeneration = null;
   if (updateCheckInterval) clearInterval(updateCheckInterval);
   updateCheckInterval = null;
+  if (_storageRecheckInterval) clearInterval(_storageRecheckInterval);
+  _storageRecheckInterval = null;
   const stalePreparedUpdate = preparedUpdate;
   const pendingUpdateToLaunch = preparedUpdate && updateQuitPending && closeFlushApproved && !preparedUpdateLaunchStarted
     ? preparedUpdate

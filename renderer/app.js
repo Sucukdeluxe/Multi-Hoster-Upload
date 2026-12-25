@@ -9044,6 +9044,13 @@ function _applySessionFailedSnapshot(snapshot) {
       showCopyToast(`${getHosterLabel(record.hoster)}: ${localizeUiText('Account automatisch wieder aktiv')}`);
     }
   }
+  if (snapshot?.cause === 'storage-rechecked') {
+    const recovered = [..._sessionFailedAccountStates.values()].filter(record => !next.has(record.key) && record.mode === 'storage-exhausted');
+    for (const record of recovered) {
+      showCopyToast(`${getHosterLabel(record.hoster)}: ${localizeUiText('Account automatisch wieder aktiv')}`);
+    }
+    if (recovered.length > 0) runHealthCheck('storage', recovered.map(({ hoster, accountId }) => ({ hoster, accountId }))).catch(() => {});
+  }
   _sessionFailedAccountStates = next;
   _sessionFailedKeys = new Set(next.keys());
   _sessionFailedRefreshPending = false;

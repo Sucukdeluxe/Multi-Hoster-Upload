@@ -38,6 +38,7 @@ mcp-disabled.marker
 
 !/tests/
 /tests/*
+!/tests/account-distribution.test.js
 !/tests/build-dependency-compatibility.test.js
 !/tests/clouddrop-bridge.test.js
 !/tests/clouddrop-bridge-stress.test.js

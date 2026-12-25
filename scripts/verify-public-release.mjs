@@ -150,6 +150,7 @@ const sourceFiles = [
   'services/backup-api/package.json',
   'services/backup-api/src/cli.mjs',
   'services/backup-api/src/server.mjs',
+  'tests/account-distribution.test.js',
   'tests/build-dependency-compatibility.test.js',
   'tests/clouddrop-bridge.test.js',
   'tests/clouddrop-bridge-stress.test.js',
