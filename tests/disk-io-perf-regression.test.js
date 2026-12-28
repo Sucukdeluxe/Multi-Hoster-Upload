@@ -85,17 +85,16 @@ function extractRendererFunction(source, name) {
   throw new Error(`Unterminated renderer function ${name}`);
 }
 
-test('UploadManager RAM-aware maxActiveLocalFiles tiers, MAX_LOCAL_FILE_LEAD=4, lockstep sharing, stall release, and idle-hoster deadlock guard', async (t) => {
+test('UploadManager maxActiveLocalFiles defaults to disabled (0) while honoring explicit config/options/env caps, lockstep sharing, stall release, and idle-hoster deadlock guard', async (t) => {
   const GiB = 1024 ** 3;
   assert.equal(UploadManager.MAX_LOCAL_FILE_LEAD, 4);
-  assert.equal(UploadManager.resolveMaxActiveLocalFiles(undefined, undefined, '', 8 * GiB), 3);
-  assert.equal(UploadManager.resolveMaxActiveLocalFiles(undefined, undefined, '', 16 * GiB), 3);
-  assert.equal(UploadManager.resolveMaxActiveLocalFiles(undefined, undefined, '', 24 * GiB), 4);
-  assert.equal(UploadManager.resolveMaxActiveLocalFiles(undefined, undefined, '', 32 * GiB), 6);
-  assert.equal(UploadManager.resolveMaxActiveLocalFiles(undefined, undefined, '', 48 * GiB), 6);
-  assert.equal(UploadManager.resolveMaxActiveLocalFiles(undefined, undefined, '', 64 * GiB), 8);
+  assert.equal(UploadManager.resolveMaxActiveLocalFiles(undefined, undefined, '', 8 * GiB), 0);
+  assert.equal(UploadManager.resolveMaxActiveLocalFiles(undefined, undefined, '', 16 * GiB), 0);
+  assert.equal(UploadManager.resolveMaxActiveLocalFiles(undefined, 0, '', 16 * GiB), 0);
+  assert.equal(UploadManager.resolveMaxActiveLocalFiles(undefined, undefined, '', 64 * GiB), 0);
   assert.equal(UploadManager.resolveMaxActiveLocalFiles(undefined, 5, '', 16 * GiB), 5);
   assert.equal(UploadManager.resolveMaxActiveLocalFiles(undefined, 0, '7', 16 * GiB), 7);
+  assert.equal(UploadManager.resolveMaxActiveLocalFiles(undefined, 0, '0', 16 * GiB), 0);
   assert.equal(UploadManager.resolveMaxActiveLocalFiles(2, 5, '7', 64 * GiB), 2);
   assert.equal(UploadManager.resolveMaxActiveLocalFiles(false, 5, '7', 64 * GiB), 0);
 
@@ -278,8 +277,8 @@ test('UploadManager RAM-aware maxActiveLocalFiles tiers, MAX_LOCAL_FILE_LEAD=4, 
 });
 
 test('upload-file-io double-buffered read-ahead preserves byte-for-byte SHA-256 over HTTP and awaits in-flight prefetch before closing handle on abort/return', async (t) => {
-  assert.equal(DEFAULT_UPLOAD_READ_LIMIT, 8);
-  assert.equal(getUploadReadSnapshot().limit, 8);
+  assert.equal(DEFAULT_UPLOAD_READ_LIMIT, 24);
+  assert.equal(getUploadReadSnapshot().limit, 24);
 
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-readahead-'));
   t.after(() => fsp.rm(tmpDir, { recursive: true, force: true }));
@@ -431,8 +430,8 @@ test('upload-file-io double-buffered read-ahead preserves byte-for-byte SHA-256 
 
 test('ClouddropUploader Express overlaps readChunk with PUT while preserving sequential SHA-256, and clouddrop-lease enforces RAM connections and disk-wait slow-start guard', async (t) => {
   const GiB = 1024 ** 3;
-  assert.equal(clouddropLease.resolveDefaultConnections(16 * GiB), 5);
-  assert.equal(clouddropLease.resolveDefaultConnections(8 * GiB), 5);
+  assert.equal(clouddropLease.resolveDefaultConnections(16 * GiB), 8);
+  assert.equal(clouddropLease.resolveDefaultConnections(8 * GiB), 8);
   assert.equal(clouddropLease.resolveDefaultConnections(32 * GiB), 12);
 
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-cd-perf-'));
@@ -544,7 +543,7 @@ test('ClouddropUploader Express overlaps readChunk with PUT while preserving seq
 
   const blockers = [];
   const releaseBlockers = createDeferred();
-  for (let i = 0; i < 8; i += 1) {
+  for (let i = 0; i < DEFAULT_UPLOAD_READ_LIMIT; i += 1) {
     blockers.push(admitUploadRead(undefined, () => releaseBlockers.promise));
   }
   const releaseTimer = setTimeout(() => releaseBlockers.resolve(), 1100);
@@ -569,7 +568,7 @@ test('ClouddropUploader Express overlaps readChunk with PUT while preserving seq
   });
   await Promise.all(blockers);
   assert.equal(fileId, 'file-lease-ok');
-  assert.equal(leaseClientConnections, 5);
+  assert.equal(leaseClientConnections, 8);
   assert.equal(leaseSlowEvents, 0);
   assert.equal(leaseFinalSha, expectedSha);
   assert.equal(getUploadReadSnapshot().active, 0);

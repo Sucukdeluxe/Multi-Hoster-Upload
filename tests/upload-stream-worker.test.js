@@ -116,7 +116,7 @@ function runSubprocess(execPath, args, env) {
 
 const TLS_CREDENTIALS = createSelfSignedTlsCredentials();
 
-test('resolveMaxWorkers, resolvePerWorkerReadLimit, and UPLOAD_AGENT_OPTIONS enforce <= 8 total reads and tuned TLS sockets', () => {
+test('resolveMaxWorkers, resolvePerWorkerReadLimit, and UPLOAD_AGENT_OPTIONS enforce <= 24 total reads and tuned TLS sockets', () => {
   assert.equal(resolveMaxWorkers(undefined, '', 2), 2);
   assert.equal(resolveMaxWorkers(undefined, '', 4), 2);
   assert.equal(resolveMaxWorkers(undefined, '', 6), 3);
@@ -127,12 +127,13 @@ test('resolveMaxWorkers, resolvePerWorkerReadLimit, and UPLOAD_AGENT_OPTIONS enf
   assert.equal(resolveMaxWorkers(99, '', 16), 8);
 
   for (const workerCount of [1, 2, 3, 4, 5, 6, 8]) {
-    const perWorker = resolvePerWorkerReadLimit(workerCount, 8);
+    const perWorker = resolvePerWorkerReadLimit(workerCount, 24);
     assert.ok(perWorker >= 1);
-    assert.ok(workerCount * perWorker <= 8, `Expected ${workerCount} * ${perWorker} <= 8`);
+    assert.ok(workerCount * perWorker <= 24, `Expected ${workerCount} * ${perWorker} <= 24`);
   }
-  assert.equal(resolvePerWorkerReadLimit(2, 8), 4);
-  assert.equal(resolvePerWorkerReadLimit(3, 8), 2);
+  assert.equal(resolvePerWorkerReadLimit(2, 24), 12);
+  assert.equal(resolvePerWorkerReadLimit(3, 24), 8);
+  assert.equal(resolvePerWorkerReadLimit(4, 24), 6);
   assert.equal(resolvePerWorkerReadLimit(4, 8), 2);
 
   assert.equal(isInlineMode('inline'), true);
@@ -644,8 +645,8 @@ test('HTTPS/TLS pool scales lazily across 3 workers for concurrent uploads while
   await allArrived.promise;
   const midStats = pool.getStats();
   assert.equal(midStats.workers, 3);
-  assert.equal(midStats.perWorkerReadLimit, 2);
-  assert.ok(midStats.totalReadCap <= 8);
+  assert.equal(midStats.perWorkerReadLimit, 8);
+  assert.ok(midStats.totalReadCap <= 24);
   assert.equal(midStats.pending, 4);
 
   for (const gate of gates) gate.resolve();

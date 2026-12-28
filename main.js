@@ -11,6 +11,7 @@ if (!_hasSingleInstanceLock) {
 }
 const PROCESS_START_MS = Date.now();
 const { createStartupWindow, createStartupQuery, createStartupDiagnostics, summarizeStartupPixels, createNativeStartupLog } = require('./lib/startup-renderer');
+const { healWindowsProcessPriority } = require('./lib/process-priority');
 nativeTheme.themeSource = 'dark';
 const path = require('path');
 const os = require('os');
@@ -24,6 +25,9 @@ const startupDiagnostics = createStartupDiagnostics({
   metadata: { version: app.getVersion(), electron: process.versions.electron, platform: process.platform, osRelease: require('os').release(), remoteSession: /^RDP-/i.test(process.env.SESSIONNAME || ''), packaged: app.isPackaged }
 });
 app.once('before-quit', () => startupDiagnostics.write('process-quit-requested'));
+void healWindowsProcessPriority({
+  onHealed: info => startupDiagnostics.write('process-priority-healed', info)
+}).catch(() => {});
 const ConfigStore = require('./lib/config-store');
 const UploadManager = require('./lib/upload-manager');
 const { createProgressBatch } = require('./lib/upload-progress');

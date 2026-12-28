@@ -792,7 +792,7 @@ test.describe('Uploads through the worker pool', { concurrency: 4 }, () => {
 
     const running = start();
     assert.equal(pool.getStats().workers, 4);
-    assert.equal(pool.getStats().perWorkerReadLimit, 2);
+    assert.equal(pool.getStats().perWorkerReadLimit, 6);
     pool.setReadLimit(2);
     assert.equal(pool.getStats().draining, 2);
     assert.equal(pool.getStats().totalReadCap, 2);
@@ -851,11 +851,11 @@ test('Read limits and diagnostics of the app cover the upload workers', async (t
   });
   cleanUp(t, () => app.dispose());
   cleanUp(t, async () => {
-    setUploadDiskReadLimit(8);
+    setUploadDiskReadLimit(24);
     await shutdownUploadWorkerPool();
   });
 
-  assert.equal(app.mhu_io_limits_get().limit, 8);
+  assert.equal(app.mhu_io_limits_get().limit, 24);
   const updated = app.mhu_io_limits_update({ readConcurrency: 2 }, {});
   assert.equal(updated.limit, 2);
   assert.equal(updated.mainProcess.limit, 2);

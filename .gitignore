@@ -73,6 +73,7 @@ mcp-disabled.marker
 !/tests/mega6-pipeline-regression.test.js
 !/tests/orphan-cleanup-regression.test.js
 !/tests/performance-load.test.js
+!/tests/process-priority-and-concurrency.test.js
 !/tests/performance/
 /tests/performance/*
 !/tests/performance/README.md

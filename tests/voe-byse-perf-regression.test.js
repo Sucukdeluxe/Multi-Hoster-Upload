@@ -657,7 +657,7 @@ test('UploadManager prioritizes active warm local files (_activeLocalFileRefs) a
   assert.deepEqual(byseFifoOrder, ['Episode_4.mkv', 'Episode_1.mkv', 'Episode_2.mkv', 'Episode_3.mkv']);
 });
 
-test('UploadManager bounded local file lead throttles cold runaway files and stays 100% deadlock-free on pause, failure, stall, and globalSemaphore=1', async (t) => {
+test('UploadManager soft local file lead prefers shared/within-lead files without stalling fast hosters and stays 100% deadlock-free on pause, failure, stall, and globalSemaphore=1', async (t) => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'mhu-lead-'));
   t.after(() => fsp.rm(tmpDir, { recursive: true, force: true }));
 
@@ -668,7 +668,7 @@ test('UploadManager bounded local file lead throttles cold runaway files and sta
     files.push(filePath);
   }
 
-  const runBoundedLeadTest = async () => {
+  const runSoftLeadTest = async () => {
     const mgr = new UploadManager(
       {
         'clouddrop.cc': { parallelCount: 1, retries: 0 },
@@ -681,8 +681,8 @@ test('UploadManager bounded local file lead throttles cold runaway files and sta
     const voeFile1Started = createDeferred();
     const voeFile1Gate = createDeferred();
     const voeRemainingGate = createDeferred();
+    const clouddropAllDone = createDeferred();
     const clouddropCompleted = [];
-    let clouddropStartedFile5 = false;
 
     mgr._executeUpload = async (task) => {
       const idx = files.indexOf(task.file) + 1;
@@ -694,9 +694,9 @@ test('UploadManager bounded local file lead throttles cold runaway files and sta
           await voeRemainingGate.promise;
         }
       } else {
-        if (idx === 5) clouddropStartedFile5 = true;
         await new Promise((r) => setTimeout(r, 3));
         clouddropCompleted.push(idx);
+        if (clouddropCompleted.length === 10) clouddropAllDone.resolve();
       }
       return {
         download_url: `https://example.test/${task.hoster}/${idx}`,
@@ -713,22 +713,19 @@ test('UploadManager bounded local file lead throttles cold runaway files and sta
 
     const batchPromise = mgr.startBatch(tasks);
     await voeFile1Started.promise;
-    await new Promise((r) => setTimeout(r, 80));
+    await Promise.race([
+      clouddropAllDone.promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Fast hoster stalled behind slow peer')), 2000))
+    ]);
 
-    assert.deepEqual(clouddropCompleted, [1, 2, 3, 4]);
-    assert.equal(clouddropStartedFile5, false);
-    assert.equal(mgr.semaphores['clouddrop.cc'].active, 0);
+    assert.deepEqual(clouddropCompleted, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 
     voeFile1Gate.resolve();
-    await new Promise((r) => setTimeout(r, 50));
-    assert.equal(clouddropStartedFile5, true);
-
     voeRemainingGate.resolve();
     await batchPromise;
-    assert.equal(clouddropCompleted.length, 10);
     assert.equal(mgr._activeLocalFileRefs.size, 0);
   };
-  await runBoundedLeadTest();
+  await runSoftLeadTest();
 
   const runDeadlockFreeOnPeerFailure = async () => {
     const mgr = new UploadManager(
