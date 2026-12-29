@@ -472,13 +472,28 @@ test('BYSE findAttachmentVoidPatches caches by filePath|size|mtimeMs, coalesces 
   const mockServer = createTrackedHttpServer((req, res) => {
     req.resume();
     req.once('end', () => {
-      if (req.url && req.url.includes('/upload/server')) {
+      if (req.url && req.url.includes('/v2/uploads')) {
+        res.writeHead(201, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          data: {
+            id: 'up-patch-1',
+            part_size: 65536,
+            parts: 1,
+            parts_at_once: 1,
+            part_url: `http://127.0.0.1:${serverPort}/up/part?n={n}`,
+            state_url: `http://127.0.0.1:${serverPort}/up/state`,
+            cancel_url: `http://127.0.0.1:${serverPort}/up/cancel`
+          }
+        }));
+        return;
+      }
+      if (req.url && req.url.includes('/up/state')) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ status: 200, result: `http://127.0.0.1:${serverPort}/upload` }));
+        res.end(JSON.stringify({ state: 'done', file_code: 'byse123' }));
         return;
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ status: 200, files: [{ filecode: 'byse123', status: 'OK' }] }));
+      res.end(JSON.stringify({ ok: true }));
     });
   });
   serverPort = await mockServer.listen();
@@ -486,9 +501,9 @@ test('BYSE findAttachmentVoidPatches caches by filePath|size|mtimeMs, coalesces 
 
   const origFetch = globalThis.fetch;
   t.after(() => { globalThis.fetch = origFetch; });
-  globalThis.fetch = async (url) => {
+  globalThis.fetch = async (url, init) => {
     const parsed = new URL(String(url));
-    return origFetch(`http://127.0.0.1:${serverPort}${parsed.pathname}${parsed.search}`);
+    return origFetch(`http://127.0.0.1:${serverPort}${parsed.pathname}${parsed.search}`, init);
   };
 
   let realFinderCalls = 0;

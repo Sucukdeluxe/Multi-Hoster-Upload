@@ -150,16 +150,49 @@ test('A worker crash after the last byte looks for the finished file before uplo
   const { url, uploads } = await startCrashServer(t);
   const originalFetch = global.fetch;
   cleanUp(t, () => { global.fetch = originalFetch; });
-  const answer = JSON.stringify({ status: 200, msg: 'OK', result: `${url}/upload/01` });
-  global.fetch = async () => ({
-    status: 200,
-    ok: true,
-    headers: { get: name => (name.toLowerCase() === 'content-type' ? 'application/json' : null), getSetCookie: () => [] },
-    text: async () => answer,
-    json: async () => JSON.parse(answer)
-  });
+  global.fetch = async (targetUrl) => {
+    const s = String(targetUrl);
+    if (s.includes('/v2/uploads')) {
+      const answer = JSON.stringify({
+        data: {
+          id: 'up-crash-1',
+          part_size: 262144,
+          parts: 1,
+          parts_at_once: 1,
+          part_url: `${url}/upload/part?n={n}`,
+          state_url: `${url}/upload/state`,
+          cancel_url: `${url}/upload/cancel`
+        }
+      });
+      return {
+        status: 201,
+        ok: true,
+        headers: { get: name => (name.toLowerCase() === 'content-type' ? 'application/json' : null), getSetCookie: () => [] },
+        text: async () => answer,
+        json: async () => JSON.parse(answer)
+      };
+    }
+    if (s.includes('/upload/state')) {
+      const answer = JSON.stringify({ state: 'done', file_code: 'gefunden1234' });
+      return {
+        status: 200,
+        ok: true,
+        headers: { get: name => (name.toLowerCase() === 'content-type' ? 'application/json' : null), getSetCookie: () => [] },
+        text: async () => answer,
+        json: async () => JSON.parse(answer)
+      };
+    }
+    const answer = JSON.stringify({ status: 200, msg: 'OK', result: `${url}/upload/01` });
+    return {
+      status: 200,
+      ok: true,
+      headers: { get: name => (name.toLowerCase() === 'content-type' ? 'application/json' : null), getSetCookie: () => [] },
+      text: async () => answer,
+      json: async () => JSON.parse(answer)
+    };
+  };
   const hosters = loadHostersWithUrlRewrite(target => (target.includes('/file/list') ? `${url}/file/list` : target));
-  Object.assign(hosters.__test.BYSE_POLL, { delayMs: 5, attempts: 2 });
+  Object.assign(hosters.__test.BYSE_V2_CONFIG, { partRetryBaseDelayMs: 5, statePollIntervalMs: 5 });
 
   const byse = await hosters.uploadFile('byse.sx', file.filePath, 'schluessel-1', null, null, null, { byseBaseline: new Set() });
   assert.equal(byse.file_code, 'gefunden1234');

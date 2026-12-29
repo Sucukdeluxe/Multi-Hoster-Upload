@@ -221,14 +221,29 @@ test('uploadFile throws immediately without 30s polling on HTTP 200 storage-full
   const uploadEndpoint = `http://127.0.0.1:${port}/upload`;
 
   try {
-    LAST_UPLOAD_SERVERS.delete('byse.sx');
-    global.fetch = async () => makeResponse({ status: 200, result: uploadEndpoint }, 200);
+    LAST_UPLOAD_SERVERS.delete('doodstream.com');
+    global.fetch = async (url) => {
+      if (String(url).includes('/v2/uploads')) {
+        return makeResponse({ error: { code: 'no_space', message: 'Not enough disk space' } }, 409);
+      }
+      return makeResponse({ status: 200, result: uploadEndpoint }, 200);
+    };
 
     const startedAt = Date.now();
     await assert.rejects(
-      () => hosters.uploadFile('byse.sx', tmpFile, 'test-key', null, null, null, { byseBaseline: new Set() }),
+      () => hosters.uploadFile('doodstream.com', tmpFile, 'test-key', null, null, null, { doodBaseline: new Set() }),
       (err) => {
         assert.match(err.message, /Not enough disk space/i);
+        assert.equal(err.accountError, true);
+        assert.equal(err.storageFull, true);
+        assert.equal(classifyAccountFailure(err), 'storage-exhausted');
+        return true;
+      }
+    );
+    await assert.rejects(
+      () => hosters.uploadFile('byse.sx', tmpFile, 'test-key', null, null, null, { byseBaseline: new Set() }),
+      (err) => {
+        assert.match(err.message, /no_space|Not enough disk space/i);
         assert.equal(err.accountError, true);
         assert.equal(err.storageFull, true);
         assert.equal(classifyAccountFailure(err), 'storage-exhausted');
@@ -238,7 +253,7 @@ test('uploadFile throws immediately without 30s polling on HTTP 200 storage-full
     assert.ok(Date.now() - startedAt < 2000);
   } finally {
     global.fetch = originalFetch;
-    LAST_UPLOAD_SERVERS.delete('byse.sx');
+    LAST_UPLOAD_SERVERS.delete('doodstream.com');
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmpFile, { force: true });
   }

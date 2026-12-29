@@ -4287,79 +4287,39 @@ async function checkByseHealth(hosterConfig, options = {}) {
     return { status: 'error', message: 'API Key fehlt' };
   }
 
-  const apiBase = 'https://api.byse.sx';
-
-  const [serverOutcome, storageOutcome] = await Promise.allSettled([
-    (async () => {
-      const serverRes = await fetch(`${apiBase}/upload/server?key=${encodeURIComponent(apiKey)}`, {
-        method: 'GET',
-        redirect: 'follow',
-        signal
-      });
-      const serverPayload = await serverRes.json().catch(() => null);
-      return { serverRes, serverPayload };
-    })(),
-    fetchByseAccountStorage(hosterConfig, { forceRefresh: true, signal })
-  ]);
-
-  if (signal?.aborted) throw createHealthAbortError();
-  if (serverOutcome.status === 'rejected') {
-    throw serverOutcome.reason;
-  }
-
-  const { serverRes, serverPayload } = serverOutcome.value;
-  const storage = storageOutcome.status === 'fulfilled' ? storageOutcome.value : null;
-
-  if (!serverPayload || typeof serverPayload !== 'object') {
-    if (serverRes.status === 507 || (storage && isByseStorageFull(storage))) {
+  let storage = null;
+  try {
+    storage = await fetchByseAccountStorage(hosterConfig, { forceRefresh: true, signal });
+  } catch (err) {
+    if (signal?.aborted || (err && err.name === 'AbortError')) throw createHealthAbortError();
+    if (err && err.storageFull) {
       if (hosterConfig.id) {
         _accountCooldowns.markFailure({ hoster: 'byse.sx', accountId: hosterConfig.id, mode: 'storage-exhausted' });
       }
-      return { status: 'warn', message: 'Speicher voll - Account pausiert', storage };
+      return { status: 'warn', message: 'Speicher voll - Account pausiert', storage: null };
     }
-    return { status: 'error', message: `API lieferte kein gültiges JSON (HTTP ${serverRes.status})`, storage };
+    return {
+      status: 'error',
+      message: err && err.message ? err.message : 'API Key ungültig oder Server nicht erreichbar',
+      storage: null
+    };
   }
 
-  const msg = String(serverPayload.msg || serverPayload.message || '').trim();
-  const apiStatus = Number(serverPayload.status || 0);
-  const effectiveStatus = apiStatus >= 400 ? apiStatus : (serverRes.status >= 400 ? serverRes.status : apiStatus);
-  const storageExhausted = effectiveStatus === 507
-    || isStorageExhaustedMessage(msg)
-    || Boolean(storage && isByseStorageFull(storage));
+  if (signal?.aborted) throw createHealthAbortError();
 
-  if (storageExhausted) {
+  if (storage && isByseStorageFull(storage)) {
     if (hosterConfig.id) {
       _accountCooldowns.markFailure({ hoster: 'byse.sx', accountId: hosterConfig.id, mode: 'storage-exhausted' });
     }
     return { status: 'warn', message: 'Speicher voll - Account pausiert', storage };
   }
 
-  const serverUrl = extractHealthUploadServerUrl(serverPayload, apiBase);
-  const hasServerUrl = Boolean(serverUrl);
-  const isHttpOk = serverRes.status >= 200 && serverRes.status < 300;
-  const isApiError = effectiveStatus >= 400 || serverPayload.success === false;
-  const isServerOk = isHttpOk && !isApiError && (hasServerUrl || /^ok$/i.test(msg));
-
-  if (isServerOk) {
-    if (storage && hosterConfig.id) {
-      await _accountCooldowns.reenableIfFreeSpace('byse.sx', hosterConfig.id, () => true);
-    }
-    return {
-      status: 'ok',
-      message: hasServerUrl ? 'API Key gültig, Upload-Server verfügbar' : 'API Key gültig',
-      storage
-    };
+  if (storage && hosterConfig.id) {
+    await _accountCooldowns.reenableIfFreeSpace('byse.sx', hosterConfig.id, () => true);
   }
-
-  if (msg) {
-    return { status: 'error', message: msg, storage };
-  }
-
   return {
-    status: 'error',
-    message: effectiveStatus >= 400
-      ? `API-Fehler (HTTP ${effectiveStatus})`
-      : 'API Key ungültig oder Server nicht erreichbar',
+    status: 'ok',
+    message: 'API Key gültig (API v2)',
     storage
   };
 }

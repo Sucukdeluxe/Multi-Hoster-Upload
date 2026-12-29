@@ -256,25 +256,19 @@ test('hosters title normalization matches German umlauts, eszett, and HTML entit
 
   let listVariant = 0;
   const mockServer = createTrackedHttpServer((req, res) => {
-    if (req.url.startsWith('/upload')) {
-      req.resume();
-      req.once('end', () => {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ status: 200, msg: 'OK' }));
-      });
-      return;
-    }
-    if (req.url.startsWith('/file/list')) {
+    if (req.url.startsWith('/v2/files')) {
+      assert.equal(req.headers.authorization, listVariant === 0 ? 'Bearer byse-key-norm-1' : 'Bearer byse-key-norm-2');
       listVariant += 1;
       const serverTitle = listVariant === 1
         ? 'Strasse &amp; Groesse - Max&#39;s Ueber-Aepfel'
         : 'Strasse &amp; Gr&#246;sse - Max&#39;s Uber-Apfel.mkv';
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
-        files: [
-          { file_code: 'baseline01', title: serverTitle },
-          { file_code: `matched00${listVariant}`, title: serverTitle }
-        ]
+        data: [
+          { code: 'baseline01', title: serverTitle, file_name: serverTitle },
+          { code: `matched00${listVariant}`, title: serverTitle, file_name: serverTitle }
+        ],
+        next_cursor: null
       }));
       return;
     }
@@ -285,10 +279,6 @@ test('hosters title normalization matches German umlauts, eszett, and HTML entit
   const port = await mockServer.listen();
   t.after(() => mockServer.close());
 
-  const originalFetch = global.fetch;
-  t.after(() => { global.fetch = originalFetch; });
-  global.fetch = async () => makeFetchResponse({ status: 200, result: `http://127.0.0.1:${port}/upload` }, 200);
-
   const isolatedHosters = loadHostersWithUrlRewrite((rawUrl) => {
     if (rawUrl.startsWith('https://api.byse.sx/')) {
       return rawUrl.replace('https://api.byse.sx', `http://127.0.0.1:${port}`);
@@ -296,26 +286,20 @@ test('hosters title normalization matches German umlauts, eszett, and HTML entit
     return rawUrl;
   });
 
-  const res1 = await isolatedHosters.uploadFile(
-    'byse.sx',
-    filePath,
+  const res1 = await isolatedHosters.__test._resolveByseUploadByName(
     'byse-key-norm-1',
-    null,
-    null,
-    null,
-    { byseBaseline: new Set(['baseline01']) }
+    localName,
+    new Set(['baseline01']),
+    null
   );
   assert.equal(res1.file_code, 'matched001');
   assert.equal(res1.download_url, 'https://byse.sx/d/matched001');
 
-  const res2 = await isolatedHosters.uploadFile(
-    'byse.sx',
-    filePath,
+  const res2 = await isolatedHosters.__test._resolveByseUploadByName(
     'byse-key-norm-2',
-    null,
-    null,
-    null,
-    { byseBaseline: new Set(['baseline01']) }
+    localName,
+    new Set(['baseline01']),
+    null
   );
   assert.equal(res2.file_code, 'matched002');
 
@@ -353,14 +337,22 @@ test('hosters err.diagnostic.uploadUrl strips ?key=<apiKey> secret query paramet
   const originalFetch = global.fetch;
   t.after(() => {
     global.fetch = originalFetch;
-    hosters.__test.LAST_UPLOAD_SERVERS.delete('byse.sx');
+    hosters.__test.LAST_UPLOAD_SERVERS.delete('voe.sx');
   });
 
-  const secretKey = 'SUPER_SECRET_BYSE_KEY_424242';
+  const secretKey = 'SUPER_SECRET_VOE_KEY_424242';
   global.fetch = async () => makeFetchResponse({ status: 200, result: `http://127.0.0.1:${port}/upload/node7` }, 200);
 
+  const prevParse = hosters.HOSTER_CONFIGS['voe.sx'].parseResult;
+  hosters.HOSTER_CONFIGS['voe.sx'].parseResult = () => {
+    const err = new Error('Corrupt stream rejected');
+    err.fileRejected = true;
+    throw err;
+  };
+  t.after(() => { hosters.HOSTER_CONFIGS['voe.sx'].parseResult = prevParse; });
+
   await assert.rejects(
-    () => hosters.uploadFile('byse.sx', filePath, secretKey, null, null, null, { byseBaseline: new Set() }),
+    () => hosters.uploadFile('voe.sx', filePath, secretKey, null, null, null),
     (err) => {
       assert.ok(err.diagnostic);
       assert.equal(err.diagnostic.uploadUrl, `http://127.0.0.1:${port}/upload/node7`);
@@ -393,7 +385,7 @@ test('hosters aborting an active multipart upload closes FileHandle immediately 
   const originalFetch = global.fetch;
   t.after(() => {
     global.fetch = originalFetch;
-    hosters.__test.LAST_UPLOAD_SERVERS.delete('byse.sx');
+    hosters.__test.LAST_UPLOAD_SERVERS.delete('voe.sx');
   });
   global.fetch = async () => makeFetchResponse({ status: 200, result: `http://127.0.0.1:${port}/slow-upload` }, 200);
 
@@ -425,13 +417,12 @@ test('hosters aborting an active multipart upload closes FileHandle immediately 
 
   let progressBytes = 0;
   const uploadPromise = hosters.uploadFile(
-    'byse.sx',
+    'voe.sx',
     filePath,
     'abort-test-key-12345',
     (bytes) => { progressBytes = bytes; },
     controller.signal,
-    slowThrottle,
-    { byseBaseline: new Set() }
+    slowThrottle
   );
 
   await chunkOneSent;
@@ -1304,7 +1295,7 @@ test('hosters, VoeUploader, and VidmolyUploader run baseline recovery or mark tr
   const apiServer = createTrackedHttpServer((req, res) => {
     res.setHeader('Content-Type', 'application/json');
     if (String(req.url || '').includes('/file/list')) {
-      byseListCount += 1;
+      doodListCount += 1;
       if (returnMatchInList) {
         res.end(JSON.stringify({
           status: 200,
@@ -1331,41 +1322,41 @@ test('hosters, VoeUploader, and VidmolyUploader run baseline recovery or mark tr
 
   const rawUploadUrl = `http://127.0.0.1:${port}/upload`;
 
-  let byseListCount = 0;
+  let doodListCount = 0;
   let returnMatchInList = true;
   global.fetch = async (url) => {
     const s = String(url);
-    if (s.includes('/upload/server')) {
+    if (s.includes('/api/upload/server')) {
       return makeFetchResponse({ status: 200, result: rawUploadUrl }, 200, { 'content-type': 'application/json' });
     }
     return makeFetchResponse({ status: 200, result: {} }, 200, { 'content-type': 'application/json' });
   };
 
   const rewrittenHosters = loadHostersWithUrlRewrite((url) => {
-    if (url.includes('/file/list')) {
+    if (url.includes('/api/file/list')) {
       return `http://127.0.0.1:${apiPort}/file/list`;
     }
     return url;
   });
-  const origByseDelay = rewrittenHosters.__test.BYSE_POLL.delayMs;
-  const origByseAttempts = rewrittenHosters.__test.BYSE_POLL.attempts;
-  rewrittenHosters.__test.BYSE_POLL.delayMs = 5;
-  rewrittenHosters.__test.BYSE_POLL.attempts = 2;
+  const origDoodDelay = rewrittenHosters.__test.DOODSTREAM_POLL.delayMs;
+  const origDoodAttempts = rewrittenHosters.__test.DOODSTREAM_POLL.attempts;
+  rewrittenHosters.__test.DOODSTREAM_POLL.delayMs = 5;
+  rewrittenHosters.__test.DOODSTREAM_POLL.attempts = 2;
   t.after(() => {
-    rewrittenHosters.__test.BYSE_POLL.delayMs = origByseDelay;
-    rewrittenHosters.__test.BYSE_POLL.attempts = origByseAttempts;
+    rewrittenHosters.__test.DOODSTREAM_POLL.delayMs = origDoodDelay;
+    rewrittenHosters.__test.DOODSTREAM_POLL.attempts = origDoodAttempts;
   });
 
-  const recoveredByse = await rewrittenHosters.uploadFile('byse.sx', sampleFile, 'byse-key-1', null, null, null, {
-    byseBaseline: new Set()
+  const recoveredDood = await rewrittenHosters.uploadFile('doodstream.com', sampleFile, 'dood-key-1', null, null, null, {
+    doodBaseline: new Set()
   });
-  assert.equal(recoveredByse.file_code, 'byseRec1');
-  assert.ok(byseListCount >= 1);
+  assert.equal(recoveredDood.file_code, 'byseRec1');
+  assert.ok(doodListCount >= 1);
 
   returnMatchInList = false;
   await assert.rejects(
-    () => rewrittenHosters.uploadFile('byse.sx', sampleFile, 'byse-key-2', null, null, null, {
-      byseBaseline: new Set()
+    () => rewrittenHosters.uploadFile('doodstream.com', sampleFile, 'dood-key-2', null, null, null, {
+      doodBaseline: new Set()
     }),
     (err) => {
       assert.equal(err.transientNetwork, true);
@@ -1875,15 +1866,15 @@ test('hosters fixes parseDoodstreamResult URL synthesis, apiGet non-200 status, 
   global.fetch = async () => makeFetchResponse({ status: 200, result: `http://127.0.0.1:${rawPort}/upload` }, 200, { 'content-type': 'application/json' });
 
   const rewrittenHosters = loadHostersWithUrlRewrite((url) => {
-    if (url.includes('/file/list')) return `http://127.0.0.1:${apiPort}/file/list`;
+    if (url.includes('/api/file/list')) return `http://127.0.0.1:${apiPort}/file/list`;
     return url;
   });
-  rewrittenHosters.__test.BYSE_POLL.delayMs = 5;
-  rewrittenHosters.__test.BYSE_POLL.attempts = 2;
+  rewrittenHosters.__test.DOODSTREAM_POLL.delayMs = 5;
+  rewrittenHosters.__test.DOODSTREAM_POLL.attempts = 2;
 
   listCalls = 0;
   await assert.rejects(
-    () => rewrittenHosters.uploadFile('byse.sx', sampleFile, 'byse-key-400', null, null, null, { byseBaseline: new Set() }),
+    () => rewrittenHosters.uploadFile('doodstream.com', sampleFile, 'dood-key-400', null, null, null, { doodBaseline: new Set() }),
     (err) => {
       assert.equal(err.httpStatus, 400);
       return true;
@@ -1893,13 +1884,13 @@ test('hosters fixes parseDoodstreamResult URL synthesis, apiGet non-200 status, 
 
   uploadMode = 'socketClose';
   const sharedBaseline = new Set();
-  const recovered = await rewrittenHosters.uploadFile('byse.sx', sampleFile, 'byse-key-sock', null, null, null, { byseBaseline: sharedBaseline });
+  const recovered = await rewrittenHosters.uploadFile('doodstream.com', sampleFile, 'dood-key-sock', null, null, null, { doodBaseline: sharedBaseline });
   assert.equal(recovered.file_code, 'sockRec99');
   assert.equal(sharedBaseline.has('sockRec99'), true);
 
   abortControllerToTrigger = new AbortController();
   await assert.rejects(
-    () => rewrittenHosters.uploadFile('byse.sx', sampleFile, 'byse-key-abort', null, abortControllerToTrigger.signal, null, { byseBaseline: new Set() }),
+    () => rewrittenHosters.uploadFile('doodstream.com', sampleFile, 'dood-key-abort', null, abortControllerToTrigger.signal, null, { doodBaseline: new Set() }),
     (err) => err && err.name === 'AbortError'
   );
   abortControllerToTrigger = null;
