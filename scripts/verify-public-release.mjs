@@ -154,6 +154,7 @@ const sourceFiles = [
   'tests/account-distribution.test.js',
   'tests/adaptive-read-pacer.test.js',
   'tests/build-dependency-compatibility.test.js',
+  'tests/byse-api-v2.test.js',
   'tests/clouddrop-bridge.test.js',
   'tests/clouddrop-bridge-stress.test.js',
   'tests/clouddrop-lease-worker.test.js',
